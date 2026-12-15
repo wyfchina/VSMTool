@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
+import { FolderOpen, Layers, Sparkles, Upload } from 'lucide-react';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ProjectManagerModal } from './components/ProjectManagerModal';
 import { ResourceSettingsModal } from './components/ResourceSettingsModal';
@@ -43,6 +44,8 @@ export function App() {
   const dirty = useVsmStore((s) => s.dirty);
   const saveCurrentAlternative = useVsmStore((s) => s.saveCurrentAlternative);
   const importGraphJson = useVsmStore((s) => s.importGraphJson);
+  const importProjectJson = useVsmStore((s) => s.importProjectJson);
+  const createSimvsmExampleProject = useVsmStore((s) => s.createSimvsmExampleProject);
   const importExcelFile = useVsmStore((s) => s.importExcelFile);
 
   const pushToast = useUiStore((s) => s.pushToast);
@@ -51,16 +54,11 @@ export function App() {
   const setDiagnosticsOpen = useUiStore((s) => s.setDiagnosticsOpen);
   const setShortcutsHelpOpen = useUiStore((s) => s.setShortcutsHelpOpen);
   const setPaletteOpen = useUiStore((s) => s.setPaletteOpen);
+  const toggleTimeline = useUiStore((s) => s.toggleTimeline);
 
   useEffect(() => {
     void init();
   }, [init]);
-
-  useEffect(() => {
-    if (!loading && projects.length === 0) {
-      setShowProjectManager(true);
-    }
-  }, [loading, projects.length]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -89,6 +87,9 @@ export function App() {
       } else if (e.key.toLowerCase() === 'd' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         toggleDiagnostics();
+      } else if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        toggleTimeline();
       } else if (e.key === 'Escape') {
         setDiagnosticsOpen(false);
         setShortcutsHelpOpen(false);
@@ -102,6 +103,7 @@ export function App() {
     currentAlternative,
     saveCurrentAlternative,
     toggleDiagnostics,
+    toggleTimeline,
     setDiagnosticsOpen,
     setShortcutsHelpOpen,
     setPaletteOpen,
@@ -124,8 +126,12 @@ export function App() {
     reader.onload = async () => {
       try {
         const parsed = JSON.parse(String(reader.result));
+        if (parsed.project && Array.isArray(parsed.alternatives)) {
+          await importProjectJson(parsed);
+          return;
+        }
         if (!(parsed.graph && Array.isArray(parsed.graph.nodes)) && !Array.isArray(parsed.nodes)) {
-          pushToast('JSON 格式不正确：需要包含 graph.nodes 或 nodes 字段。', 'error');
+          pushToast('JSON 格式不正确：需要包含 project.alternatives、graph.nodes 或 nodes 字段。', 'error');
           return;
         }
         if (useVsmStore.getState().dirty) {
@@ -175,23 +181,70 @@ export function App() {
           />
 
           <main className="workspace-main">
-            {activeTab === 'canvas' && (
-              <div className="canvas-workspace">
-                <div className="canvas-row">
-                  <VsmCanvas />
-                  <InspectorPanel />
+            {!loading && projects.length === 0 ? (
+              <div className="empty-workspace-wrap">
+                <div className="empty-workspace-card">
+                  <div className="empty-workspace-icon">
+                    <Layers size={28} />
+                  </div>
+                  <h2>欢迎使用 VSMTool 价值流分析平台</h2>
+                  <p>
+                    当前工作区还没有项目。你可以新建价值流项目、导入已有的 `.vsmproj.json` 项目包，或直接加载标准示例案例体验分析与仿真。
+                  </p>
+                  <div className="empty-workspace-actions">
+                    <button
+                      type="button"
+                      className="hdr-btn-primary"
+                      onClick={() => setShowProjectManager(true)}
+                    >
+                      <FolderOpen size={15} /> 新建项目
+                    </button>
+                    <button
+                      type="button"
+                      className="hdr-btn"
+                      onClick={() => jsonInputRef.current?.click()}
+                    >
+                      <Upload size={15} /> 导入项目文件
+                    </button>
+                    <button
+                      type="button"
+                      className="hdr-btn"
+                      onClick={() => void createSimvsmExampleProject()}
+                    >
+                      <Sparkles size={15} /> 打开示例案例
+                    </button>
+                  </div>
                 </div>
-                <TimelineBar />
               </div>
-            )}
-            {activeTab !== 'canvas' && (
-              <Suspense fallback={<div className="panel-loading-fallback">正在加载分析面板...</div>}>
-                {activeTab === 'infoflow' && <InfoFlowPanel />}
-                {activeTab === 'yamazumi' && <YamazumiChart />}
-                {activeTab === 'compare' && <ComparePanel />}
-                {activeTab === 'simulation' && <SimulationPanel />}
-                {activeTab === 'resilience' && <ResiliencePanel />}
-              </Suspense>
+            ) : (
+              <>
+                {activeTab === 'canvas' && (
+                  <div className="canvas-workspace">
+                    <div className="canvas-row">
+                      <VsmCanvas />
+                      <InspectorPanel />
+                    </div>
+                    <TimelineBar />
+                  </div>
+                )}
+                {activeTab !== 'canvas' && (
+                  <Suspense
+                    fallback={
+                      <div className="panel-skeleton-shell">
+                        <div className="vsm-skeleton" style={{ width: '32%', height: 22 }} />
+                        <div className="vsm-skeleton" style={{ width: '100%', height: 180 }} />
+                        <div className="vsm-skeleton" style={{ width: '100%', height: 220 }} />
+                      </div>
+                    }
+                  >
+                    {activeTab === 'infoflow' && <InfoFlowPanel />}
+                    {activeTab === 'yamazumi' && <YamazumiChart />}
+                    {activeTab === 'compare' && <ComparePanel />}
+                    {activeTab === 'simulation' && <SimulationPanel />}
+                    {activeTab === 'resilience' && <ResiliencePanel />}
+                  </Suspense>
+                )}
+              </>
             )}
           </main>
         </div>

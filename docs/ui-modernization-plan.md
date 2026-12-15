@@ -1,6 +1,6 @@
 # VSMTool 现代化 UI 改版方案
 
-> 状态：设计已对齐，待原型确认后分 3 期实施。
+> 状态：3 期全部实施完成（对应代码已合入分支）。
 > 原型：`brain/.../vsmtool-ui-prototype.html`（基于 VALVE-X200 校准案例真实计算结果绘制）。
 
 ## 1. 问题与目标
@@ -167,7 +167,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | ① | 令牌层、外壳（导航栏 + 顶栏 + 导入/导出下拉）、KPI 卡、诊断抽屉、Toast | `styles/tokens.css`、`App.tsx`、新增 `AppShell` / `KpiBar` / `DiagnosticsDrawer` / `Toaster` | 所有模块可切换，原有功能入口不丢失，`window.alert` 清零 | **已完成** |
 | ② | 节点卡片、元素库悬浮面板、属性栏分页签、画布悬浮工具条 | `nodes/VsmNodes.tsx`、`VsmCanvas.tsx`、`canvas/`、`inspector/`、`styles/canvas-v2.css` | 节点字段符合 §5.2，属性栏全部原有字段可编辑 | **已完成** |
-| ③ | 时间梯抽屉、快捷键与帮助面板、空状态/骨架屏、其余 5 个模块页套用令牌 | `TimelineBar.tsx`、`YamazumiChart.tsx`、`InfoFlowPanel.tsx` 等 | 悬停联动生效，5 个模块页无旧色值残留 | 待实施 |
+| ③ | 时间梯抽屉、快捷键与帮助面板、空状态/骨架屏、其余 5 个模块页套用令牌 | `TimelineBar.tsx`、`YamazumiChart.tsx`、`InfoFlowPanel.tsx`、`styles/modules-v2.css` 等 | 悬停联动生效，5 个模块页无旧色值残留 | **已完成** |
 
 **每期验证**：`npm run build` 通过；`pytest` 回归不受影响（不改后端）；用 SKU-A100 与 VALVE-X200 两个校准案例导入后截图对比，确认数值显示与接口结果一致。
 

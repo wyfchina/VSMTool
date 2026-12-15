@@ -12,6 +12,7 @@ import {
   type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { Layers, Plus } from 'lucide-react';
 import { useUiStore } from '../store/useUiStore';
 import { useVsmStore } from '../store/useVsmStore';
 import type { FlowKind, NodeType, VsmEdgeData, VsmNodeData } from '../types/vsm';
@@ -37,8 +38,12 @@ function CanvasInner() {
 
   const canvasTool = useUiStore((s) => s.canvasTool);
   const setCanvasTool = useUiStore((s) => s.setCanvasTool);
+  const paletteOpen = useUiStore((s) => s.paletteOpen);
+  const setPaletteOpen = useUiStore((s) => s.setPaletteOpen);
   const togglePalette = useUiStore((s) => s.togglePalette);
 
+  const loading = useVsmStore((s) => s.loading);
+  const currentAlternative = useVsmStore((s) => s.currentAlternative);
   const nodes = useVsmStore((s) => s.nodes);
   const edges = useVsmStore((s) => s.edges);
   const onNodesChange = useVsmStore((s) => s.onNodesChange);
@@ -336,6 +341,34 @@ function CanvasInner() {
 
         <KpiFloatingBar />
         <FloatingPalette onDragStartNode={onDragStartNode} onDragEndNode={onDragEndNode} />
+        {!loading && currentAlternative && nodes.length === 0 && (
+          <div className="empty-canvas-overlay">
+            <div className="empty-canvas-card">
+              <div className="empty-canvas-badge">
+                <Layers size={20} />
+              </div>
+              <h3>从元素库拖入供应商、工序与客户</h3>
+              <p>
+                在左侧元素库拖拽节点到画布，或直接点击图标放置；拖放到已有物料连线上可自动插线连接。
+              </p>
+              <div className="empty-canvas-hints">
+                {!paletteOpen && (
+                  <button
+                    type="button"
+                    className="hdr-btn-primary"
+                    onClick={() => setPaletteOpen(true)}
+                  >
+                    <Plus size={14} /> 打开元素库 (A)
+                  </button>
+                )}
+                <span className="empty-canvas-keys">
+                  <span className="rdx-kbd">A</span> 开关元素库 · <span className="rdx-kbd">T</span>{' '}
+                  时间梯 · <span className="rdx-kbd">?</span> 快捷键
+                </span>
+              </div>
+            </div>
+          </div>
+        )}
         <FloatingToolbar
           onAutoLayout={() => void handleAutoLayout()}
           onFitView={handleFitView}

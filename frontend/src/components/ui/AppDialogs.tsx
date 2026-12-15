@@ -5,13 +5,17 @@ import { X } from 'lucide-react';
 import { useUiStore } from '../../store/useUiStore';
 
 const SHORTCUT_ITEMS: Array<[string, string]> = [
+  ['V / H', '选择 / 平移画布'],
+  ['A', '展开 / 收起元素库'],
   ['Ctrl+S', '保存当前方案'],
-  ['Ctrl+Z', '撤销画布操作'],
-  ['Ctrl+Y', '重做画布操作'],
+  ['Ctrl+Z / Ctrl+Y', '撤销 / 重做操作'],
   ['Delete', '删除选中节点或连线'],
+  ['Shift+L', '自动布局'],
+  ['Shift+1', '适应画布视图'],
+  ['T', '展开 / 收起时间梯'],
   ['D', '打开 / 关闭诊断抽屉'],
-  ['?', '打开快捷键帮助'],
-  ['Esc', '关闭抽屉或弹窗'],
+  ['?', '快捷键帮助'],
+  ['Esc', '关闭抽屉、元素库或弹窗'],
 ];
 
 export function AppDialogs() {
@@ -202,7 +206,14 @@ export function AppDialogs() {
                 {SHORTCUT_ITEMS.map(([keyLabel, desc]) => (
                   <div key={keyLabel} className="rdx-shortcut-row">
                     <span>{desc}</span>
-                    <span className="rdx-kbd">{keyLabel}</span>
+                    <span className="rdx-kbd-group">
+                      {keyLabel.split(' / ').map((part, idx) => (
+                        <span key={part} className="rdx-kbd-part">
+                          {idx > 0 && <span className="rdx-kbd-sep">/</span>}
+                          <span className="rdx-kbd">{part}</span>
+                        </span>
+                      ))}
+                    </span>
                   </div>
                 ))}
               </div>

@@ -1,0 +1,649 @@
+/* VSMTool 第 ③ 期现代 UI：时间梯可拖拽抽屉、骨架屏/空状态、5 个分析模块页令牌统一 */
+
+/* =========================================================
+   1. 快捷键组辅助样式
+   ========================================================= */
+.rdx-kbd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rdx-kbd-part {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rdx-kbd-sep {
+  color: var(--color-text-subtle);
+  font-size: 11px;
+}
+
+/* =========================================================
+   2. 骨架屏与空状态引导
+   ========================================================= */
+@keyframes vsm-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.vsm-skeleton {
+  border-radius: var(--radius-sm);
+  background: linear-gradient(90deg, #e2e8f0 25%, #f1f5f9 50%, #e2e8f0 75%);
+  background-size: 200% 100%;
+  animation: vsm-shimmer 1.4s ease-in-out infinite;
+}
+
+.kpi-skeleton-card {
+  justify-content: center;
+}
+
+.kpi-skeleton-diag {
+  pointer-events: none;
+}
+
+.panel-skeleton-shell {
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  flex: 1;
+  background: var(--color-bg);
+}
+
+.empty-workspace-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+  background: var(--color-bg);
+}
+
+.empty-workspace-card {
+  max-width: 480px;
+  width: 100%;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 28px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.empty-workspace-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-md);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-workspace-card h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.empty-workspace-card p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--color-text-muted);
+}
+
+.empty-workspace-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
+.empty-canvas-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 5;
+}
+
+.empty-canvas-card {
+  pointer-events: auto;
+  max-width: 400px;
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 22px 24px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.empty-canvas-badge {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-canvas-card h3 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.empty-canvas-card p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-text-muted);
+}
+
+.empty-canvas-hints {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.empty-canvas-keys {
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+/* =========================================================
+   3. 底部可拖拽时间梯抽屉 (.tl-drawer-v2)
+   ========================================================= */
+.tl-drawer-v2 {
+  position: relative;
+  flex-shrink: 0;
+  background: var(--color-surface);
+  border-top: 1px solid var(--color-border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: height 0.16s ease;
+  z-index: var(--z-floating);
+}
+
+.tl-resize-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 5px;
+  cursor: ns-resize;
+  z-index: 3;
+}
+
+.tl-resize-handle:hover {
+  background: rgb(37 99 235 / 18%);
+}
+
+.tl-bar-trigger {
+  height: 32px;
+  flex-shrink: 0;
+  width: 100%;
+  border: none;
+  background: var(--color-surface);
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  color: var(--color-text);
+  font-size: 12px;
+  text-align: left;
+  transition: background 0.14s;
+}
+
+.tl-bar-trigger:hover {
+  background: var(--color-surface-subtle);
+}
+
+.tl-bar-title {
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.tl-bar-summary {
+  color: var(--color-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tl-range-chip {
+  padding: 1px 8px;
+  border-radius: var(--radius-full);
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-weight: 500;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.tl-bar-spacer {
+  flex: 1;
+}
+
+.tl-chev {
+  color: var(--color-text-muted);
+  transition: transform 0.18s ease;
+  flex-shrink: 0;
+}
+
+.tl-chev.is-open {
+  transform: rotate(180deg);
+}
+
+.tl-drawer-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 14px 12px;
+  border-top: 1px solid var(--color-border);
+  gap: 10px;
+}
+
+.tl-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.tl-seg-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  background: var(--color-canvas);
+}
+
+.tl-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+
+.tl-seg-btn:hover {
+  color: var(--color-text);
+}
+
+.tl-seg-btn.is-active {
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-weight: 600;
+  box-shadow: var(--shadow-sm);
+}
+
+.tl-crit-pill {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--color-bad);
+  color: #ffffff;
+  font-size: 10px;
+  line-height: 15px;
+  font-weight: 600;
+}
+
+.tl-hover-hint {
+  font-size: 12px;
+  color: var(--color-text-subtle);
+}
+
+.tl-content-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tl-single-layout {
+  display: flex;
+  align-items: stretch;
+  gap: 14px;
+}
+
+.tl-ribbon-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tl-ribbon-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tl-ribbon-row {
+  display: flex;
+  gap: 3px;
+  width: 100%;
+}
+
+.tl-ribbon-seg {
+  height: 30px;
+  border: none;
+  border-radius: var(--radius-sm);
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 0.12s, transform 0.12s;
+}
+
+.tl-ribbon-row.is-compact .tl-ribbon-seg {
+  height: 24px;
+  font-size: 10px;
+}
+
+.tl-ribbon-seg:hover {
+  filter: brightness(0.94);
+  transform: translateY(-1px);
+}
+
+.tl-ribbon-seg.is-transport {
+  background: #475569;
+  color: #ffffff;
+}
+
+.tl-ribbon-seg.is-inventory {
+  background: #fde68a;
+  color: #78350f;
+}
+
+.tl-ribbon-seg.is-va {
+  background: #3b82f6;
+  color: #ffffff;
+}
+
+.tl-ribbon-axis {
+  display: flex;
+  gap: 3px;
+  width: 100%;
+}
+
+.tl-axis-cell {
+  font-size: 11px;
+  color: var(--color-text-muted);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tl-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.tl-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tl-legend i {
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.tl-summary-card {
+  width: 256px;
+  flex-shrink: 0;
+  background: var(--color-surface-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  align-content: center;
+}
+
+.tl-sum-lbl {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.tl-sum-val {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.tl-multi-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tl-multi-row-card {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  background: var(--color-surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* =========================================================
+   4. 5 个分析模块页全面令牌化统一
+   ========================================================= */
+.analytics-panel,
+.resilience-panel,
+.vsm4-panel {
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+}
+
+.card-block,
+.sim-kpi-card,
+.res-kpi-card,
+.resilience-chart-card,
+.resilience-breakdown-card,
+.resilience-header-bar,
+.vsm4-summary-bar,
+.compare-header-bar,
+.sim-toolbar-card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+
+.resilience-sidebar,
+.vsm4-sidebar {
+  background: var(--color-surface);
+  border-color: var(--color-border);
+}
+
+.card-header h3,
+.resilience-header-bar h2,
+.resilience-section h3 {
+  color: var(--color-text);
+}
+
+.card-sub,
+.resilience-subtitle,
+.muted-note,
+.res-kpi-card small,
+.sim-kpi-sub {
+  color: var(--color-text-muted);
+}
+
+.data-table {
+  font-variant-numeric: tabular-nums;
+  border-collapse: collapse;
+}
+
+.data-table th {
+  background: var(--color-surface-subtle);
+  color: var(--color-text-muted);
+  border-bottom: 1px solid var(--color-border);
+  font-weight: 600;
+}
+
+.data-table td {
+  border-bottom: 1px solid var(--color-border);
+  color: var(--color-text-secondary);
+}
+
+.data-table tbody tr:hover {
+  background: var(--color-surface-subtle);
+}
+
+.data-table tr.row-danger td {
+  background: var(--color-bad-soft);
+}
+
+.tab-btn,
+.tl-mode-btn {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-surface-subtle);
+  color: var(--color-text-secondary);
+  transition: background 0.14s, color 0.14s, border-color 0.14s;
+}
+
+.tab-btn:hover,
+.tl-mode-btn:hover {
+  background: var(--color-canvas);
+  color: var(--color-text);
+}
+
+.tab-btn.is-active,
+.tl-mode-btn.is-active {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #ffffff;
+}
+
+.btn-primary,
+.sim-run-btn,
+.resilience-run-btn,
+.vsm4-btn-primary {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #ffffff;
+  border-radius: var(--radius-sm);
+  transition: background 0.14s;
+}
+
+.btn-primary:hover:not(:disabled),
+.sim-run-btn:hover:not(:disabled),
+.resilience-run-btn:hover:not(:disabled),
+.vsm4-btn-primary:hover:not(:disabled) {
+  background: var(--color-primary-hover);
+}
+
+.btn-secondary,
+.action-btn,
+.vsm4-btn {
+  background: var(--color-surface);
+  border: 1px solid var(--color-border-strong);
+  color: var(--color-text);
+  border-radius: var(--radius-sm);
+}
+
+.btn-secondary:hover:not(:disabled),
+.action-btn:hover:not(:disabled),
+.vsm4-btn:hover:not(:disabled) {
+  background: var(--color-surface-subtle);
+}
+
+.text-input,
+.num-input,
+.select-input,
+.textarea-input {
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.text-input:focus,
+.num-input:focus,
+.select-input:focus,
+.textarea-input:focus {
+  outline: none;
+  border-color: var(--color-primary);
+  box-shadow: 0 0 0 3px rgb(37 99 235 / 14%);
+}
+
+.risk-badge.is-low,
+.pill-ok {
+  background: var(--color-ok-soft);
+  color: #047857;
+  border-color: #a7f3d0;
+}
+
+.risk-badge.is-mid {
+  background: var(--color-warn-soft);
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+.risk-badge.is-high,
+.pill-danger {
+  background: var(--color-bad-soft);
+  color: #b91c1c;
+  border-color: #fecaca;
+}

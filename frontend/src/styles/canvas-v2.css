@@ -31,6 +31,11 @@
   box-shadow: var(--shadow-md);
 }
 
+.vsm-card-v2.is-tl-highlight {
+  outline-color: var(--color-warn);
+  box-shadow: 0 0 0 6px rgb(245 158 11 / 20%);
+}
+
 .vsm-card-v2.is-inventory {
   width: 156px;
 }

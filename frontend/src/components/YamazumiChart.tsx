@@ -334,7 +334,26 @@ export function YamazumiChart() {
     };
   }, []);
 
-  if (!kpis) return null;
+  const loading = useVsmStore((s) => s.loading);
+  const nodeCount = useVsmStore((s) => s.nodes.length);
+
+  if (!kpis) {
+    if (loading || nodeCount > 0) {
+      return (
+        <div className="panel-skeleton-shell">
+          <div className="vsm-skeleton" style={{ width: '35%', height: 24 }} />
+          <div className="vsm-skeleton" style={{ width: '100%', height: 340 }} />
+          <div className="vsm-skeleton" style={{ width: '100%', height: 180 }} />
+        </div>
+      );
+    }
+    return (
+      <div className="panel-empty">
+        <h3>暂无工序节拍数据</h3>
+        <p className="muted-note">请先在价值流画布中添加并连接供应商、工序与客户，即可自动生成山积图。</p>
+      </div>
+    );
+  }
 
   return (
     <div className="analytics-panel">

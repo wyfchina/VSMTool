@@ -4,7 +4,27 @@ import { useVsmStore } from '../../store/useVsmStore';
 
 export function KpiFloatingBar() {
   const kpis = useVsmStore((s) => s.kpis);
+  const loading = useVsmStore((s) => s.loading);
+  const nodeCount = useVsmStore((s) => s.nodes.length);
   const toggleDiagnostics = useUiStore((s) => s.toggleDiagnostics);
+
+  if (loading || (!kpis && nodeCount > 0)) {
+    return (
+      <div className="kpi-floating-bar" aria-label="KPI 加载中">
+        <div className="kpi-cards-v2">
+          {[0, 1, 2, 3].map((idx) => (
+            <div key={idx} className="kpi-card-v2 kpi-skeleton-card">
+              <div className="vsm-skeleton" style={{ width: 68, height: 12 }} />
+              <div className="vsm-skeleton" style={{ width: 104, height: 22, marginTop: 4 }} />
+            </div>
+          ))}
+        </div>
+        <div className="diag-trigger-btn kpi-skeleton-diag">
+          <div className="vsm-skeleton" style={{ width: 64, height: 18 }} />
+        </div>
+      </div>
+    );
+  }
 
   if (!kpis) return null;
 

@@ -18,11 +18,16 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
+import { useUiStore } from '../../store/useUiStore';
 import { useVsmStore } from '../../store/useVsmStore';
 import type { NodeType, VsmKpiResult, VsmNodeData } from '../../types/vsm';
 import { computeNodeParamDiff } from '../../utils/paramDiff';
 
 type VsmFlowNode = Node<VsmNodeData>;
+
+function useIsTimelineHovered(nodeId: string): boolean {
+  return useUiStore((s) => s.hoveredTimelineNodeId === nodeId);
+}
 
 function NodeMeasurementBadges({ point }: { point?: string }) {
   if (!point || point === 'none') return null;
@@ -267,6 +272,7 @@ export function ProcessNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   const barWidthPct = Math.min(100, (Math.min(loadPct, 150) / 150) * 100);
   const ctText = formatNodeCycleLabel(data, metric?.cycle_time_sec);
   const isMultiProduct = Array.isArray(data.productEntries) && data.productEntries.length >= 2;
+  const tlHovered = useIsTimelineHovered(id);
 
   const tooltipRows: [string, string][] = [
     ['循环时间 CT', isMultiProduct ? ctText : `${ctText} s`],
@@ -281,8 +287,8 @@ export function ProcessNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   return (
     <div
       className={`vsm-card-v2 ${selected ? 'is-selected' : ''} ${
-        exceedsTakt ? 'is-overload-border' : ''
-      } ${isNonVa ? 'is-non-va' : ''}`}
+        tlHovered ? 'is-tl-highlight' : ''
+      } ${exceedsTakt ? 'is-overload-border' : ''} ${isNonVa ? 'is-non-va' : ''}`}
     >
       <Handles />
       <NodeWarningBadge nodeId={id} />
@@ -441,6 +447,7 @@ export function AssemblyProcessNode({ id, data, selected }: NodeProps<VsmFlowNod
   const barWidthPct = Math.min(100, (Math.min(loadPct, 150) / 150) * 100);
   const ctText = formatNodeCycleLabel(data, metric?.cycle_time_sec);
   const isMultiProduct = Array.isArray(data.productEntries) && data.productEntries.length >= 2;
+  const tlHovered = useIsTimelineHovered(id);
 
   const tooltipRows: [string, string][] = [
     ['循环时间 CT', isMultiProduct ? ctText : `${ctText} s`],
@@ -455,8 +462,8 @@ export function AssemblyProcessNode({ id, data, selected }: NodeProps<VsmFlowNod
   return (
     <div
       className={`vsm-card-v2 ${selected ? 'is-selected' : ''} ${
-        exceedsTakt ? 'is-overload-border' : ''
-      }`}
+        tlHovered ? 'is-tl-highlight' : ''
+      } ${exceedsTakt ? 'is-overload-border' : ''}`}
     >
       <Handles />
       <NodeWarningBadge nodeId={id} />
@@ -575,9 +582,10 @@ export function InventoryNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
       : undefined;
   const qty = Number(data.quantity ?? 0);
   const days = resolveBufferWaitDays(kpis, id, qty, demand);
+  const tlHovered = useIsTimelineHovered(id);
 
   return (
-    <div className={`vsm-card-v2 is-inventory ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-inventory ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <NodeMeasurementBadges point={data.measurementPoint as string | undefined} />
@@ -642,9 +650,10 @@ export function SupermarketNode({ id, data, selected }: NodeProps<VsmFlowNode>) 
       : undefined;
   const qty = Number(data.quantity ?? 0);
   const days = resolveBufferWaitDays(kpis, id, qty, demand);
+  const tlHovered = useIsTimelineHovered(id);
 
   return (
-    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <NodeMeasurementBadges point={data.measurementPoint as string | undefined} />
@@ -712,8 +721,9 @@ export function SupermarketNode({ id, data, selected }: NodeProps<VsmFlowNode>) 
 export function SupplierNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   const showNodeParamTable = useVsmStore((s) => s.showNodeParamTable);
   const calLabel = useShiftCalendarLabel(data.shiftCalendarId as string | undefined);
+  const tlHovered = useIsTimelineHovered(id);
   return (
-    <div className={`vsm-card-v2 is-supplier ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-supplier ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <div className="vsm-card-head-v2">
@@ -786,9 +796,10 @@ export function CustomerNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   const shownDemand =
     customerCount > 1 ? (data.dailyDemand ?? 400) : (data.dailyDemand ?? altDemand ?? 400);
   const taktSec = kpis?.takt_time_sec ?? 0;
+  const tlHovered = useIsTimelineHovered(id);
 
   return (
-    <div className={`vsm-card-v2 is-customer ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-customer ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <div className="vsm-card-head-v2">
@@ -860,8 +871,9 @@ export function TransportNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   const showNodeParamTable = useVsmStore((s) => s.showNodeParamTable);
   const calLabel = useShiftCalendarLabel(data.shiftCalendarId as string | undefined);
   const tMin = data.transportationTimeMin;
+  const tlHovered = useIsTimelineHovered(id);
   return (
-    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <NodeMeasurementBadges point={data.measurementPoint as string | undefined} />
@@ -921,8 +933,9 @@ export function TransportNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
 
 export function InternalTransportNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   const showNodeParamTable = useVsmStore((s) => s.showNodeParamTable);
+  const tlHovered = useIsTimelineHovered(id);
   return (
-    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <NodeMeasurementBadges point={data.measurementPoint as string | undefined} />
@@ -974,8 +987,9 @@ export function LeadProcessNode({ id, data, selected }: NodeProps<VsmFlowNode>) 
   const showNodeParamTable = useVsmStore((s) => s.showNodeParamTable);
   const ltMin = Number(data.leadTimeMin ?? 60);
   const isNonVa = data.isValueAdding === false;
+  const tlHovered = useIsTimelineHovered(id);
   return (
-    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''} ${isNonVa ? 'is-non-va' : ''}`}>
+    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''} ${isNonVa ? 'is-non-va' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <NodeMeasurementBadges point={data.measurementPoint as string | undefined} />
@@ -1028,8 +1042,9 @@ export function FifoLaneNode({ id, data, selected }: NodeProps<VsmFlowNode>) {
   const showNodeParamTable = useVsmStore((s) => s.showNodeParamTable);
   const qty = Number(data.quantity ?? 0);
   const cap = Number(data.maxCapacity ?? 50);
+  const tlHovered = useIsTimelineHovered(id);
   return (
-    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''}`}>
+    <div className={`vsm-card-v2 is-compact ${selected ? 'is-selected' : ''} ${tlHovered ? 'is-tl-highlight' : ''}`}>
       <Handles />
       <NodeWarningBadge nodeId={id} />
       <NodeMeasurementBadges point={data.measurementPoint as string | undefined} />

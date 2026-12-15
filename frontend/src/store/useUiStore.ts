@@ -53,6 +53,9 @@ export interface UiState {
   shortcutsHelpOpen: boolean;
   paletteOpen: boolean;
   canvasTool: 'select' | 'pan';
+  timelineOpen: boolean;
+  timelineHeight: number;
+  hoveredTimelineNodeId: string | null;
 
   pushToast: (message: string, variant?: ToastVariant) => void;
   dismissToast: (id: string) => void;
@@ -68,6 +71,10 @@ export interface UiState {
   setPaletteOpen: (open: boolean) => void;
   togglePalette: () => void;
   setCanvasTool: (tool: 'select' | 'pan') => void;
+  setTimelineOpen: (open: boolean) => void;
+  toggleTimeline: () => void;
+  setTimelineHeight: (height: number) => void;
+  setHoveredTimelineNodeId: (nodeId: string | null) => void;
 }
 
 let toastSeq = 0;
@@ -81,6 +88,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   shortcutsHelpOpen: false,
   paletteOpen: true,
   canvasTool: 'select',
+  timelineOpen: false,
+  timelineHeight: 220,
+  hoveredTimelineNodeId: null,
 
   pushToast: (message, variant = 'info') => {
     const id = `toast-${++toastSeq}-${Date.now()}`;
@@ -141,4 +151,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   setPaletteOpen: (open) => set({ paletteOpen: open }),
   togglePalette: () => set((s) => ({ paletteOpen: !s.paletteOpen })),
   setCanvasTool: (tool) => set({ canvasTool: tool }),
+  setTimelineOpen: (open) => set({ timelineOpen: open }),
+  toggleTimeline: () => set((s) => ({ timelineOpen: !s.timelineOpen })),
+  setTimelineHeight: (height) =>
+    set({ timelineHeight: Math.max(150, Math.round(height)) }),
+  setHoveredTimelineNodeId: (nodeId) => set({ hoveredTimelineNodeId: nodeId }),
 }));

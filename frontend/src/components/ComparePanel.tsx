@@ -136,7 +136,13 @@ export function ComparePanel() {
   }, []);
 
   if (!compareData && mode === 'static') {
-    return <div className="empty-box">正在计算多方案对比结果...</div>;
+    return (
+      <div className="panel-skeleton-shell">
+        <div className="vsm-skeleton" style={{ width: '40%', height: 24 }} />
+        <div className="vsm-skeleton" style={{ width: '100%', height: 300 }} />
+        <div className="vsm-skeleton" style={{ width: '100%', height: 200 }} />
+      </div>
+    );
   }
 
   return (
