@@ -21,17 +21,47 @@ import type {
 
 const BASE = '/api';
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function parseErrorMessage(resp: Response): Promise<string> {
+  const text = await resp.text();
+  if (!text) return `请求失败（HTTP ${resp.status}）`;
+  try {
+    const parsed = JSON.parse(text) as { detail?: unknown };
+    if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+      return parsed.detail;
+    }
+    if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+      const items = parsed.detail
+        .slice(0, 3)
+        .map((err: { loc?: unknown[]; msg?: string }) => {
+          const loc = Array.isArray(err.loc) ? err.loc.slice(1).join('.') : '';
+          return loc ? `${loc}: ${err.msg ?? '参数无效'}` : (err.msg ?? '参数无效');
+        });
+      return `参数校验失败：${items.join('；')}`;
+    }
+  } catch {
+    // 非 JSON 响应则退回原文本
+  }
+  return text;
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${BASE}${url}`, {
+    ...init,
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
   if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(text || `HTTP ${resp.status}`);
+    throw new ApiError(await parseErrorMessage(resp), resp.status);
   }
   if (resp.status === 204) {
     return undefined as unknown as T;
@@ -168,7 +198,7 @@ export const api = {
       body: form,
     });
     if (!resp.ok) {
-      throw new Error(await resp.text());
+      throw new ApiError(await parseErrorMessage(resp), resp.status);
     }
     return (await resp.json()) as AlternativeDetail;
   },
@@ -192,8 +222,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteShiftCalendar: (calId: string) =>
-    request<void>(`/shift-calendars/${calId}`, { method: 'DELETE' }),
+  deleteShiftCalendar: (calId: string, cascade = false) =>
+    request<void>(`/shift-calendars/${calId}${cascade ? '?cascade=true' : ''}`, {
+      method: 'DELETE',
+    }),
 
   createProduct: (
     projectId: string,
@@ -204,8 +236,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteProduct: (productId: string) =>
-    request<void>(`/products/${productId}`, { method: 'DELETE' }),
+  deleteProduct: (productId: string, cascade = false) =>
+    request<void>(`/products/${productId}${cascade ? '?cascade=true' : ''}`, {
+      method: 'DELETE',
+    }),
 
   simulateAlternative: (altId: string, config: SimulationConfig) =>
     request<SimulationRun>(`/alternatives/${altId}/simulate`, {

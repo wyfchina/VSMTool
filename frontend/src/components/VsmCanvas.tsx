@@ -60,6 +60,7 @@ function CanvasInner() {
   const setDefaultEdgeFlowKind = useVsmStore((s) => s.setDefaultEdgeFlowKind);
   const undo = useVsmStore((s) => s.undo);
   const redo = useVsmStore((s) => s.redo);
+  const recordDragHistory = useVsmStore((s) => s.recordDragHistory);
   const past = useVsmStore((s) => s.past);
   const future = useVsmStore((s) => s.future);
 
@@ -365,6 +366,7 @@ function CanvasInner() {
           onReconnect={onReconnect}
           onDrop={onDrop}
           onDragOver={onDragOver}
+          onNodeDragStart={() => recordDragHistory()}
           onNodeDrag={onNodeDrag}
           onNodeDragStop={onNodeDragStop}
           onNodeClick={(_, node) => {

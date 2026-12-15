@@ -1,4 +1,4 @@
-"""Excel (.xlsx) 导出与导入工具（基于 openpyxl，零新增依赖）。"""
+"""Excel (.xlsx) 导出与导入工具（基于 openpyxl）。"""
 
 from __future__ import annotations
 
@@ -12,6 +12,22 @@ from backend.schemas import Position, VsmGraph, VsmKpiOut, VsmNode
 
 HEADER_FILL = PatternFill(start_color="1E3A5F", end_color="1E3A5F", fill_type="solid")
 HEADER_FONT = Font(color="FFFFFF", bold=True, size=11)
+
+PROCESS_NODE_TYPES = {"process", "assembly_process", "lead_process"}
+BUFFER_NODE_TYPES = {"inventory", "supermarket", "fifo_lane"}
+VALID_DATA_SOURCES = {"system_export", "stopwatch", "estimate"}
+
+
+def _opt_float(val: object, default: float) -> float:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default
+    return float(val)  # type: ignore[arg-type]
+
+
+def _opt_int(val: object, default: int) -> int:
+    if val is None or (isinstance(val, str) and not val.strip()):
+        return default
+    return int(round(float(val)))  # type: ignore[arg-type]
 
 
 def _style_sheet(ws) -> None:
@@ -53,7 +69,7 @@ def export_alternative_to_xlsx(alt_name: str, graph: VsmGraph, kpis: VsmKpiOut) 
         ws_kpi.append(list(row))
     _style_sheet(ws_kpi)
 
-    # Sheet 2: 工序参数（支持修改后回导）
+    # Sheet 2: 工序参数（前 12 列兼容既有模板，末尾追加类型、BOM 倍率、外部占用、通过时间与数据来源）
     ws_proc = wb.create_sheet("工序参数")
     ws_proc.append(
         [
@@ -69,46 +85,78 @@ def export_alternative_to_xlsx(alt_name: str, graph: VsmGraph, kpis: VsmKpiOut) 
             "有效周期(秒)",
             "节拍负荷率(%)",
             "是否超节拍",
+            "节点类型",
+            "BOM倍率",
+            "外部占用(%)",
+            "通过时间(分)",
+            "数据来源",
+            "来源备注",
         ]
     )
     metric_by_id = {m.node_id: m for m in kpis.process_metrics}
     for node in graph.nodes:
-        if node.type != "process":
+        if node.type not in PROCESS_NODE_TYPES:
             continue
         m = metric_by_id.get(node.id)
         d = node.data
+        raw_foreign = d.get("foreignOrders")
+        time_share_pct = 0.0
+        if isinstance(raw_foreign, list):
+            for r in raw_foreign:
+                if isinstance(r, dict) and r.get("mode") == "time_share":
+                    time_share_pct += max(0.0, _opt_float(r.get("occupiedPct"), 0.0))
+        if time_share_pct <= 0 and m:
+            time_share_pct = m.foreign_load_pct
+
+        lead_min = ""
+        if node.type == "lead_process":
+            raw_lt_min = d.get("leadTimeMin")
+            if raw_lt_min is not None:
+                lead_min = _opt_float(raw_lt_min, 0.0)
+            else:
+                lead_min = round(_opt_float(d.get("leadTimeSec"), 0.0) / 60.0, 2)
+
+        default_bom = 2 if node.type == "assembly_process" else 1
         ws_proc.append(
             [
                 node.id,
                 d.get("label", node.id),
-                d.get("cycleTimeSec", 0),
-                d.get("changeoverTimeSec", 0),
-                d.get("batchSize", 1),
-                d.get("machines", 1),
-                d.get("operators", 1),
+                d.get("cycleTimeSec", 0) if node.type != "lead_process" else 0,
+                d.get("changeoverTimeSec", 0) if node.type != "lead_process" else 0,
+                d.get("batchSize", 1) if node.type != "lead_process" else 1,
+                d.get("machines", 1) if node.type != "lead_process" else d.get("maxConcurrency", 20),
+                d.get("operators", 1) if node.type != "lead_process" else 0,
                 d.get("uptimePct", 100),
                 d.get("yieldPct", 100),
                 m.effective_cycle_sec if m else 0,
                 m.load_ratio_pct if m else 0,
                 "是" if (m and m.exceeds_takt) else "否",
+                node.type,
+                d.get("bomMultiplier", default_bom),
+                round(time_share_pct, 2),
+                lead_min,
+                d.get("dataSource", ""),
+                d.get("dataSourceNote", ""),
             ]
         )
     _style_sheet(ws_proc)
 
-    # Sheet 3: 库存与超市（支持修改后回导）
+    # Sheet 3: 库存与超市（覆盖 inventory / supermarket / fifo_lane；空容量表示不限）
     ws_inv = wb.create_sheet("库存与超市")
     ws_inv.append(["节点ID", "类型", "名称", "当前数量(件)", "容量上限", "安全库存", "看板张数"])
     for node in graph.nodes:
-        if node.type not in {"inventory", "supermarket"}:
+        if node.type not in BUFFER_NODE_TYPES:
             continue
         d = node.data
+        raw_cap = d.get("maxCapacity")
+        cap_cell: object = "" if (raw_cap is None or _opt_float(raw_cap, -1.0) <= 0) else raw_cap
         ws_inv.append(
             [
                 node.id,
                 node.type,
                 d.get("label", node.id),
                 d.get("quantity", 0),
-                d.get("maxCapacity", 0),
+                cap_cell,
                 d.get("safetyStock", 0),
                 d.get("kanbanCards", 0),
             ]
@@ -149,22 +197,74 @@ def import_xlsx_into_graph(xlsx_bytes: bytes, base_graph: VsmGraph) -> VsmGraph:
             if not row or not row[0]:
                 continue
             nid = str(row[0]).strip()
-            payload = {
-                "label": str(row[1] or nid),
-                "cycleTimeSec": float(row[2] or 0),
-                "changeoverTimeSec": float(row[3] or 0),
-                "batchSize": max(1.0, float(row[4] or 1)),
-                "machines": max(1, int(float(row[5] or 1))),
-                "operators": max(0, int(float(row[6] or 1))),
-                "uptimePct": float(row[7] or 100),
-                "yieldPct": float(row[8] or 100),
-            }
-            if nid in nodes_by_id:
-                nodes_by_id[nid].data.update(payload)
+            existing = nodes_by_id.get(nid)
+
+            raw_type = str(row[12]).strip() if len(row) > 12 and row[12] else ""
+            if raw_type in PROCESS_NODE_TYPES:
+                ntype = raw_type
+            elif existing and existing.type in PROCESS_NODE_TYPES:
+                ntype = existing.type
+            else:
+                ntype = "process"
+
+            uptime = _opt_float(row[7] if len(row) > 7 else None, 100.0)
+            yld = _opt_float(row[8] if len(row) > 8 else None, 100.0)
+            if not (0.0 < uptime <= 100.0):
+                raise ValueError(f"工序参数第 {row_idx + 1} 行设备可用率必须位于 (0, 100] 区间，当前为 {uptime}")
+            if not (0.0 < yld <= 100.0):
+                raise ValueError(f"工序参数第 {row_idx + 1} 行良率必须位于 (0, 100] 区间，当前为 {yld}")
+
+            label_val = str(row[1]).strip() if len(row) > 1 and row[1] not in (None, "") else nid
+            if ntype == "lead_process":
+                payload: dict[str, object] = {
+                    "label": label_val,
+                    "maxConcurrency": max(1, _opt_int(row[5] if len(row) > 5 else None, 20)),
+                }
+                if len(row) > 15 and row[15] is not None and str(row[15]).strip() != "":
+                    payload["leadTimeMin"] = max(0.0, _opt_float(row[15], 0.0))
+            else:
+                payload = {
+                    "label": label_val,
+                    "cycleTimeSec": max(0.0, _opt_float(row[2] if len(row) > 2 else None, 0.0)),
+                    "changeoverTimeSec": max(0.0, _opt_float(row[3] if len(row) > 3 else None, 0.0)),
+                    "batchSize": max(1.0, _opt_float(row[4] if len(row) > 4 else None, 1.0)),
+                    "machines": max(1, _opt_int(row[5] if len(row) > 5 else None, 1)),
+                    "operators": max(0, _opt_int(row[6] if len(row) > 6 else None, 1)),
+                    "uptimePct": uptime,
+                    "yieldPct": yld,
+                }
+
+            if len(row) > 13 and row[13] is not None and str(row[13]).strip() != "":
+                payload["bomMultiplier"] = max(0.1, _opt_float(row[13], 1.0))
+
+            if len(row) > 14 and row[14] is not None and str(row[14]).strip() != "":
+                occ_pct = min(99.0, max(0.0, _opt_float(row[14], 0.0)))
+                if occ_pct > 0:
+                    payload["foreignOrders"] = [
+                        {"name": "外部订单占用", "mode": "time_share", "occupiedPct": occ_pct}
+                    ]
+                elif existing and isinstance(existing.data.get("foreignOrders"), list):
+                    kept_foreign = [
+                        r
+                        for r in existing.data["foreignOrders"]
+                        if isinstance(r, dict) and r.get("mode") != "time_share"
+                    ]
+                    payload["foreignOrders"] = kept_foreign
+
+            if len(row) > 16 and row[16] is not None:
+                ds_val = str(row[16]).strip()
+                if ds_val in VALID_DATA_SOURCES:
+                    payload["dataSource"] = ds_val
+            if len(row) > 17 and row[17] is not None:
+                payload["dataSourceNote"] = str(row[17]).strip()
+
+            if existing is not None:
+                existing.type = ntype  # type: ignore[assignment]
+                existing.data.update(payload)
             else:
                 nodes_by_id[nid] = VsmNode(
                     id=nid,
-                    type="process",
+                    type=ntype,  # type: ignore[assignment]
                     position=Position(x=160 + row_idx * 240, y=320),
                     data=payload,
                 )
@@ -176,15 +276,21 @@ def import_xlsx_into_graph(xlsx_bytes: bytes, base_graph: VsmGraph) -> VsmGraph:
             if not row or not row[0]:
                 continue
             nid = str(row[0]).strip()
-            ntype = str(row[1] or "inventory").strip()
-            if ntype not in {"inventory", "supermarket"}:
-                ntype = "inventory"
+            raw_btype = str(row[1] or "inventory").strip() if len(row) > 1 else "inventory"
+            ntype = raw_btype if raw_btype in BUFFER_NODE_TYPES else "inventory"
+            raw_cap = row[4] if len(row) > 4 else None
+            if raw_cap is None or (isinstance(raw_cap, str) and not raw_cap.strip()):
+                max_cap = -1.0
+            else:
+                parsed_cap = float(raw_cap)
+                max_cap = -1.0 if parsed_cap <= 0 else parsed_cap
+
             payload = {
-                "label": str(row[2] or nid),
-                "quantity": max(0.0, float(row[3] or 0)),
-                "maxCapacity": max(0.0, float(row[4] or 0)),
-                "safetyStock": max(0.0, float(row[5] or 0)),
-                "kanbanCards": max(0, int(float(row[6] or 0))),
+                "label": str(row[2]).strip() if len(row) > 2 and row[2] not in (None, "") else nid,
+                "quantity": max(0.0, _opt_float(row[3] if len(row) > 3 else None, 0.0)),
+                "maxCapacity": max_cap,
+                "safetyStock": max(0.0, _opt_float(row[5] if len(row) > 5 else None, 0.0)),
+                "kanbanCards": max(0, _opt_int(row[6] if len(row) > 6 else None, 0)),
             }
             if nid in nodes_by_id:
                 nodes_by_id[nid].type = ntype  # type: ignore[assignment]

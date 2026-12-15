@@ -14,8 +14,6 @@ import random
 from collections import deque
 from dataclasses import dataclass, field
 
-import numpy as np
-
 from backend.kpi_engine import (
     MATERIAL_FLOW_KINDS,
     _order_material_nodes,
@@ -39,6 +37,25 @@ from backend.schemas import (
     VsmNode,
     WipTimePointOut,
 )
+
+
+def _mean(vals: list[float]) -> float:
+    return sum(vals) / len(vals) if vals else 0.0
+
+
+def _percentile(vals: list[float], pct: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    if len(s) == 1:
+        return float(s[0])
+    rank = (pct / 100.0) * (len(s) - 1)
+    lo = int(math.floor(rank))
+    hi = int(math.ceil(rank))
+    if lo == hi:
+        return float(s[lo])
+    frac = rank - lo
+    return float(s[lo] + (s[hi] - s[lo]) * frac)
 
 
 @dataclass
@@ -1814,9 +1831,8 @@ def _run_single_replication(
     service_level = (fulfilled_demand / total_demand_events * 100.0) if total_demand_events > 0 else 100.0
 
     if lead_times_days:
-        lt_arr = np.array(lead_times_days, dtype=float)
-        avg_lt = float(np.mean(lt_arr))
-        p95_lt = float(np.percentile(lt_arr, 95))
+        avg_lt = _mean(lead_times_days)
+        p95_lt = _percentile(lead_times_days, 95.0)
     else:
         avg_lt = avg_wip_all / max(daily_tp, 1e-6) if daily_tp > 0 else 0.0
         p95_lt = avg_lt
@@ -1840,6 +1856,7 @@ def _run_single_replication(
         for i in range(n_days)
     ]
 
+    customer_ship_daily = float(fulfilled_demand) / max(measure_days, 1e-6)
     total_scrap = float(sum(p.scrap_units for p in processes))
     return (
         rep_summary,
@@ -1854,6 +1871,7 @@ def _run_single_replication(
         prod_completed,
         prod_demand_events,
         prod_fulfilled,
+        customer_ship_daily,
     )
 
 
@@ -1929,6 +1947,7 @@ def run_discrete_simulation(
     all_scrap: list[float] = []
     all_lt_samples: list[float] = []
     all_daily: list[list[DailySimPointOut]] = []
+    all_ship_daily: list[float] = []
     agg_prod_lt: dict[int, list[float]] = {i: [] for i in range(len(cum_weights))}
     agg_prod_comp: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
     agg_prod_dem: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
@@ -1949,6 +1968,7 @@ def run_discrete_simulation(
             p_comp,
             p_dem,
             p_ful,
+            c_ship_daily,
         ) = _run_single_replication(
             graph=graph,
             demand=demand,
@@ -1968,6 +1988,7 @@ def run_discrete_simulation(
         all_scrap.append(scrap)
         all_lt_samples.extend(lt_samples)
         all_daily.append(d_series)
+        all_ship_daily.append(c_ship_daily)
         for pi in range(len(cum_weights)):
             agg_prod_lt[pi].extend(p_lt.get(pi, []))
             agg_prod_comp[pi] += float(p_comp.get(pi, 0))
@@ -2045,10 +2066,9 @@ def run_discrete_simulation(
     max_wip = max((p.total_wip for p in agg_wip_series), default=avg_wip)
 
     if all_lt_samples:
-        arr = np.array(all_lt_samples, dtype=float)
-        avg_lt = float(np.mean(arr))
-        p50_lt = float(np.percentile(arr, 50))
-        p95_lt = float(np.percentile(arr, 95))
+        avg_lt = _mean(all_lt_samples)
+        p50_lt = _percentile(all_lt_samples, 50.0)
+        p95_lt = _percentile(all_lt_samples, 95.0)
     else:
         avg_lt = sum(r.avg_lead_time_days for r in rep_summaries) / n_rep
         p50_lt = avg_lt
@@ -2103,9 +2123,8 @@ def run_discrete_simulation(
             p_ful_ev = agg_prod_ful.get(pi, 0)
             p_srv = (p_ful_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
             if p_lts:
-                p_arr = np.array(p_lts, dtype=float)
-                p_avg_lt = float(np.mean(p_arr))
-                p_p95_lt = float(np.percentile(p_arr, 95))
+                p_avg_lt = _mean(p_lts)
+                p_p95_lt = _percentile(p_lts, 95.0)
                 if threshold_hours > 0:
                     thresh_days = (threshold_hours * 3600.0) / avail_sec
                     p_otd = (sum(1 for x in p_lts if x <= thresh_days) / len(p_lts)) * 100.0
@@ -2137,6 +2156,23 @@ def run_discrete_simulation(
         static_lt=static_kpis.total_lead_time_days,
     )
 
+    measure_days_outer = max(1e-6, config.sim_days - min(config.warmup_days, config.sim_days * 0.8))
+    cust_daily_ship = sum(all_ship_daily) / n_rep if all_ship_daily else avg_tp
+    bn_static_proc = next(
+        (p for p in agg_procs if p.node_id == static_kpis.bottleneck_node_id),
+        bn,
+    )
+    bn_daily_out = (bn_static_proc.completed_units / measure_days_outer) if bn_static_proc else avg_tp
+    init_wip_days = static_kpis.total_wip_units / max(demand, 1e-6)
+    warmup_warn: str | None = None
+    if init_wip_days > config.warmup_days + 0.5 and (
+        avg_tp > bn_daily_out * 1.03 or avg_tp > demand * 1.03
+    ):
+        warmup_warn = (
+            f"当前期初库存约合 {init_wip_days:.1f} 天需求，高于预热期 {config.warmup_days:.1f} 天；"
+            f"末道日均完工（{avg_tp:.1f} 件/天）含期初在制品消化，建议将预热期设为 ≥ {math.ceil(init_wip_days)} 天以观察稳态产出。"
+        )
+
     return SimulationResultOut(
         avg_daily_throughput=round(avg_tp, 1),
         target_daily_demand=round(demand, 1),
@@ -2166,6 +2202,9 @@ def run_discrete_simulation(
         pps_disposition_hours=round(pps_hours, 2),
         formula_deviations=des_deviations,
         product_metrics=agg_product_metrics,
+        bottleneck_daily_output=round(bn_daily_out, 1),
+        customer_daily_shipments=round(cust_daily_ship, 1),
+        warmup_warning=warmup_warn,
     )
 
 

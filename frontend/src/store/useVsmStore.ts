@@ -10,7 +10,7 @@ import {
   type Node,
   type NodeChange,
 } from '@xyflow/react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import { useUiStore } from './useUiStore';
 import type {
   AlternativeDetail,
@@ -38,10 +38,15 @@ import { autoLayoutVsm } from '../utils/layout';
 import { getNodeFallbackSize, MATERIAL_FLOW_KINDS } from '../utils/edgeGeometry';
 
 let kpiDebounceTimer: number | undefined;
+let editHistoryTimer: number | undefined;
+let editHistoryKey: string | null = null;
+let lastKpiErrMsg = '';
+let lastKpiErrAt = 0;
 
 interface GraphSnapshot {
   nodes: Node<VsmNodeData>[];
   edges: Edge<VsmEdgeData>[];
+  label?: string;
 }
 
 const MAX_HISTORY = 40;
@@ -144,6 +149,7 @@ export interface VsmState {
   deleteEdgeById: (edgeId: string) => void;
   deleteSelected: () => void;
   runAutoLayout: () => Promise<void>;
+  recordDragHistory: () => void;
   undo: () => void;
   redo: () => void;
 
@@ -378,16 +384,28 @@ export const useVsmStore = create<VsmState>((set, get) => {
     }, 180);
   };
 
-  const pushHistory = () => {
+  const pushHistory = (label?: string) => {
     const { nodes, edges, past } = get();
     const snap: GraphSnapshot = {
       nodes: nodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
       edges: edges.map((e) => ({ ...e, data: e.data ? { ...e.data } : { flowKind: 'push' } })),
+      label,
     };
     set({
       past: [...past.slice(-(MAX_HISTORY - 1)), snap],
       future: [],
     });
+  };
+
+  const pushCoalescedEditHistory = (key: string, label: string) => {
+    if (editHistoryKey !== key) {
+      pushHistory(label);
+      editHistoryKey = key;
+    }
+    window.clearTimeout(editHistoryTimer);
+    editHistoryTimer = window.setTimeout(() => {
+      editHistoryKey = null;
+    }, 600);
   };
 
   const guardUnsaved = async (
@@ -1045,6 +1063,8 @@ export const useVsmStore = create<VsmState>((set, get) => {
     },
 
     updateNodeData: (nodeId, patch) => {
+      const key = `node:${nodeId}:${Object.keys(patch).sort().join(',')}`;
+      pushCoalescedEditHistory(key, '修改节点参数');
       set((state) => ({
         nodes: state.nodes.map((n) =>
           n.id === nodeId ? { ...n, data: { ...n.data, ...patch } } : n,
@@ -1055,6 +1075,8 @@ export const useVsmStore = create<VsmState>((set, get) => {
     },
 
     updateEdgeData: (edgeId, patch) => {
+      const key = `edge:${edgeId}:${Object.keys(patch).sort().join(',')}`;
+      pushCoalescedEditHistory(key, '修改连线参数');
       set((state) => ({
         edges: state.edges.map((e) =>
           e.id === edgeId
@@ -1137,19 +1159,25 @@ export const useVsmStore = create<VsmState>((set, get) => {
     },
 
     runAutoLayout: async () => {
-      pushHistory();
+      pushHistory('自动布局');
       const laid = await autoLayoutVsm(get().nodes, get().edges);
       set({ nodes: laid, dirty: true, toast: '已完成 elkjs 自动排版' });
       scheduleRecalc();
     },
 
+    recordDragHistory: () => {
+      pushHistory('拖动节点');
+    },
+
     undo: () => {
       const { past, future, nodes, edges } = get();
       if (past.length === 0) return;
+      editHistoryKey = null;
       const prev = past[past.length - 1];
       const curSnap: GraphSnapshot = {
         nodes: nodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
         edges: edges.map((e) => ({ ...e, data: e.data ? { ...e.data } : { flowKind: 'push' } })),
+        label: prev.label,
       };
       set({
         nodes: prev.nodes,
@@ -1159,7 +1187,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
         selectedNodeId: null,
         selectedEdgeId: null,
         dirty: true,
-        toast: '已撤销上一步画布操作',
+        toast: prev.label ? `已撤销「${prev.label}」` : '已撤销上一步画布操作',
       });
       scheduleRecalc();
     },
@@ -1167,10 +1195,12 @@ export const useVsmStore = create<VsmState>((set, get) => {
     redo: () => {
       const { past, future, nodes, edges } = get();
       if (future.length === 0) return;
+      editHistoryKey = null;
       const next = future[0];
       const curSnap: GraphSnapshot = {
         nodes: nodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
         edges: edges.map((e) => ({ ...e, data: e.data ? { ...e.data } : { flowKind: 'push' } })),
+        label: next.label,
       };
       set({
         nodes: next.nodes,
@@ -1180,7 +1210,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
         selectedNodeId: null,
         selectedEdgeId: null,
         dirty: true,
-        toast: '已重做画布操作',
+        toast: next.label ? `已重做「${next.label}」` : '已重做画布操作',
       });
       scheduleRecalc();
     },
@@ -1203,7 +1233,13 @@ export const useVsmStore = create<VsmState>((set, get) => {
         });
         set({ kpis: res });
       } catch (e) {
-        set({ error: e instanceof Error ? e.message : String(e) });
+        const msg = e instanceof Error ? e.message : String(e);
+        const now = Date.now();
+        if (msg !== lastKpiErrMsg || now - lastKpiErrAt > 10000) {
+          lastKpiErrMsg = msg;
+          lastKpiErrAt = now;
+          set({ error: msg });
+        }
       }
     },
 
@@ -1383,6 +1419,34 @@ export const useVsmStore = create<VsmState>((set, get) => {
         set({ projects, toast: '已删除班次日历' });
         scheduleRecalc();
       } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          const ok = await useUiStore.getState().openConfirm({
+            title: '班次日历正在被引用',
+            description: `${e.message}。确认清除这些节点的日历引用并强制删除？`,
+            confirmLabel: '清除引用并删除',
+            destructive: true,
+          });
+          if (!ok) return;
+          try {
+            await api.deleteShiftCalendar(calId, true);
+            const projects = await api.listProjects();
+            const curAlt = get().currentAlternative;
+            set({
+              projects,
+              nodes: get().nodes.map((n) =>
+                n.data.shiftCalendarId === calId
+                  ? { ...n, data: { ...n.data, shiftCalendarId: undefined } }
+                  : n,
+              ),
+              toast: '已清除节点引用并删除班次日历',
+            });
+            if (curAlt) scheduleRecalc();
+            return;
+          } catch (err2) {
+            set({ error: err2 instanceof Error ? err2.message : String(err2) });
+            return;
+          }
+        }
         set({ error: e instanceof Error ? e.message : String(e) });
       }
     },
@@ -1438,6 +1502,30 @@ export const useVsmStore = create<VsmState>((set, get) => {
         const projects = await api.listProjects();
         set({ projects, toast: '已删除产品族' });
       } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          const ok = await useUiStore.getState().openConfirm({
+            title: '产品族正在被引用',
+            description: `${e.message}。确认清除相关节点引用并强制删除？`,
+            confirmLabel: '清除引用并删除',
+            destructive: true,
+          });
+          if (!ok) return;
+          try {
+            await api.deleteProduct(productId, true);
+            const projects = await api.listProjects();
+            set({ projects, toast: '已清除节点引用并删除产品族' });
+            const curAlt = get().currentAlternative;
+            if (curAlt && !get().dirty) {
+              await get().selectAlternative(curAlt.id);
+            } else {
+              scheduleRecalc();
+            }
+            return;
+          } catch (err2) {
+            set({ error: err2 instanceof Error ? err2.message : String(err2) });
+            return;
+          }
+        }
         set({ error: e instanceof Error ? e.message : String(e) });
       }
     },

@@ -555,10 +555,20 @@ export function InspectorPanel() {
               )}
               {numInput(
                 'BOM 上游消耗倍率 (如 2:1)',
-                d.bomMultiplier ?? 1,
+                d.bomMultiplier ?? (selectedNode.type === 'assembly_process' ? 2 : 1),
                 (v) => updateNodeData(selectedNode.id, { bomMultiplier: Math.max(0.1, v) }),
                 1,
                 0.1,
+              )}
+              {edges.some(
+                (edge) =>
+                  edge.target === selectedNode.id &&
+                  typeof edge.data?.bomMultiplier === 'number' &&
+                  edge.data.bomMultiplier > 0,
+              ) && (
+                <div className="inspector-tip">
+                  上游入线已单独配置支线 BOM 倍率，连线设置优先于此处。
+                </div>
               )}
               {numInput(
                 '并行机台数',

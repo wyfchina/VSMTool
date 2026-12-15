@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { CalendarClock, PackagePlus, Play, Trash2 } from 'lucide-react';
+import { AlertTriangle, CalendarClock, PackagePlus, Play, Trash2 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import type { SimulationConfig } from '../types/vsm';
 
@@ -489,6 +489,14 @@ export function SimulationPanel() {
         </div>
       ) : (
         <>
+          {/* 预热期提示（期初库存高于预热期且吞吐高于瓶颈/需求时） */}
+          {res.warmup_warning && (
+            <div className="deviation-banner is-warning" style={{ marginBottom: 10 }}>
+              <AlertTriangle size={15} />
+              <span>{res.warmup_warning}</span>
+            </div>
+          )}
+
           {/* 动态 KPI vs 静态 KPI 总览 */}
           <div className="sim-kpi-row">
             <div className="card-block sim-stat-card">
@@ -496,7 +504,15 @@ export function SimulationPanel() {
               <strong>
                 {res.avg_daily_throughput} / {res.target_daily_demand} 件/天
               </strong>
-              <small>静态理论产能：{res.static_daily_capacity} 件/天</small>
+              <small>
+                静态理论产能：{res.static_daily_capacity} 件/天
+                {typeof res.bottleneck_daily_output === 'number' && res.bottleneck_daily_output > 0
+                  ? ` · 瓶颈产出 ${res.bottleneck_daily_output}`
+                  : ''}
+                {typeof res.customer_daily_shipments === 'number' && res.customer_daily_shipments > 0
+                  ? ` · 客户交付 ${res.customer_daily_shipments}`
+                  : ''}
+              </small>
             </div>
             <div className="card-block sim-stat-card">
               <span>客户需求满足率（服务水平）</span>

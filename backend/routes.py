@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session, selectinload
 from backend.comparison import compare_alternatives, compare_simulations
 from backend.db import get_db
 from backend.excel_io import export_alternative_to_xlsx, import_xlsx_into_graph
-from backend.kpi_engine import calculate_vsm_kpis
+from backend.kpi_engine import _split_product_tokens, calculate_vsm_kpis
 from backend.models import (
     Alternative,
     InformationFlowModel,
@@ -594,7 +594,13 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
             validated_graph = VsmGraph.model_validate(graph_obj)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"图谱数据无效：{exc}") from exc
-        demand = _parse_positive_float(payload.get("customer_demand_per_day"), 400.0, "日客户需求")
+        cust_sum = sum(
+            float((n.data or {}).get("dailyDemand") or 0.0)
+            for n in validated_graph.nodes
+            if n.type == "customer" and float((n.data or {}).get("dailyDemand") or 0.0) > 0
+        )
+        default_dem = cust_sum if cust_sum > 0 else 400.0
+        demand = _parse_positive_float(payload.get("customer_demand_per_day"), default_dem, "日客户需求")
         avail = _parse_positive_float(payload.get("available_time_sec_per_day"), 28800.0, "日有效工时")
         try:
             new_proj = Project(
@@ -641,10 +647,68 @@ def create_product(project_id: str, payload: ProductCreate, db: Session = Depend
 
 
 @router.delete("/products/{product_id}", status_code=204)
-def delete_product(product_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_product(
+    product_id: str, cascade: bool = False, db: Session = Depends(get_db)
+) -> Response:
     prod = db.get(Product, product_id)
     if prod is None:
         raise HTTPException(status_code=404, detail="产品族不存在")
+    proj = _get_project_or_404(db, prod.project_id)
+    prod_keys = {k for k in (prod.name, prod.sku_code, prod.id) if k}
+    refs: list[str] = []
+
+    for alt in proj.alternatives:
+        graph_obj = json.loads(alt.graph_json or '{"nodes":[],"edges":[]}')
+        changed = False
+        for node in graph_obj.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            ndata = node.get("data")
+            if not isinstance(ndata, dict):
+                continue
+            node_lbl = str(ndata.get("label") or node.get("id") or "")
+            hit = False
+
+            raw_pname = str(ndata.get("productName") or "").strip()
+            if raw_pname:
+                toks = _split_product_tokens(raw_pname)
+                kept = [t for t in toks if t not in prod_keys]
+                if len(kept) != len(toks):
+                    hit = True
+                    if cascade:
+                        if kept:
+                            ndata["productName"] = ", ".join(kept)
+                        else:
+                            ndata.pop("productName", None)
+                        changed = True
+
+            entries = ndata.get("productEntries")
+            if isinstance(entries, list):
+                kept_entries = [
+                    r
+                    for r in entries
+                    if not (
+                        isinstance(r, dict)
+                        and str(r.get("productName") or "").strip() in prod_keys
+                    )
+                ]
+                if len(kept_entries) != len(entries):
+                    hit = True
+                    if cascade:
+                        ndata["productEntries"] = kept_entries
+                        changed = True
+
+            if hit:
+                refs.append(f"{alt.name}/{node_lbl}")
+        if cascade and changed:
+            alt.graph_json = json.dumps(graph_obj, ensure_ascii=False)
+
+    if refs and not cascade:
+        raise HTTPException(
+            status_code=409,
+            detail=f"产品族「{prod.name}」正被以下节点引用：{'、'.join(refs[:5])}",
+        )
+
     db.delete(prod)
     db.commit()
     return Response(status_code=204)
@@ -718,10 +782,39 @@ def update_shift_calendar(
 
 
 @router.delete("/shift-calendars/{cal_id}", status_code=204)
-def delete_shift_calendar(cal_id: str, db: Session = Depends(get_db)) -> Response:
+def delete_shift_calendar(
+    cal_id: str, cascade: bool = False, db: Session = Depends(get_db)
+) -> Response:
     cal = db.get(ShiftCalendar, cal_id)
     if cal is None:
         raise HTTPException(status_code=404, detail="班次日历不存在")
+    proj = _get_project_or_404(db, cal.project_id)
+    refs: list[str] = []
+
+    for alt in proj.alternatives:
+        graph_obj = json.loads(alt.graph_json or '{"nodes":[],"edges":[]}')
+        changed = False
+        for node in graph_obj.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            ndata = node.get("data")
+            if not isinstance(ndata, dict):
+                continue
+            if ndata.get("shiftCalendarId") == cal_id:
+                node_lbl = str(ndata.get("label") or node.get("id") or "")
+                refs.append(f"{alt.name}/{node_lbl}")
+                if cascade:
+                    ndata.pop("shiftCalendarId", None)
+                    changed = True
+        if cascade and changed:
+            alt.graph_json = json.dumps(graph_obj, ensure_ascii=False)
+
+    if refs and not cascade:
+        raise HTTPException(
+            status_code=409,
+            detail=f"班次日历「{cal.name}」正被以下节点引用：{'、'.join(refs[:5])}",
+        )
+
     db.delete(cal)
     db.commit()
     return Response(status_code=204)
@@ -808,6 +901,18 @@ def clone_alternative(
         graph_json=src.graph_json,
     )
     db.add(cloned)
+    db.flush()
+    vsm4 = db.scalar(
+        select(InformationFlowModel).where(InformationFlowModel.alternative_id == src.id)
+    )
+    if vsm4 is not None:
+        db.add(
+            InformationFlowModel(
+                alternative_id=cloned.id,
+                model_json=vsm4.model_json,
+                digital_score=vsm4.digital_score,
+            )
+        )
     proj.updated_at = _utcnow()
     db.commit()
     db.refresh(cloned)

@@ -481,6 +481,9 @@ class SimulationResultOut(BaseModel):
     pps_disposition_hours: float = 0.0
     formula_deviations: list[FormulaDeviationNoticeOut] = Field(default_factory=list)
     product_metrics: list[ProductSimMetricOut] = Field(default_factory=list)
+    bottleneck_daily_output: float = 0.0
+    customer_daily_shipments: float = 0.0
+    warmup_warning: str | None = None
 
 
 class SimCompareRequest(BaseModel):

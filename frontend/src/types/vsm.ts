@@ -482,6 +482,9 @@ export interface SimulationResult {
   pps_disposition_hours?: number;
   formula_deviations?: FormulaDeviationNotice[];
   product_metrics?: ProductSimMetric[];
+  bottleneck_daily_output?: number;
+  customer_daily_shipments?: number;
+  warmup_warning?: string | null;
 }
 
 export interface SimCompareRequest {

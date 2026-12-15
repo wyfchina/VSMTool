@@ -1153,7 +1153,16 @@ def calculate_vsm_kpis(
     )
 
     connected_ids = {n.id for n in ordered_nodes}
-    warnings = validate_vsm_graph(graph, process_metrics, connected_ids, worker_pool_metrics)
+    warnings = validate_vsm_graph(
+        graph,
+        process_metrics,
+        connected_ids,
+        worker_pool_metrics,
+        takt_time_sec=takt_time_sec,
+        customer_demand_per_day=demand,
+        shift_calendars=shift_calendars,
+        products=products,
+    )
 
     total_ds_nodes = sum(ds_counts.values())
     estimate_ratio = (
@@ -1179,6 +1188,7 @@ def calculate_vsm_kpis(
         matrix_ratios=matrix_ratios,
         bounded_buffers=bounded_buffers,
         data_source_summary=data_source_summary,
+        graph=graph,
     )
 
     return VsmKpiOut(
@@ -1222,6 +1232,7 @@ def _detect_static_formula_deviations(
     matrix_ratios: list[tuple[str, float]],
     bounded_buffers: list[tuple[str, float]],
     data_source_summary: DataSourceSummaryOut,
+    graph: VsmGraph | None = None,
 ) -> list[FormulaDeviationNoticeOut]:
     """主动识别多品种高频换型、强非稳态拥堵、紧耦合阻塞与估算数据占比偏高引起的静态公式偏差风险。"""
     notices: list[FormulaDeviationNoticeOut] = []
@@ -1312,18 +1323,25 @@ def _detect_static_formula_deviations(
             )
         )
 
-    # 3. 紧耦合 / 潜在严重阻塞偏差
+    # 3. 紧耦合 / 潜在严重阻塞偏差（仅按真实物料连线检查无缓冲直连工序对）
     pm_map = {pm.node_id: pm for pm in process_metrics}
     tight_pairs: list[str] = []
-    for i in range(len(ordered_nodes) - 1):
-        u_node, v_node = ordered_nodes[i], ordered_nodes[i + 1]
-        if u_node.id in pm_map and v_node.id in pm_map:
-            pu, pv = pm_map[u_node.id], pm_map[v_node.id]
-            if pu.effective_cycle_sec > 0 and (
-                pv.effective_cycle_sec / pu.effective_cycle_sec >= 1.25
-                or pv.load_ratio_pct - pu.load_ratio_pct >= 15.0
-            ):
-                tight_pairs.append(f"「{pu.label} → {pv.label}」无缓冲直连且下游更慢")
+    if graph is not None:
+        seen_pairs: set[tuple[str, str]] = set()
+        for edge in graph.edges:
+            if str((edge.data or {}).get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+                continue
+            if edge.source in pm_map and edge.target in pm_map and edge.source != edge.target:
+                pair = (edge.source, edge.target)
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                pu, pv = pm_map[edge.source], pm_map[edge.target]
+                if pu.effective_cycle_sec > 0 and (
+                    pv.effective_cycle_sec / pu.effective_cycle_sec >= 1.25
+                    or pv.load_ratio_pct - pu.load_ratio_pct >= 15.0
+                ):
+                    tight_pairs.append(f"「{pu.label} → {pv.label}」无缓冲直连且下游更慢")
     if bounded_buffers or tight_pairs:
         reasons = [f"缓冲「{lbl}」容量仅 {days:.2f} 天需求" for lbl, days in bounded_buffers[:2]]
         reasons.extend(tight_pairs[:2])
@@ -1571,6 +1589,11 @@ def validate_vsm_graph(
     process_metrics: list[ProcessMetricOut],
     connected_ids: set[str],
     worker_pool_metrics: list[WorkerPoolMetricOut] | None = None,
+    *,
+    takt_time_sec: float | None = None,
+    customer_demand_per_day: float | None = None,
+    shift_calendars: dict[str, float] | None = None,
+    products: list[ProductOut] | None = None,
 ) -> list[ValidationWarningOut]:
     """对标 SimVSM ModelValidator：检查价值流建模完整性与参数合理性。"""
     warnings: list[ValidationWarningOut] = []
@@ -1607,6 +1630,17 @@ def validate_vsm_graph(
     }
     for node in graph.nodes:
         label = str(node.data.get("label") or node.id)
+        if shift_calendars is not None:
+            cal_id = str((node.data or {}).get("shiftCalendarId") or "").strip()
+            if cal_id and cal_id not in shift_calendars:
+                warnings.append(
+                    ValidationWarningOut(
+                        severity="warning",
+                        node_id=node.id,
+                        code="missing_shift_calendar",
+                        message=f"节点「{label}」引用的班次日历已不存在，当前回退使用方案默认工时",
+                    )
+                )
         if node.type in material_types and node.id not in connected_ids:
             warnings.append(
                 ValidationWarningOut(
@@ -1645,14 +1679,60 @@ def validate_vsm_graph(
 
     for pm in process_metrics:
         if pm.exceeds_takt:
+            if (
+                takt_time_sec is not None
+                and pm.node_takt_time_sec > 0
+                and abs(pm.node_takt_time_sec - takt_time_sec) > 0.05
+            ):
+                msg = (
+                    f"工序「{pm.label}」有效周期 {pm.effective_cycle_sec:.2f}s 超出本工序节拍 "
+                    f"{pm.node_takt_time_sec:.2f}s（客户节拍 {takt_time_sec:.2f}s，BOM/良率倍率 {pm.bom_multiplier:g}），"
+                    f"负荷 {pm.load_ratio_pct:.0f}%"
+                )
+            else:
+                msg = f"工序「{pm.label}」有效周期 {pm.effective_cycle_sec}s 超出客户节拍（负荷 {pm.load_ratio_pct:.0f}%）"
             warnings.append(
                 ValidationWarningOut(
                     severity="warning",
                     node_id=pm.node_id,
                     code="exceeds_takt",
-                    message=f"工序「{pm.label}」有效周期 {pm.effective_cycle_sec}s 超出客户节拍（负荷 {pm.load_ratio_pct:.0f}%）",
+                    message=msg,
                 )
             )
+
+    if customer_demand_per_day is not None:
+        cust_demands = [
+            _to_float((n.data or {}).get("dailyDemand"), 0.0)
+            for n in graph.nodes
+            if n.type == "customer" and n.id in connected_ids
+        ]
+        valid_cust_demands = [d for d in cust_demands if d > 0]
+        if valid_cust_demands and abs(sum(valid_cust_demands) - customer_demand_per_day) > 0.5:
+            warnings.append(
+                ValidationWarningOut(
+                    severity="warning",
+                    code="demand_mismatch",
+                    message=(
+                        f"客户节点日需求之和（{sum(valid_cust_demands):g} 件/天）与方案参数"
+                        f"（{customer_demand_per_day:g} 件/天）不一致，节拍计算当前按方案参数执行"
+                    ),
+                )
+            )
+        if products and len(products) >= 2:
+            prod_sum = sum(float(p.daily_demand) for p in products if p.daily_demand > 0)
+            if prod_sum > 0 and abs(prod_sum - customer_demand_per_day) > max(
+                0.5, customer_demand_per_day * 0.01
+            ):
+                warnings.append(
+                    ValidationWarningOut(
+                        severity="warning",
+                        code="product_demand_mismatch",
+                        message=(
+                            f"多产品需求合计（{prod_sum:g} 件/天）与方案总需求"
+                            f"（{customer_demand_per_day:g} 件/天）不一致"
+                        ),
+                    )
+                )
 
     m_starts = [
         n for n in graph.nodes
