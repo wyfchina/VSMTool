@@ -1,0 +1,164 @@
+import { useEffect, useState } from 'react';
+import * as AlertDialog from '@radix-ui/react-alert-dialog';
+import * as Dialog from '@radix-ui/react-dialog';
+import { X } from 'lucide-react';
+import { useUiStore } from '../../store/useUiStore';
+
+const SHORTCUT_ITEMS: Array<[string, string]> = [
+  ['Ctrl+S', '保存当前方案'],
+  ['Ctrl+Z', '撤销画布操作'],
+  ['Ctrl+Y', '重做画布操作'],
+  ['Delete', '删除选中节点或连线'],
+  ['D', '打开 / 关闭诊断抽屉'],
+  ['?', '打开快捷键帮助'],
+  ['Esc', '关闭抽屉或弹窗'],
+];
+
+export function AppDialogs() {
+  const confirmModal = useUiStore((s) => s.confirmModal);
+  const resolveConfirm = useUiStore((s) => s.resolveConfirm);
+  const promptModal = useUiStore((s) => s.promptModal);
+  const resolvePrompt = useUiStore((s) => s.resolvePrompt);
+  const shortcutsHelpOpen = useUiStore((s) => s.shortcutsHelpOpen);
+  const setShortcutsHelpOpen = useUiStore((s) => s.setShortcutsHelpOpen);
+
+  const [draft, setDraft] = useState('');
+
+  useEffect(() => {
+    if (promptModal) {
+      setDraft(promptModal.defaultValue ?? '');
+    }
+  }, [promptModal]);
+
+  return (
+    <>
+      {/* 全局确认弹窗 */}
+      <AlertDialog.Root
+        open={Boolean(confirmModal)}
+        onOpenChange={(open) => {
+          if (!open && confirmModal) resolveConfirm(false);
+        }}
+      >
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="rdx-overlay" />
+          <AlertDialog.Content className="rdx-dialog">
+            <div className="rdx-dialog-head">
+              <AlertDialog.Title className="rdx-dialog-title">
+                {confirmModal?.title}
+              </AlertDialog.Title>
+            </div>
+            <AlertDialog.Description className="rdx-dialog-body">
+              {confirmModal?.description}
+            </AlertDialog.Description>
+            <div className="rdx-dialog-foot">
+              <AlertDialog.Cancel asChild>
+                <button
+                  type="button"
+                  className="rdx-btn-secondary"
+                  onClick={() => resolveConfirm(false)}
+                >
+                  {confirmModal?.cancelLabel ?? '取消'}
+                </button>
+              </AlertDialog.Cancel>
+              <AlertDialog.Action asChild>
+                <button
+                  type="button"
+                  className={confirmModal?.destructive ? 'rdx-btn-danger' : 'rdx-btn-primary'}
+                  onClick={() => resolveConfirm(true)}
+                >
+                  {confirmModal?.confirmLabel ?? '确认'}
+                </button>
+              </AlertDialog.Action>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+
+      {/* 全局单行输入弹窗 */}
+      <Dialog.Root
+        open={Boolean(promptModal)}
+        onOpenChange={(open) => {
+          if (!open && promptModal) resolvePrompt(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="rdx-overlay" />
+          <Dialog.Content className="rdx-dialog">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                resolvePrompt(draft);
+              }}
+            >
+              <div className="rdx-dialog-head">
+                <Dialog.Title className="rdx-dialog-title">
+                  {promptModal?.title}
+                </Dialog.Title>
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    className="hdr-icon-btn"
+                    onClick={() => resolvePrompt(null)}
+                    aria-label="关闭"
+                  >
+                    <X size={16} />
+                  </button>
+                </Dialog.Close>
+              </div>
+              <div className="rdx-dialog-body">
+                {promptModal?.description && <div>{promptModal.description}</div>}
+                <input
+                  type="text"
+                  autoFocus
+                  className="rdx-dialog-input"
+                  value={draft}
+                  placeholder={promptModal?.placeholder}
+                  onChange={(e) => setDraft(e.target.value)}
+                />
+              </div>
+              <div className="rdx-dialog-foot">
+                <button
+                  type="button"
+                  className="rdx-btn-secondary"
+                  onClick={() => resolvePrompt(null)}
+                >
+                  {promptModal?.cancelLabel ?? '取消'}
+                </button>
+                <button type="submit" className="rdx-btn-primary">
+                  {promptModal?.confirmLabel ?? '确定'}
+                </button>
+              </div>
+            </form>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* 快捷键参考弹窗 */}
+      <Dialog.Root open={shortcutsHelpOpen} onOpenChange={setShortcutsHelpOpen}>
+        <Dialog.Portal>
+          <Dialog.Overlay className="rdx-overlay" />
+          <Dialog.Content className="rdx-dialog">
+            <div className="rdx-dialog-head">
+              <Dialog.Title className="rdx-dialog-title">快捷键参考</Dialog.Title>
+              <Dialog.Close asChild>
+                <button type="button" className="hdr-icon-btn" aria-label="关闭">
+                  <X size={16} />
+                </button>
+              </Dialog.Close>
+            </div>
+            <div className="rdx-dialog-body">
+              <div className="rdx-shortcuts-grid">
+                {SHORTCUT_ITEMS.map(([keyLabel, desc]) => (
+                  <div key={keyLabel} className="rdx-shortcut-row">
+                    <span>{desc}</span>
+                    <span className="rdx-kbd">{keyLabel}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </>
+  );
+}

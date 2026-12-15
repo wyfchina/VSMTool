@@ -1,0 +1,229 @@
+# VSMTool 数据字典（v1.0）
+
+本文档定义 SQLite 数据库实体表与 VSM 图谱 JSON 结构，覆盖 Phase 1 已实现字段以及 Phase 2–4 预留扩展表。
+
+---
+
+## 1. SQLite 核心表结构（默认路径：`output/vsmtool.db`）
+
+### 1.1 `projects`（项目主表 · Phase 1）
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `id` | `TEXT (PK)` | UUID 主键 |
+| `name` | `TEXT` | 项目名称 |
+| `description` | `TEXT` | 项目背景与范围说明 |
+| `customer_demand_per_day` | `REAL` | 默认日客户需求量（件/天） |
+| `available_time_sec_per_day` | `REAL` | 默认日有效工作时间（秒/天，如 28800 = 8 小时） |
+| `created_at` | `DATETIME` | 创建时间（UTC） |
+| `updated_at` | `DATETIME` | 更新时间（UTC） |
+
+### 1.2 `alternatives`（多方案/场景表 · Phase 1）
+用于在同一项目下保存多个价值流方案（例如「现状图 As-Is」「未来图 To-Be」「精益改善方案 B」）。
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `id` | `TEXT (PK)` | UUID 主键 |
+| `project_id` | `TEXT (FK)` | 所属项目 ID（级联删除） |
+| `name` | `TEXT` | 方案名称 |
+| `description` | `TEXT` | 方案变更说明 |
+| `is_main` | `BOOLEAN` | 是否为主基线方案（如现状图） |
+| `sort_index` | `INTEGER` | 展示排序序号 |
+| `customer_demand_per_day` | `REAL` | 方案级日客户需求（可覆盖项目默认值） |
+| `available_time_sec_per_day` | `REAL` | 方案级日有效工时（秒/天） |
+| `graph_json` | `TEXT` | 序列化的 VSM 画布图谱 JSON（`nodes` + `edges` + `viewport`） |
+| `updated_at` | `DATETIME` | 更新时间 |
+
+### 1.3 `products`（产品族表 · Phase 1 预置 / Phase 2 混线仿真使用）
+| 字段 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `id` | `TEXT (PK)` | UUID 主键 |
+| `project_id` | `TEXT (FK)` | 所属项目 ID |
+| `name` | `TEXT` | 产品/产品族名称 |
+| `sku_code` | `TEXT` | 产品编码 |
+| `daily_demand` | `REAL` | 日需求量（件/天） |
+| `mix_ratio` | `REAL` | 需求占比（0–1） |
+
+### 1.4 后续阶段预留扩展表（已在 ORM 中建表）
+- `shift_calendars`（Phase 2）：`id`, `project_id`, `name`, `shifts_json`（班次起止与休息规则）。
+- `simulation_runs`（Phase 2）：`id`, `alternative_id`, `status`, `config_json`, `result_json`, `created_at`。
+- `information_flows`（Phase 3 · 边级元数据）：`id`, `alternative_id`, `edge_id`, `medium`（`paper`/`manual`/`excel`/`kanban`/`mes`/`erp`）, `frequency`, `usage_type`, `digital_score`。
+- `information_flow_models`（Phase 3 · VSM 4.0 泳道矩阵持久化）：`id`, `alternative_id`（唯一外键）, `model_json`（序列化的 `Vsm4DiagramModel`）, `updated_at`。
+- `resilience_scenarios`（Phase 3 · 韧性扰动）：`id`, `alternative_id`, `name`, `disruption_type`, `target_node_id`, `duration_hours`, `severity`, `result_json`。
+
+---
+
+## 2. VSM 图谱 JSON Schema（`alternatives.graph_json`）
+
+### 2.1 节点类型（`nodes[]`）
+每个节点遵循 React Flow 兼容结构 `{ id, type, position: { x, y }, data: { ... } }`：
+
+| `type` | 中文业务名称 | 核心 `data` 参数 |
+| :--- | :--- | :--- |
+| `supplier` | 供应商 | `label`, `productName`, `packagingSize`, `restockingTimeSec`, `restockingTimePerOrder`, `deliveryFrequencyDays`, `batchSize`, `reliabilityPct`, `shiftCalendarId` |
+| `process` / `assembly_process` | 生产 / 组装工序 | `label`, `productName`, `productEntries[]`（多产品 CT/良率）, `foreignOrders[]`（共享机台外部订单占用）, `isValueAdding`, `cycleTimeSec`, `changeoverTimeSec`, `setupMode` (`simple`/`matrix`), `setupMatrix`, `batchSize`, `transferQuantity`, `bomMultiplier`, `machines`, `operators`, `uptimePct`, `availabilityBasis`, `mttrSec`, `yieldPct`, `scrapRatePct`, `reworkRatePct`, `reworkAtStation`, `minReworkSec`/`maxReworkSec`, `exitStrategy`, `allBaseProdInStorageNecessary`, `shiftCalendarId`, `measurementPoint` |
+| `lead_process` | 通过时间工序 | `label`, `leadTimeMin`（固定通过时间/分）, `maxConcurrency`（最大并行批次）, `isValueAdding`, `measurementPoint` |
+| `inventory` / `fifo_lane` | 库存 / FIFO 通道 | `label`, `productName`, `productEntries[]`, `quantity`, `delayTimeSec`（入库延期秒数）, `maxCapacity`（`-1` 表无限）, `isFifo`, `measurementPoint` |
+| `supermarket` | 超市（拉动缓冲） | `label`, `productName`, `productEntries[]`, `quantity`, `safetyStock`, `reorderPoint`, `maxStock`/`maxCapacity`, `kanbanCards`, `delayTimeSec`, `stockCheckIntervalSec`, `measurementPoint` |
+| `customer` | 客户 | `label`, `dailyDemand`（日需求量）, `shiftCount`（班次数）, `packSize`（包装批量）, `leadTimeThresholdHours`（交付阈值小时）, `shiftCalendarId` |
+| `control` | 生产控制中心 | `label`, `systemType`, `planningHorizon`, `dispositionIntervalHours`（PPS排程间隔小时）, `extraLotSize`（额外计划批量） |
+| `transport_node` / `internal_transport` | 外部 / 内部物流 | `label`, `transportationTimeMin`, `wayBackTimeMin`, `numberOfTransporters`, `vehicleCapacity`, `useLoadingTimeout`, `loadingTimeoutMin`, `minCarriersForDeparture`, `exitStrategy`, `shiftCalendarId`, `transitDays`, `tripsPerDay`, `measurementPoint` |
+| `heijunka` | 均衡箱（OXOX） | `label`, `intervalText`（均衡排程模式）, `pitchSec`（节拍间隔秒数） |
+| `kaizen` | Kaizen 改善爆破贴 | `label`, `priority`（优先级：`高`/`中`/`低`）, `owner`（责任人）, `text`（改善动作说明） |
+| `comment` | 现场注释便签 | `label`, `text`（批注内容） |
+
+### 2.2 连线类型（`edges[]`）
+每条连线包含 `{ id, source, target, type, data: { flowKind, label, transitDays, medium } }`：
+
+| `flowKind` | 所属大类 | 中文业务名称 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `push` | 物料流 | 推式物料流 | 黑白虚实条纹箭头，按上游计划推入下游 |
+| `pull` | 物料流 | 拉式物料流 | 实线箭头，由下游看板/超市触发拉动 |
+| `fifo` | 物料流 | FIFO 先进先出通道 | 限定容量与顺序的流转通道 |
+| `transport` | 物料流 | 外部运输 | 供应商发运或客户交付（可填 `transitDays` 在途天数） |
+| `info_electronic` | 信息流 | 电子信息流 | 折线/闪电风格，ERP/EDI/MES 电子传递 |
+| `info_manual` | 信息流 | 人工 / 看板信息流 | 虚线箭头，纸质工单、看板卡或人工调度 |
+
+---
+
+## 3. 静态 KPI 响应结构（`GET /api/alternatives/{id}/kpis`）
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `takt_time_sec` | 客户节拍时间（秒/件） |
+| `total_va_sec` | 总增值时间（秒） |
+| `total_nva_sec` | 总非增值等待时间（秒） |
+| `total_lead_time_sec` | 总生产前置期 PLT（秒） |
+| `total_lead_time_days` | 总前置期（折算工作天数） |
+| `va_ratio_pct` | 增值比 `VA / PLT * 100`（%） |
+| `total_wip_units` | 系统总在制品库存（件） |
+| `total_operators` | 总操作人数 |
+| `bottleneck_node_id` / `bottleneck_label` | 瓶颈工序 ID 与名称 |
+| `bottleneck_effective_ct_sec` | 瓶颈有效周期时间（秒/件） |
+| `line_balance_efficiency_pct` | 线平衡率（%） |
+| `theoretical_daily_capacity` | 瓶颈决定的理论最大日产能（件/天） |
+| `static_flow_grade` | 静态流动等级（`PLT / VA` 比值，保留 2 位小数，越低流动越顺畅） |
+| `measurement_range_label` | 若设置成对度量起终点，返回 `"起点 → 终点"` 区间标签；否则为 `null` |
+| `process_metrics[]` | 每道工序的详细拆分（净加工、换型分摊、损失时间、有效周期、节拍负荷率、是否超节拍、`epei_days`、`is_value_adding`、`node_takt_time_sec`、`bom_multiplier`、`process_kind`、`product_ct_breakdown`、`accepted_products`、`routed_daily_demand`、`foreign_load_pct`、`foreign_equiv_sec_per_unit`、`foreign_occupied_min_per_day`） |
+| `timeline_segments[]` | 底部 VSM 关键路径时间阶梯线序列（单路径为全线，多供应商并行或汇合时取最长关键路径的 `va` 与 `nva` 阶段） |
+| `stream_timelines[]` | 按物料流向拆分的多组独立时序列表（含 `stream_id`、`label`、`is_critical`、独立 PLT/VA/流动等级与 `segments[]`；多分支时前端默认展开多组对比，总览指标按关键路径取值而不叠加并行分支） |
+| `warnings[]` | 静态模型校验告警列表（每项包含 `severity`: `warning`/`error`, `node_id`, `code`, `message`） |
+
+---
+
+## 4. 离散事件仿真响应结构（Phase 2 · `POST /api/alternatives/{id}/simulate`）
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `avg_daily_throughput` / `target_daily_demand` | 仿真实际日均产出与客户目标日需求（件/天） |
+| `service_level_pct` / `on_time_delivery_pct` | 客户需求满足率与交付阈值内准交率（OTD%） |
+| `pps_disposition_hours` | 控制中心生效的 PPS 排程间隔（小时，0 表示连续实时触发） |
+| `avg_lead_time_days` / `p50_lead_time_days` / `p95_lead_time_days` | 仿真前置期均值、中位数与 95 分位值（天） |
+| `avg_wip_units` / `max_wip_units` | 仿真平均与峰值在制品库存（件） |
+| `sim_bottleneck_node_id` / `sim_bottleneck_util_pct` | 仿真综合负荷最高瓶颈工序及利用率（加工%+换型%） |
+| `process_metrics[]` | 工序五态占比（`working_pct` / `changeover_pct` / `breakdown_pct` / `blocked_pct` / `starved_pct`、`foreign_working_pct` / `foreign_completed_units`）及完工/报废/返工数 |
+| `buffer_metrics[]` | 缓冲与超市节点的 `avg_wip`、`max_wip`、`end_wip`、`avg_wait_days` 与 `kanban_triggers` |
+| `wip_series[]` | 随仿真天数变化的 `total_wip`、`cumulative_output` 与分缓冲曲线采样点 |
+| `replication_summaries[]` | 各独立随机种子的蒙特卡洛单次结果明细 |
+| `product_metrics[]` | 多产品仿真分 SKU KPI 明细（`product_name`、`target_daily_demand`、`avg_daily_throughput`、`total_completed_units`、`avg_lead_time_days`、`p95_lead_time_days`、`service_level_pct`、`on_time_delivery_pct`） |
+
+---
+
+## 5. VSM 4.0 信息流模型与评分（Phase 3 · `GET / PUT /api/alternatives/{id}/vsm4`）
+
+### 5.1 矩阵图谱结构（`Vsm4DiagramModel`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `lane_groups[]` | 泳道分组列表：`id`, `name`, `color`, `line_style`（`solid` 实线 / `dashed` 虚线）, `connector_shape`（`dot` / `square` / `diamond`）；支持新增、移动、重命名与删组 |
+| `lanes[]` | 泳道列表：`id`, `group`（对应 `lane_groups[].id`）, `name`, `color`, `description`, `is_analog_waste`（是否纸面/员工人工浪费） |
+| `columns[]` | 按主画布 `(X, Y)` 坐标同步全部工序与缓冲节点列（含未连线节点）：`node_id`, `label`, `node_type`, `operators`, `shifts`, `comment`, `attributes[]` |
+| `columns[].attributes[]` | 列下挂 KPI 属性：`key`, `label`, `label_en`（英文/多语言名称）, `frequency`（`n` 未定义/`b` 按订单/`-` 每次执行/`a` 每单一次/`h` 每小时/`d` 每日/`w` 每周）, `recording_type`（`n` 未定义/`m` 人工/`a` 模拟/`s` 自动/`d` 数字）, `actual_value`（与主图逻辑隔离，手工维护值不被主图同步覆盖）, `hidden`（是否在矩阵视图隐藏且不计入成熟度统计） |
+| `links[]` | 矩阵连线：`id`, `node_id`, `attr_key`, `lane_id`, `direction`（`input` 读取 / `output` 输出；同属性×泳道允许同时存在双向连线）, `style`（存储介质 `storage` 为 `solid` 实线，信息用途 `usage` 为 `dashed` 虚线）, `description`（单条连线说明） |
+
+### 5.2 数字化成熟度汇总（`Vsm4Summary`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `digital_maturity_pct` | 数字化成熟度评分（%）：综合记录方式（`d` 1.0 / `s` 0.9 / `a` 0.45 / `m` 0.25）与非浪费数字介质连接情况计算 |
+| `analog_waste_count` / `analog_waste_pct` | 涉及纸面/员工等人工浪费介质的 KPI 连接项数及其占比（%） |
+| `total_kpis` / `recorded_kpis` | 信息流矩阵总 KPI 项数与已建立采集记录（`recording_type != 'n'`）的项数 |
+| `digital_kpis` / `manual_kpis` | 自动/数字（`s`/`d`）与人工/模拟（`m`/`a`）KPI 数量 |
+| `risk_findings[]` | 自动生成的中文信息断层与浪费风险诊断清单 |
+
+---
+
+## 6. 供应链韧性扰动分析（Phase 3 · `POST / GET /api/alternatives/{id}/resilience`）
+
+### 6.1 扰动配置请求（`ResilienceRequest` & `DisruptionSpec`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `name` | 扰动情景名称 |
+| `disruption.disruption_type` | 扰动类型：`supplier_outage`（供应商断供）、`machine_breakdown`（设备停机）、`demand_surge`（需求激增）、`transport_delay`（运输延误） |
+| `disruption.target_node_id` | 冲击目标节点 ID |
+| `disruption.start_day` / `duration_days` | 扰动触发起始天数（含）与持续天数 |
+| `disruption.severity` | 冲击强度系数（停机/断供比例 `0–1`，或需求/延误倍率 `>1`） |
+| `sim_days` / `warmup_days` / `replications` / `base_seed` | 基线与扰动对比共享的 DES 参数（同随机种子） |
+
+### 6.2 韧性评估结果（`ResilienceResult` & `ResilienceScenarioOut`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `baseline_daily_throughput` / `disrupted_daily_throughput` | 基线与扰动场景下的平均日产出（件/天） |
+| `baseline_service_level_pct` / `disrupted_service_level_pct` / `service_level_drop_pct` | 基线服务水平、扰动后服务水平及降幅（%） |
+| `total_lost_units` | 扰动导致的总累计产量/交付缺口（件） |
+| `time_to_survive_days` | 生存时间（TTS，天）：扰动发生后系统维持正常产出（>= 基线日产出 90%）的持续天数 |
+| `time_to_recover_days` | 恢复时间（TTR，天）：扰动结束后产出恢复至基线 95% 以上所需天数 |
+| `resilience_score` / `risk_level` | 综合韧性评分（`0–100`）与风险分级（`低风险` / `中风险` / `高风险`） |
+| `target_node_label` | 冲击目标节点显示名称 |
+| `recovery_series[]` | 按天记录 `day`, `baseline_output`, `disrupted_output`, `baseline_wip`, `disrupted_wip`, `disrupted_stockouts` 的恢复曲线 |
+
+---
+
+## 7. 多方案 DES 仿真并排对比（`POST /api/projects/{id}/compare-simulations`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `items[].from_cache` | 是否直接复用已保存的最新 `SimulationRun` 缓存（`use_latest_saved=false` 时全部同参重算） |
+| `items[].result` | 对应方案完整 `SimulationResultOut` |
+| `items[].delta_throughput` / `delta_service_level_pct` | 相对基线方案的日均产出与服务水平差值 |
+| `items[].delta_lead_time_days` / `lead_time_reduction_pct` | 相对基线的仿真前置期变化及压缩百分比（%） |
+| `items[].delta_wip_units` / `wip_reduction_pct` | 相对基线的仿真平均 WIP 变化及压缩百分比（%） |
+
+---
+
+## 8. 分析可视化与共享工人池扩展（中优先补强）
+
+### 8.1 多产品独立时间梯（`VsmKpiOut.product_timelines[]`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `product_name` / `daily_demand` | 产品 SKU 名称与按配比或明细折算的日需求（件/天） |
+| `total_va_sec` / `total_nva_sec` / `total_lead_time_days` | 该产品独立的增值总时间、非增值等待总时间与总前置期（天） |
+| `va_ratio_pct` / `static_flow_grade` | 该产品独立的增值比（%）与静态流动等级 |
+| `segments[]` | 该产品在度量区间内各节点的独立时间梯分段 |
+
+### 8.2 跨工序共享工人池（`worker_pool` & `VsmKpiOut.worker_pool_metrics[]`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `data.totalWorkers` | 工人池配置总定员人数（DES 中映射为可同时上岗的操作员槽位数） |
+| `data.sharedWorkerGroup` / `workingTimePortionPct` | 工序归属的共享工人池 ID 与占该池工时百分比（%）；归属共享池的工序不再在 `total_operators` 中重复计人 |
+| `allocated_pct` / `required_headcount` / `overloaded` | 已分配占比之和、折合需求人数及是否超载（`allocated_pct > headcount * 100` 时触发 `worker_overload` 告警） |
+
+### 8.3 韧性应对策略对比（`POST /api/alternatives/{id}/resilience/compare-strategies`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `items[].strategy_kind` | 对比策略类型：`none`（无对策基准）、`extra_safety_stock`（安全库存与缓冲放大 `param` 倍）、`dual_sourcing`（双源备援分担 `param` 比例冲击）、`overtime_recovery`（受扰阶段工作时长放大 `param` 倍） |
+| `items[].saved_units_vs_none` / `score_gain_vs_none` | 相对 `none` 无对策情境挽回的产出件数与提升的韧性评分 |
+
+---
+
+## 9. 参数来源标注与稳态公式偏差主动提示
+
+### 9.1 节点数据来源（`data.dataSource` & `VsmKpiOut.data_source_summary`）
+| 字段 | 说明 |
+| :--- | :--- |
+| `data.dataSource` / `data.dataSourceNote` | 参数来源分类：`system_export`（ERP/MES/WMS 系统导出）、`stopwatch`（现场秒表/录像实测）、`estimate`（经验估算）；附加来源说明备注 |
+| `data_source_summary` | 已连入物料流参数节点的来源数量汇总及 `estimate_ratio_pct`（估算与未标注占比 %） |
+
+### 9.2 稳态排队与批次公式偏差提示（`formula_deviations[]`）
+| 编码 (`code`) | 触发条件与提示内容 |
+| :--- | :--- |
+| `high_changeover_mix` | 单件换型分摊 $\ge 15\%$ 有效周期、多产品高频率换型（`EPEI <= 0.5 天`）或换型矩阵极差比 $\ge 2.0$，提示批次均摊公式对有效周期与前置期的偏差范围（`±15%–35%`） |
+| `non_steady_state` | 负荷率 $\ge 85\%$、超节拍发散、共享工人池紧缺/超载或跨工序班次工时差距过大，提示稳态利特尔法则在非稳态拥堵下的低估范围（`20%–60%` 或 `>50%`） |
+| `severe_blocking` | 极窄有限缓冲容量（`< 0.15 天`需求）或紧耦合相邻工序下游显著偏慢，提示未计入上游阻塞传导时的理论产能高估风险（`10%–25%`） |
+| `estimate_heavy` | 估算/未标注节点占比 $\ge 50\%$ 时给出输入不确定度提示 |
+| `des_severe_blocking` / `des_non_steady_state` / `des_high_changeover` | 仿真引擎依据实测阻塞率（`>= 12%`）、P95 长尾拖尾或换型工时占比（`>= 15%`）主动核验的静态偏差范围 |

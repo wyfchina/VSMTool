@@ -1,0 +1,1148 @@
+"""VSMTool REST API 路由定义。"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Response, UploadFile
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
+
+from backend.comparison import compare_alternatives, compare_simulations
+from backend.db import get_db
+from backend.excel_io import export_alternative_to_xlsx, import_xlsx_into_graph
+from backend.kpi_engine import calculate_vsm_kpis
+from backend.models import (
+    Alternative,
+    InformationFlowModel,
+    Product,
+    Project,
+    ResilienceScenario,
+    ShiftCalendar,
+    SimulationRun,
+    _utcnow,
+)
+from backend.resilience_engine import compare_resilience_strategies, run_resilience_analysis
+from backend.schemas import (
+    AlternativeCloneRequest,
+    AlternativeCreate,
+    AlternativeOut,
+    AlternativeSummaryOut,
+    AlternativeUpdate,
+    CompareRequest,
+    CompareResponse,
+    DisruptionSpec,
+    KpiCalculateRequest,
+    ProductCreate,
+    ProductOut,
+    ProjectCreate,
+    ProjectDuplicateRequest,
+    ProjectOut,
+    ProjectUpdate,
+    ResilienceCompareRequest,
+    ResilienceCompareResponse,
+    ResilienceRequest,
+    ResilienceResultOut,
+    ResilienceScenarioOut,
+    ShiftCalendarCreate,
+    ShiftCalendarOut,
+    ShiftCalendarUpdate,
+    ShiftWindow,
+    SimCompareRequest,
+    SimCompareResponse,
+    SimulationConfigIn,
+    SimulationResultOut,
+    SimulationRunOut,
+    Vsm4DiagramModel,
+    Vsm4DiagramOut,
+    VsmGraph,
+    VsmKpiOut,
+)
+from backend.seed import (
+    create_multiproduct_branch_project,
+    create_simvsm_example_project,
+    ensure_default_shift_calendars,
+)
+from backend.sim_engine import run_discrete_simulation
+from backend.vsm4_engine import sync_and_score_vsm4
+
+router = APIRouter(prefix="/api", tags=["vsmtool"])
+
+
+def _to_alt_out(alt: Alternative) -> AlternativeOut:
+    return AlternativeOut(
+        id=alt.id,
+        project_id=alt.project_id,
+        name=alt.name,
+        description=alt.description,
+        is_main=alt.is_main,
+        sort_index=alt.sort_index,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        graph=VsmGraph.model_validate(json.loads(alt.graph_json)),
+        updated_at=alt.updated_at,
+    )
+
+
+def _parse_shift_calendar(cal: ShiftCalendar) -> ShiftCalendarOut:
+    raw = json.loads(cal.shifts_json or "{}")
+    if isinstance(raw, list):
+        workdays = 5
+        active_days = [1, 2, 3, 4, 5]
+        shifts_raw = raw
+    else:
+        workdays = int(raw.get("workdays_per_week", 5))
+        active_days = raw.get("active_days") or list(range(1, min(7, max(1, workdays)) + 1))
+        shifts_raw = raw.get("shifts", [])
+    windows = [ShiftWindow.model_validate(s) for s in shifts_raw]
+    daily_sec = sum(
+        max(0.0, (w.end_hour - w.start_hour) * 3600.0 - float(w.pause_minutes) * 60.0)
+        for w in windows
+    )
+    if daily_sec <= 0:
+        daily_sec = 28800.0
+    return ShiftCalendarOut(
+        id=cal.id,
+        project_id=cal.project_id,
+        name=cal.name,
+        workdays_per_week=len(active_days) if active_days else workdays,
+        active_days=active_days,
+        shifts=windows,
+        daily_working_sec=round(daily_sec, 1),
+    )
+
+
+def _project_cal_map(proj: Project) -> dict[str, float]:
+    return {c.id: _parse_shift_calendar(c).daily_working_sec for c in proj.shift_calendars}
+
+
+def _to_project_out(proj: Project) -> ProjectOut:
+    return ProjectOut(
+        id=proj.id,
+        name=proj.name,
+        description=proj.description,
+        customer_demand_per_day=proj.customer_demand_per_day,
+        available_time_sec_per_day=proj.available_time_sec_per_day,
+        created_at=proj.created_at,
+        updated_at=proj.updated_at,
+        alternatives=[AlternativeSummaryOut.model_validate(a) for a in proj.alternatives],
+        products=[ProductOut.model_validate(p) for p in proj.products],
+        shift_calendars=[_parse_shift_calendar(c) for c in proj.shift_calendars],
+    )
+
+
+def _to_sim_run_out(run: SimulationRun) -> SimulationRunOut:
+    return SimulationRunOut(
+        id=run.id,
+        alternative_id=run.alternative_id,
+        status=run.status,
+        config=SimulationConfigIn.model_validate(json.loads(run.config_json)),
+        result=SimulationResultOut.model_validate(json.loads(run.result_json)),
+        created_at=run.created_at,
+    )
+
+
+def _get_project_or_404(db: Session, project_id: str) -> Project:
+    stmt = (
+        select(Project)
+        .where(Project.id == project_id)
+        .options(
+            selectinload(Project.alternatives),
+            selectinload(Project.products),
+            selectinload(Project.shift_calendars),
+        )
+    )
+    proj = db.scalar(stmt)
+    if proj is None:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return proj
+
+
+def _get_alt_or_404(db: Session, alt_id: str) -> Alternative:
+    alt = db.get(Alternative, alt_id)
+    if alt is None:
+        raise HTTPException(status_code=404, detail="方案不存在")
+    return alt
+
+
+@router.get("/health")
+def health_check() -> dict[str, str]:
+    return {"status": "ok", "service": "VSMTool", "phase": "3"}
+
+
+# ---------- Projects ----------
+
+
+@router.get("/projects", response_model=list[ProjectOut])
+def list_projects(db: Session = Depends(get_db)) -> list[ProjectOut]:
+    stmt = (
+        select(Project)
+        .options(
+            selectinload(Project.alternatives),
+            selectinload(Project.products),
+            selectinload(Project.shift_calendars),
+        )
+        .order_by(Project.updated_at.desc())
+    )
+    projs = list(db.scalars(stmt).all())
+    for p in projs:
+        if not p.shift_calendars:
+            ensure_default_shift_calendars(db, p.id)
+            db.refresh(p)
+    return [_to_project_out(p) for p in projs]
+
+
+@router.post("/projects", response_model=ProjectOut, status_code=201)
+def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> ProjectOut:
+    proj = Project(
+        name=payload.name,
+        description=payload.description,
+        customer_demand_per_day=payload.customer_demand_per_day,
+        available_time_sec_per_day=payload.available_time_sec_per_day,
+    )
+    db.add(proj)
+    db.flush()
+
+    # 自动创建一个空白基线方案
+    default_alt = Alternative(
+        project_id=proj.id,
+        name="现状图（As-Is）",
+        description="初始基线方案",
+        is_main=True,
+        sort_index=0,
+        customer_demand_per_day=payload.customer_demand_per_day,
+        available_time_sec_per_day=payload.available_time_sec_per_day,
+        graph_json=json.dumps({"nodes": [], "edges": []}, ensure_ascii=False),
+    )
+    db.add(default_alt)
+    db.commit()
+    ensure_default_shift_calendars(db, proj.id)
+    return _to_project_out(_get_project_or_404(db, proj.id))
+
+
+@router.post("/projects/template/simvsm-example", response_model=ProjectOut, status_code=201)
+def create_example_template_project(db: Session = Depends(get_db)) -> ProjectOut:
+    proj = create_simvsm_example_project(db)
+    return _to_project_out(_get_project_or_404(db, proj.id))
+
+
+@router.post("/projects/template/multiproduct-branch", response_model=ProjectOut, status_code=201)
+def create_multiproduct_template_project(db: Session = Depends(get_db)) -> ProjectOut:
+    proj = create_multiproduct_branch_project(db)
+    return _to_project_out(_get_project_or_404(db, proj.id))
+
+
+@router.get("/projects/{project_id}", response_model=ProjectOut)
+def get_project(project_id: str, db: Session = Depends(get_db)) -> ProjectOut:
+    proj = _get_project_or_404(db, project_id)
+    if not proj.shift_calendars:
+        ensure_default_shift_calendars(db, proj.id)
+        proj = _get_project_or_404(db, project_id)
+    return _to_project_out(proj)
+
+
+@router.put("/projects/{project_id}", response_model=ProjectOut)
+def update_project(project_id: str, payload: ProjectUpdate, db: Session = Depends(get_db)) -> ProjectOut:
+    proj = _get_project_or_404(db, project_id)
+    for field, val in payload.model_dump(exclude_none=True).items():
+        setattr(proj, field, val)
+    db.commit()
+    return _to_project_out(_get_project_or_404(db, project_id))
+
+
+@router.delete("/projects/{project_id}", status_code=204)
+def delete_project(project_id: str, db: Session = Depends(get_db)) -> Response:
+    proj = _get_project_or_404(db, project_id)
+    db.delete(proj)
+    db.commit()
+    return Response(status_code=204)
+
+
+def _remap_graph_cal_ids(graph_obj: dict[str, Any], cal_id_map: dict[str, str]) -> str:
+    """将图谱节点中的旧班次日历 ID 重映射为新日历 ID，并序列化为 JSON。"""
+    if cal_id_map:
+        for node in graph_obj.get("nodes", []):
+            if isinstance(node, dict):
+                ndata = node.get("data")
+                if isinstance(ndata, dict):
+                    old_cal = ndata.get("shiftCalendarId")
+                    if isinstance(old_cal, str) and old_cal in cal_id_map:
+                        ndata["shiftCalendarId"] = cal_id_map[old_cal]
+    return json.dumps(graph_obj, ensure_ascii=False)
+
+
+@router.post("/projects/{project_id}/duplicate", response_model=ProjectOut, status_code=201)
+def duplicate_project(
+    project_id: str,
+    payload: ProjectDuplicateRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> ProjectOut:
+    src = _get_project_or_404(db, project_id)
+    new_name = payload.name.strip() if payload and payload.name else f"{src.name} - 副本"
+
+    new_proj = Project(
+        name=new_name,
+        description=src.description,
+        customer_demand_per_day=src.customer_demand_per_day,
+        available_time_sec_per_day=src.available_time_sec_per_day,
+    )
+    db.add(new_proj)
+    db.flush()
+
+    cal_id_map: dict[str, str] = {}
+    for cal in src.shift_calendars:
+        new_cal = ShiftCalendar(
+            project_id=new_proj.id,
+            name=cal.name,
+            shifts_json=cal.shifts_json,
+        )
+        db.add(new_cal)
+        db.flush()
+        cal_id_map[cal.id] = new_cal.id
+
+    for prod in src.products:
+        db.add(
+            Product(
+                project_id=new_proj.id,
+                name=prod.name,
+                sku_code=prod.sku_code,
+                daily_demand=prod.daily_demand,
+                mix_ratio=prod.mix_ratio,
+            )
+        )
+
+    for alt in src.alternatives:
+        graph_obj = json.loads(alt.graph_json or '{"nodes":[],"edges":[]}')
+        new_alt = Alternative(
+            project_id=new_proj.id,
+            name=alt.name,
+            description=alt.description,
+            is_main=alt.is_main,
+            sort_index=alt.sort_index,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            graph_json=_remap_graph_cal_ids(graph_obj, cal_id_map),
+        )
+        db.add(new_alt)
+        db.flush()
+
+        vsm4 = db.scalar(
+            select(InformationFlowModel).where(InformationFlowModel.alternative_id == alt.id)
+        )
+        if vsm4 is not None:
+            db.add(
+                InformationFlowModel(
+                    alternative_id=new_alt.id,
+                    model_json=vsm4.model_json,
+                    digital_score=vsm4.digital_score,
+                )
+            )
+
+    db.commit()
+    return _to_project_out(_get_project_or_404(db, new_proj.id))
+
+
+@router.get("/projects/{project_id}/export")
+def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
+    proj = _get_project_or_404(db, project_id)
+    alt_items: list[dict[str, Any]] = []
+    for alt in proj.alternatives:
+        vsm4 = db.scalar(
+            select(InformationFlowModel).where(InformationFlowModel.alternative_id == alt.id)
+        )
+        item: dict[str, Any] = {
+            "name": alt.name,
+            "description": alt.description,
+            "is_main": alt.is_main,
+            "sort_index": alt.sort_index,
+            "customer_demand_per_day": alt.customer_demand_per_day,
+            "available_time_sec_per_day": alt.available_time_sec_per_day,
+            "graph": json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'),
+        }
+        if vsm4 is not None:
+            item["vsm4_model"] = json.loads(vsm4.model_json or "{}")
+            item["vsm4_digital_score"] = vsm4.digital_score
+        alt_items.append(item)
+
+    bundle = {
+        "format": "vsmtool-project",
+        "version": 1,
+        "project": {
+            "name": proj.name,
+            "description": proj.description,
+            "customer_demand_per_day": proj.customer_demand_per_day,
+            "available_time_sec_per_day": proj.available_time_sec_per_day,
+        },
+        "products": [
+            {
+                "name": p.name,
+                "sku_code": p.sku_code,
+                "daily_demand": p.daily_demand,
+                "mix_ratio": p.mix_ratio,
+            }
+            for p in proj.products
+        ],
+        "shift_calendars": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "shifts_json": c.shifts_json,
+            }
+            for c in proj.shift_calendars
+        ],
+        "alternatives": alt_items,
+    }
+    filename = quote(f"{proj.name}.vsmproj.json")
+    return Response(
+        content=json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@router.post("/projects/import", response_model=ProjectOut, status_code=201)
+def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(get_db)) -> ProjectOut:
+    # 支持完整 .vsmproj.json 打包格式，也兼容单方案 .vsm.json 格式
+    if isinstance(payload.get("project"), dict) and isinstance(payload.get("alternatives"), list):
+        p_meta = payload["project"]
+        alts_raw = payload["alternatives"]
+        if not alts_raw:
+            raise HTTPException(status_code=400, detail="导入的项目文件缺少方案数据")
+
+        new_proj = Project(
+            name=str(p_meta.get("name") or "导入项目").strip()[:200] or "导入项目",
+            description=str(p_meta.get("description") or ""),
+            customer_demand_per_day=float(p_meta.get("customer_demand_per_day") or 400.0),
+            available_time_sec_per_day=float(p_meta.get("available_time_sec_per_day") or 28800.0),
+        )
+        db.add(new_proj)
+        db.flush()
+
+        cal_id_map: dict[str, str] = {}
+        for cal in payload.get("shift_calendars") or []:
+            if not isinstance(cal, dict):
+                continue
+            new_cal = ShiftCalendar(
+                project_id=new_proj.id,
+                name=str(cal.get("name") or "默认班次"),
+                shifts_json=str(cal.get("shifts_json") or "{}"),
+            )
+            db.add(new_cal)
+            db.flush()
+            if cal.get("id"):
+                cal_id_map[str(cal["id"])] = new_cal.id
+
+        for prod in payload.get("products") or []:
+            if not isinstance(prod, dict) or not prod.get("name"):
+                continue
+            db.add(
+                Product(
+                    project_id=new_proj.id,
+                    name=str(prod["name"]),
+                    sku_code=str(prod.get("sku_code") or ""),
+                    daily_demand=float(prod.get("daily_demand") or 100.0),
+                    mix_ratio=float(prod.get("mix_ratio") or 1.0),
+                )
+            )
+
+        for idx, alt_raw in enumerate(alts_raw):
+            if not isinstance(alt_raw, dict):
+                continue
+            graph_obj = alt_raw.get("graph") if isinstance(alt_raw.get("graph"), dict) else {"nodes": [], "edges": []}
+            validated_graph = VsmGraph.model_validate(graph_obj).model_dump()
+            new_alt = Alternative(
+                project_id=new_proj.id,
+                name=str(alt_raw.get("name") or f"方案 {idx + 1}"),
+                description=str(alt_raw.get("description") or ""),
+                is_main=bool(alt_raw.get("is_main", idx == 0)),
+                sort_index=int(alt_raw.get("sort_index", idx)),
+                customer_demand_per_day=float(
+                    alt_raw.get("customer_demand_per_day") or new_proj.customer_demand_per_day
+                ),
+                available_time_sec_per_day=float(
+                    alt_raw.get("available_time_sec_per_day") or new_proj.available_time_sec_per_day
+                ),
+                graph_json=_remap_graph_cal_ids(validated_graph, cal_id_map),
+            )
+            db.add(new_alt)
+            db.flush()
+
+            if isinstance(alt_raw.get("vsm4_model"), dict):
+                db.add(
+                    InformationFlowModel(
+                        alternative_id=new_alt.id,
+                        model_json=json.dumps(alt_raw["vsm4_model"], ensure_ascii=False),
+                        digital_score=float(alt_raw.get("vsm4_digital_score") or 0.0),
+                    )
+                )
+
+        db.commit()
+        if not payload.get("shift_calendars"):
+            ensure_default_shift_calendars(db, new_proj.id)
+        return _to_project_out(_get_project_or_404(db, new_proj.id))
+
+    if isinstance(payload.get("graph"), dict) or isinstance(payload.get("nodes"), list):
+        graph_obj = payload["graph"] if isinstance(payload.get("graph"), dict) else payload
+        validated_graph = VsmGraph.model_validate(graph_obj)
+        demand = float(payload.get("customer_demand_per_day") or 400.0)
+        avail = float(payload.get("available_time_sec_per_day") or 28800.0)
+        new_proj = Project(
+            name=str(payload.get("name") or "导入单方案项目").strip()[:200] or "导入单方案项目",
+            description=str(payload.get("description") or "由单方案 JSON 导入"),
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail,
+        )
+        db.add(new_proj)
+        db.flush()
+        db.add(
+            Alternative(
+                project_id=new_proj.id,
+                name=str(payload.get("name") or "现状图（As-Is）"),
+                description=str(payload.get("description") or ""),
+                is_main=True,
+                sort_index=0,
+                customer_demand_per_day=demand,
+                available_time_sec_per_day=avail,
+                graph_json=validated_graph.model_dump_json(),
+            )
+        )
+        db.commit()
+        ensure_default_shift_calendars(db, new_proj.id)
+        return _to_project_out(_get_project_or_404(db, new_proj.id))
+
+    raise HTTPException(status_code=400, detail="不支持的项目 JSON 格式：请提供 .vsmproj.json 或含 graph.nodes 的文件")
+
+
+# ---------- Products ----------
+
+
+@router.post("/projects/{project_id}/products", response_model=ProductOut, status_code=201)
+def create_product(project_id: str, payload: ProductCreate, db: Session = Depends(get_db)) -> Product:
+    _get_project_or_404(db, project_id)
+    prod = Product(project_id=project_id, **payload.model_dump())
+    db.add(prod)
+    db.commit()
+    db.refresh(prod)
+    return prod
+
+
+@router.delete("/products/{product_id}", status_code=204)
+def delete_product(product_id: str, db: Session = Depends(get_db)) -> Response:
+    prod = db.get(Product, product_id)
+    if prod is None:
+        raise HTTPException(status_code=404, detail="产品族不存在")
+    db.delete(prod)
+    db.commit()
+    return Response(status_code=204)
+
+
+# ---------- Shift Calendars ----------
+
+
+@router.get("/projects/{project_id}/shift-calendars", response_model=list[ShiftCalendarOut])
+def list_shift_calendars(project_id: str, db: Session = Depends(get_db)) -> list[ShiftCalendarOut]:
+    proj = _get_project_or_404(db, project_id)
+    if not proj.shift_calendars:
+        cals = ensure_default_shift_calendars(db, proj.id)
+        return [_parse_shift_calendar(c) for c in cals]
+    return [_parse_shift_calendar(c) for c in proj.shift_calendars]
+
+
+@router.post("/projects/{project_id}/shift-calendars", response_model=ShiftCalendarOut, status_code=201)
+def create_shift_calendar(
+    project_id: str, payload: ShiftCalendarCreate, db: Session = Depends(get_db)
+) -> ShiftCalendarOut:
+    _get_project_or_404(db, project_id)
+    for w in payload.shifts:
+        if w.end_hour <= w.start_hour:
+            raise HTTPException(status_code=400, detail="班次结束时间必须大于开始时间")
+    cal = ShiftCalendar(
+        project_id=project_id,
+        name=payload.name,
+        shifts_json=json.dumps(
+            {
+                "workdays_per_week": len(payload.active_days) if payload.active_days else payload.workdays_per_week,
+                "active_days": payload.active_days,
+                "shifts": [w.model_dump() for w in payload.shifts],
+            },
+            ensure_ascii=False,
+        ),
+    )
+    db.add(cal)
+    db.commit()
+    db.refresh(cal)
+    return _parse_shift_calendar(cal)
+
+
+@router.put("/shift-calendars/{cal_id}", response_model=ShiftCalendarOut)
+def update_shift_calendar(
+    cal_id: str, payload: ShiftCalendarUpdate, db: Session = Depends(get_db)
+) -> ShiftCalendarOut:
+    cal = db.get(ShiftCalendar, cal_id)
+    if cal is None:
+        raise HTTPException(status_code=404, detail="班次日历不存在")
+    parsed = _parse_shift_calendar(cal)
+    next_shifts = payload.shifts if payload.shifts is not None else parsed.shifts
+    for w in next_shifts:
+        if w.end_hour <= w.start_hour:
+            raise HTTPException(status_code=400, detail="班次结束时间必须大于开始时间")
+    next_days = payload.active_days if payload.active_days is not None else parsed.active_days
+    next_wd = len(next_days) if next_days else (payload.workdays_per_week or parsed.workdays_per_week)
+    if payload.name is not None:
+        cal.name = payload.name
+    cal.shifts_json = json.dumps(
+        {
+            "workdays_per_week": next_wd,
+            "active_days": next_days,
+            "shifts": [w.model_dump() for w in next_shifts],
+        },
+        ensure_ascii=False,
+    )
+    db.commit()
+    db.refresh(cal)
+    return _parse_shift_calendar(cal)
+
+
+@router.delete("/shift-calendars/{cal_id}", status_code=204)
+def delete_shift_calendar(cal_id: str, db: Session = Depends(get_db)) -> Response:
+    cal = db.get(ShiftCalendar, cal_id)
+    if cal is None:
+        raise HTTPException(status_code=404, detail="班次日历不存在")
+    db.delete(cal)
+    db.commit()
+    return Response(status_code=204)
+
+
+# ---------- Alternatives ----------
+
+
+@router.post("/projects/{project_id}/alternatives", response_model=AlternativeOut, status_code=201)
+def create_alternative(
+    project_id: str, payload: AlternativeCreate, db: Session = Depends(get_db)
+) -> AlternativeOut:
+    proj = _get_project_or_404(db, project_id)
+    next_idx = max((a.sort_index for a in proj.alternatives), default=-1) + 1
+    if payload.is_main:
+        for existing in proj.alternatives:
+            existing.is_main = False
+
+    alt = Alternative(
+        project_id=project_id,
+        name=payload.name,
+        description=payload.description,
+        is_main=payload.is_main or len(proj.alternatives) == 0,
+        sort_index=next_idx,
+        customer_demand_per_day=payload.customer_demand_per_day or proj.customer_demand_per_day,
+        available_time_sec_per_day=payload.available_time_sec_per_day or proj.available_time_sec_per_day,
+        graph_json=payload.graph.model_dump_json(),
+    )
+    db.add(alt)
+    proj.updated_at = _utcnow()
+    db.commit()
+    db.refresh(alt)
+    return _to_alt_out(alt)
+
+
+@router.get("/alternatives/{alt_id}", response_model=AlternativeOut)
+def get_alternative(alt_id: str, db: Session = Depends(get_db)) -> AlternativeOut:
+    return _to_alt_out(_get_alt_or_404(db, alt_id))
+
+
+@router.put("/alternatives/{alt_id}", response_model=AlternativeOut)
+def update_alternative(
+    alt_id: str, payload: AlternativeUpdate, db: Session = Depends(get_db)
+) -> AlternativeOut:
+    alt = _get_alt_or_404(db, alt_id)
+    if payload.name is not None:
+        alt.name = payload.name
+    if payload.description is not None:
+        alt.description = payload.description
+    if payload.customer_demand_per_day is not None:
+        alt.customer_demand_per_day = payload.customer_demand_per_day
+    if payload.available_time_sec_per_day is not None:
+        alt.available_time_sec_per_day = payload.available_time_sec_per_day
+    if payload.graph is not None:
+        alt.graph_json = payload.graph.model_dump_json()
+    proj = _get_project_or_404(db, alt.project_id)
+    if payload.is_main is True:
+        for other in proj.alternatives:
+            other.is_main = other.id == alt.id
+    elif payload.is_main is False:
+        alt.is_main = False
+
+    proj.updated_at = _utcnow()
+    db.commit()
+    db.refresh(alt)
+    return _to_alt_out(alt)
+
+
+@router.post("/alternatives/{alt_id}/clone", response_model=AlternativeOut, status_code=201)
+def clone_alternative(
+    alt_id: str, payload: AlternativeCloneRequest, db: Session = Depends(get_db)
+) -> AlternativeOut:
+    src = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, src.project_id)
+    next_idx = max((a.sort_index for a in proj.alternatives), default=-1) + 1
+    cloned = Alternative(
+        project_id=src.project_id,
+        name=payload.name,
+        description=payload.description or f"复制自：{src.name}",
+        is_main=False,
+        sort_index=next_idx,
+        customer_demand_per_day=src.customer_demand_per_day,
+        available_time_sec_per_day=src.available_time_sec_per_day,
+        graph_json=src.graph_json,
+    )
+    db.add(cloned)
+    proj.updated_at = _utcnow()
+    db.commit()
+    db.refresh(cloned)
+    return _to_alt_out(cloned)
+
+
+@router.delete("/alternatives/{alt_id}", status_code=204)
+def delete_alternative(alt_id: str, db: Session = Depends(get_db)) -> Response:
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    if len(proj.alternatives) <= 1:
+        raise HTTPException(status_code=400, detail="项目至少需要保留一个方案")
+    was_main = alt.is_main
+    db.delete(alt)
+    db.flush()
+    if was_main:
+        remaining = [a for a in proj.alternatives if a.id != alt_id]
+        if remaining:
+            remaining[0].is_main = True
+    proj.updated_at = _utcnow()
+    db.commit()
+    return Response(status_code=204)
+
+
+# ---------- Static KPI & Multi-Alternative Compare ----------
+
+
+@router.get("/alternatives/{alt_id}/kpis", response_model=VsmKpiOut)
+def get_alternative_kpis(alt_id: str, db: Session = Depends(get_db)) -> VsmKpiOut:
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    return calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        shift_calendars=_project_cal_map(proj),
+        products=[ProductOut.model_validate(p) for p in proj.products],
+    )
+
+
+@router.post("/kpis/calculate", response_model=VsmKpiOut)
+def calculate_kpis_preview(payload: KpiCalculateRequest) -> VsmKpiOut:
+    """无状态即时计算（前端编辑画布参数时可直接调用预览 KPI）。"""
+    return calculate_vsm_kpis(
+        graph=payload.graph,
+        customer_demand_per_day=payload.customer_demand_per_day,
+        available_time_sec_per_day=payload.available_time_sec_per_day,
+        shift_calendars=payload.shift_calendars,
+        products=payload.products,
+    )
+
+
+@router.post("/projects/{project_id}/compare", response_model=CompareResponse)
+def compare_project_alternatives(
+    project_id: str, payload: CompareRequest, db: Session = Depends(get_db)
+) -> CompareResponse:
+    proj = _get_project_or_404(db, project_id)
+    alts = list(proj.alternatives)
+    if payload.alternative_ids:
+        id_set = set(payload.alternative_ids)
+        alts = [a for a in alts if a.id in id_set]
+    if not alts:
+        raise HTTPException(status_code=400, detail="未匹配到可供对比的方案")
+    return compare_alternatives(
+        project_id=project_id,
+        alternatives=alts,
+        baseline_id=payload.baseline_id,
+        shift_calendars=_project_cal_map(proj),
+        products=[ProductOut.model_validate(p) for p in proj.products],
+    )
+
+
+@router.post("/projects/{project_id}/compare-simulations", response_model=SimCompareResponse)
+def compare_project_simulations(
+    project_id: str, payload: SimCompareRequest, db: Session = Depends(get_db)
+) -> SimCompareResponse:
+    """对项目下各方案运行同配置（或复用最新缓存）DES 仿真并输出并排对比。"""
+    proj = _get_project_or_404(db, project_id)
+    alts = list(proj.alternatives)
+    if payload.alternative_ids:
+        id_set = set(payload.alternative_ids)
+        alts = [a for a in alts if a.id in id_set]
+    if not alts:
+        raise HTTPException(status_code=400, detail="未匹配到可供仿真对比的方案")
+
+    cfg = payload.config
+    if cfg.warmup_days >= cfg.sim_days:
+        cfg = cfg.model_copy(update={"warmup_days": max(0.0, cfg.sim_days * 0.2)})
+
+    daily_sec_override: float | None = None
+    if cfg.shift_calendar_id:
+        cal = db.get(ShiftCalendar, cfg.shift_calendar_id)
+        if cal is not None and cal.project_id == proj.id:
+            daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
+
+    products = [ProductOut.model_validate(p) for p in proj.products]
+    cal_map = _project_cal_map(proj)
+    sim_map: dict[str, tuple[SimulationResultOut, bool]] = {}
+
+    for alt in alts:
+        if payload.use_latest_saved:
+            latest = db.scalar(
+                select(SimulationRun)
+                .where(SimulationRun.alternative_id == alt.id)
+                .order_by(SimulationRun.created_at.desc())
+                .limit(1)
+            )
+            if latest is not None:
+                sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(latest.result_json)), True)
+                continue
+
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+        res = run_discrete_simulation(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=cfg,
+            products=products,
+            daily_working_sec_override=daily_sec_override,
+            shift_calendars=cal_map,
+        )
+        run = SimulationRun(
+            alternative_id=alt.id,
+            status="completed",
+            config_json=cfg.model_dump_json(),
+            result_json=res.model_dump_json(),
+        )
+        db.add(run)
+        sim_map[alt.id] = (res, False)
+
+    db.commit()
+    return compare_simulations(
+        project_id=project_id,
+        alternatives=alts,
+        sim_map=sim_map,
+        baseline_id=payload.baseline_id,
+    )
+
+
+# ---------- JSON & Excel Export / Import ----------
+
+
+@router.get("/alternatives/{alt_id}/export/json")
+def export_alternative_json(alt_id: str, db: Session = Depends(get_db)) -> Response:
+    alt = _get_alt_or_404(db, alt_id)
+    data = {
+        "name": alt.name,
+        "description": alt.description,
+        "customer_demand_per_day": alt.customer_demand_per_day,
+        "available_time_sec_per_day": alt.available_time_sec_per_day,
+        "graph": json.loads(alt.graph_json),
+    }
+    filename = quote(f"{alt.name}.vsm.json")
+    return Response(
+        content=json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@router.get("/alternatives/{alt_id}/export/excel")
+def export_alternative_excel(alt_id: str, db: Session = Depends(get_db)) -> Response:
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    kpis = calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        shift_calendars=_project_cal_map(proj),
+        products=[ProductOut.model_validate(p) for p in proj.products],
+    )
+    content = export_alternative_to_xlsx(alt.name, graph, kpis)
+    filename = quote(f"{alt.name}.xlsx")
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
+
+
+@router.post("/alternatives/{alt_id}/import/excel", response_model=AlternativeOut)
+async def import_alternative_excel(
+    alt_id: str, file: UploadFile = File(...), db: Session = Depends(get_db)
+) -> AlternativeOut:
+    alt = _get_alt_or_404(db, alt_id)
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="上传的 Excel 文件为空")
+    base_graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    try:
+        updated_graph = import_xlsx_into_graph(raw, base_graph)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Excel 解析失败：{exc}") from exc
+
+    alt.graph_json = updated_graph.model_dump_json()
+    db.commit()
+    db.refresh(alt)
+    return _to_alt_out(alt)
+
+
+# ---------- Phase 2: Discrete Event Simulation ----------
+
+
+@router.post("/alternatives/{alt_id}/simulate", response_model=SimulationRunOut, status_code=201)
+def simulate_alternative(
+    alt_id: str, config: SimulationConfigIn, db: Session = Depends(get_db)
+) -> SimulationRunOut:
+    alt = _get_alt_or_404(db, alt_id)
+    if config.warmup_days >= config.sim_days:
+        raise HTTPException(status_code=400, detail="预热天数必须小于总仿真天数")
+
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    daily_sec_override: float | None = None
+    if config.shift_calendar_id:
+        cal = db.get(ShiftCalendar, config.shift_calendar_id)
+        if cal is None or cal.project_id != proj.id:
+            raise HTTPException(status_code=404, detail="指定的班次日历不存在")
+        daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
+
+    products = [ProductOut.model_validate(p) for p in proj.products]
+    result = run_discrete_simulation(
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        config=config,
+        products=products,
+        daily_working_sec_override=daily_sec_override,
+        shift_calendars=_project_cal_map(proj),
+    )
+
+    run = SimulationRun(
+        alternative_id=alt.id,
+        status="completed",
+        config_json=config.model_dump_json(),
+        result_json=result.model_dump_json(),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return _to_sim_run_out(run)
+
+
+@router.get("/alternatives/{alt_id}/simulations", response_model=list[SimulationRunOut])
+def list_alternative_simulations(alt_id: str, db: Session = Depends(get_db)) -> list[SimulationRunOut]:
+    _get_alt_or_404(db, alt_id)
+    stmt = (
+        select(SimulationRun)
+        .where(SimulationRun.alternative_id == alt_id)
+        .order_by(SimulationRun.created_at.desc())
+        .limit(20)
+    )
+    runs = list(db.scalars(stmt).all())
+    return [_to_sim_run_out(r) for r in runs]
+
+
+@router.get("/simulations/{run_id}", response_model=SimulationRunOut)
+def get_simulation_run(run_id: str, db: Session = Depends(get_db)) -> SimulationRunOut:
+    run = db.get(SimulationRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="仿真记录不存在")
+    return _to_sim_run_out(run)
+
+
+@router.delete("/simulations/{run_id}", status_code=204)
+def delete_simulation_run(run_id: str, db: Session = Depends(get_db)) -> Response:
+    run = db.get(SimulationRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="仿真记录不存在")
+    db.delete(run)
+    db.commit()
+    return Response(status_code=204)
+
+
+# ---------- Phase 3.1: VSM 4.0 Information Flow Diagram ----------
+
+
+@router.get("/alternatives/{alt_id}/vsm4", response_model=Vsm4DiagramOut)
+def get_vsm4_diagram(alt_id: str, db: Session = Depends(get_db)) -> Vsm4DiagramOut:
+    alt = _get_alt_or_404(db, alt_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    row = db.scalar(
+        select(InformationFlowModel).where(InformationFlowModel.alternative_id == alt_id)
+    )
+    existing = Vsm4DiagramModel.model_validate(json.loads(row.model_json)) if row else None
+    out = sync_and_score_vsm4(
+        alternative_id=alt.id,
+        graph=graph,
+        demand=alt.customer_demand_per_day,
+        existing_model=existing,
+        is_main_baseline=alt.is_main,
+    )
+    if row is None:
+        row = InformationFlowModel(
+            alternative_id=alt.id,
+            model_json=out.model.model_dump_json(),
+            digital_score=out.summary.digital_maturity_pct,
+        )
+        db.add(row)
+        db.commit()
+    return out
+
+
+@router.put("/alternatives/{alt_id}/vsm4", response_model=Vsm4DiagramOut)
+def update_vsm4_diagram(
+    alt_id: str, payload: Vsm4DiagramModel, db: Session = Depends(get_db)
+) -> Vsm4DiagramOut:
+    alt = _get_alt_or_404(db, alt_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    out = sync_and_score_vsm4(
+        alternative_id=alt.id,
+        graph=graph,
+        demand=alt.customer_demand_per_day,
+        existing_model=payload,
+        is_main_baseline=alt.is_main,
+    )
+    row = db.scalar(
+        select(InformationFlowModel).where(InformationFlowModel.alternative_id == alt_id)
+    )
+    if row is None:
+        row = InformationFlowModel(
+            alternative_id=alt.id,
+            model_json=out.model.model_dump_json(),
+            digital_score=out.summary.digital_maturity_pct,
+        )
+        db.add(row)
+    else:
+        row.model_json = out.model.model_dump_json()
+        row.digital_score = out.summary.digital_maturity_pct
+    db.commit()
+    return out
+
+
+# ---------- Phase 3.3: Supply Chain Resilience Analysis ----------
+
+
+def _to_resilience_out(sc: ResilienceScenario) -> ResilienceScenarioOut:
+    raw = json.loads(sc.result_json)
+    return ResilienceScenarioOut(
+        id=sc.id,
+        alternative_id=sc.alternative_id,
+        name=sc.name,
+        disruption=DisruptionSpec(
+            disruption_type=sc.disruption_type,  # type: ignore[arg-type]
+            target_node_id=sc.target_node_id,
+            start_day=float(raw.get("start_day", 4.0)),
+            duration_days=sc.duration_hours / 24.0,
+            severity=sc.severity,
+        ),
+        result=ResilienceResultOut.model_validate(raw["result"] if "result" in raw else raw),
+    )
+
+
+@router.post("/alternatives/{alt_id}/resilience", response_model=ResilienceScenarioOut, status_code=201)
+def create_resilience_scenario(
+    alt_id: str, payload: ResilienceRequest, db: Session = Depends(get_db)
+) -> ResilienceScenarioOut:
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    daily_sec_override: float | None = None
+    if payload.shift_calendar_id:
+        cal = db.get(ShiftCalendar, payload.shift_calendar_id)
+        if cal is None or cal.project_id != proj.id:
+            raise HTTPException(status_code=404, detail="指定的班次日历不存在")
+        daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
+
+    products = [ProductOut.model_validate(p) for p in proj.products]
+    result = run_resilience_analysis(
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        request=payload,
+        products=products,
+        daily_working_sec_override=daily_sec_override,
+        shift_calendars=_project_cal_map(proj),
+    )
+
+    sc = ResilienceScenario(
+        alternative_id=alt.id,
+        name=payload.name,
+        disruption_type=payload.disruption.disruption_type,
+        target_node_id=payload.disruption.target_node_id,
+        duration_hours=payload.disruption.duration_days * 24.0,
+        severity=payload.disruption.severity,
+        result_json=json.dumps(
+            {"start_day": payload.disruption.start_day, "result": result.model_dump()},
+            ensure_ascii=False,
+        ),
+    )
+    db.add(sc)
+    db.commit()
+    db.refresh(sc)
+    return _to_resilience_out(sc)
+
+
+@router.post("/alternatives/{alt_id}/resilience/compare-strategies", response_model=ResilienceCompareResponse)
+def compare_resilience_strategies_endpoint(
+    alt_id: str, payload: ResilienceCompareRequest, db: Session = Depends(get_db)
+) -> ResilienceCompareResponse:
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    daily_sec_override: float | None = None
+    if payload.shift_calendar_id:
+        cal = db.get(ShiftCalendar, payload.shift_calendar_id)
+        if cal is None or cal.project_id != proj.id:
+            raise HTTPException(status_code=404, detail="指定的班次日历不存在")
+        daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
+
+    products = [ProductOut.model_validate(p) for p in proj.products]
+    return compare_resilience_strategies(
+        alternative_id=alt.id,
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        request=payload,
+        products=products,
+        daily_working_sec_override=daily_sec_override,
+        shift_calendars=_project_cal_map(proj),
+    )
+
+
+@router.get("/alternatives/{alt_id}/resilience", response_model=list[ResilienceScenarioOut])
+def list_resilience_scenarios(
+    alt_id: str, db: Session = Depends(get_db)
+) -> list[ResilienceScenarioOut]:
+    _get_alt_or_404(db, alt_id)
+    stmt = (
+        select(ResilienceScenario)
+        .where(ResilienceScenario.alternative_id == alt_id)
+        .order_by(ResilienceScenario.id.desc())
+        .limit(20)
+    )
+    return [_to_resilience_out(s) for s in db.scalars(stmt).all()]
+
+
+@router.delete("/resilience/{scenario_id}", status_code=204)
+def delete_resilience_scenario(scenario_id: str, db: Session = Depends(get_db)) -> Response:
+    sc = db.get(ResilienceScenario, scenario_id)
+    if sc is None:
+        raise HTTPException(status_code=404, detail="韧性情景不存在")
+    db.delete(sc)
+    db.commit()
+    return Response(status_code=204)

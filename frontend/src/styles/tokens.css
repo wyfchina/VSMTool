@@ -1,0 +1,96 @@
+/* VSMTool 现代工程工具设计令牌（对齐 ui-modernization-plan.md 第 3 节） */
+:root {
+  /* 表面与边框 */
+  --color-bg: #f8fafc;
+  --color-canvas: #f1f5f9;
+  --color-canvas-dot: #cbd5e1;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f8fafc;
+  --color-border: #e2e8f0;
+  --color-border-strong: #cbd5e1;
+
+  /* 文字层级 */
+  --color-text: #0f172a;
+  --color-text-secondary: #334155;
+  --color-text-muted: #64748b;
+  --color-text-subtle: #94a3b8;
+
+  /* 主色与状态色 */
+  --color-primary: #2563eb;
+  --color-primary-hover: #1d4ed8;
+  --color-primary-soft: #eff6ff;
+  --color-ok: #10b981;
+  --color-ok-soft: #ecfdf5;
+  --color-warn: #f59e0b;
+  --color-warn-soft: #fffbeb;
+  --color-bad: #ef4444;
+  --color-bad-soft: #fef2f2;
+
+  /* 节点类型低饱和徽章色 */
+  --badge-supplier-bg: #f3e8ff;
+  --badge-supplier-fg: #7c3aed;
+  --badge-process-bg: #dbeafe;
+  --badge-process-fg: #2563eb;
+  --badge-inventory-bg: #fef3c7;
+  --badge-inventory-fg: #d97706;
+  --badge-customer-bg: #ccfbf1;
+  --badge-customer-fg: #0d9488;
+  --badge-transport-bg: #f1f5f9;
+  --badge-transport-fg: #475569;
+  --badge-control-bg: #e0e7ff;
+  --badge-control-fg: #4f46e5;
+
+  /* 间距 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* 圆角 */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-full: 999px;
+
+  /* 阴影 */
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 6%);
+  --shadow-md: 0 4px 12px rgb(15 23 42 / 8%);
+  --shadow-lg: 0 12px 32px rgb(15 23 42 / 12%);
+
+  /* 排版 */
+  --font-sans: 'Segoe UI Variable', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --font-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
+
+  /* 层级（高于既有弹窗 z-index: 960） */
+  --z-canvas: 0;
+  --z-floating: 10;
+  --z-drawer: 20;
+  --z-overlay: 1100;
+  --z-toast: 1200;
+
+  /* 兼容既有 styles.css 变量映射（第 3 期后统一清理） */
+  --bg: var(--color-bg);
+  --surface: var(--color-surface);
+  --border: var(--color-border-strong);
+  --border-light: var(--color-border);
+  --text: var(--color-text);
+  --muted: var(--color-text-muted);
+  --primary: var(--color-primary);
+  --primary-soft: var(--color-primary-soft);
+  --success: var(--color-ok);
+  --warn: var(--color-warn);
+  --danger: var(--color-bad);
+}
+
+/* 预留深色模式覆盖位（后续版本启用）
+:root[data-theme="dark"] {
+  --color-bg: #0f172a;
+  --color-canvas: #0b1120;
+  --color-surface: #1e293b;
+  --color-border: #334155;
+  --color-text: #f8fafc;
+}
+*/

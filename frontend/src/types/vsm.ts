@@ -1,0 +1,691 @@
+export type NodeType =
+  | 'supplier'
+  | 'customer'
+  | 'process'
+  | 'assembly_process'
+  | 'lead_process'
+  | 'inventory'
+  | 'supermarket'
+  | 'fifo_lane'
+  | 'control'
+  | 'transport_node'
+  | 'internal_transport'
+  | 'heijunka'
+  | 'kaizen'
+  | 'comment'
+  | 'worker_pool';
+
+export type FlowKind =
+  | 'push'
+  | 'pull'
+  | 'fifo'
+  | 'transport'
+  | 'info_electronic'
+  | 'info_manual';
+
+export interface SetupMatrix {
+  [fromProduct: string]: {
+    [toProduct: string]: number;
+  };
+}
+
+export type MeasurementPointKind = 'none' | 'start' | 'end' | 'both';
+export type AvailabilityBasis = 'processing_time' | 'operating_time';
+export type ExitStrategy = 'first_free' | 'cyclic' | 'lowest_usage' | 'start_with_1';
+export type DataSourceKind = 'system_export' | 'stopwatch' | 'estimate';
+
+export interface ProductEntry {
+  productName: string;
+  cycleTimeSec?: number;
+  batchSize?: number;
+  yieldPct?: number;
+  bomMultiplier?: number;
+  quantity?: number;
+  safetyStock?: number;
+  reorderPoint?: number;
+  packagingSize?: number;
+  restockingTimeSec?: number;
+  dailyDemand?: number;
+}
+
+export interface ForeignOrderEntry {
+  name: string;
+  mode: 'demand_ct' | 'time_share';
+  dailyDemand?: number;
+  cycleTimeSec?: number;
+  changeoverTimeSec?: number;
+  dailyOccupiedMin?: number;
+  occupiedPct?: number;
+}
+
+export interface VsmNodeData extends Record<string, unknown> {
+  label: string;
+  shiftCalendarId?: string;
+  measurementPoint?: MeasurementPointKind;
+  productName?: string;
+  productEntries?: ProductEntry[];
+  foreignOrders?: ForeignOrderEntry[];
+  // process
+  isValueAdding?: boolean;
+  cycleTimeSec?: number;
+  changeoverTimeSec?: number;
+  setupMode?: 'simple' | 'matrix';
+  setupMatrix?: SetupMatrix;
+  batchSize?: number;
+  transferQuantity?: number;
+  bomMultiplier?: number;
+  machines?: number;
+  operators?: number;
+  uptimePct?: number;
+  availabilityBasis?: AvailabilityBasis;
+  mttrSec?: number;
+  yieldPct?: number;
+  scrapRatePct?: number;
+  reworkRatePct?: number;
+  reworkAtStation?: boolean;
+  minReworkSec?: number;
+  maxReworkSec?: number;
+  exitStrategy?: ExitStrategy;
+  allBaseProdInStorageNecessary?: boolean;
+  // inventory & supermarket
+  quantity?: number;
+  delayTimeSec?: number;
+  maxCapacity?: number;
+  isFifo?: boolean;
+  safetyStock?: number;
+  reorderPoint?: number;
+  maxStock?: number;
+  kanbanCards?: number;
+  stockCheckIntervalSec?: number;
+  // supplier
+  packagingSize?: number;
+  restockingTimeSec?: number;
+  restockingTimePerOrder?: boolean;
+  deliveryFrequencyDays?: number;
+  reliabilityPct?: number;
+  // customer
+  dailyDemand?: number;
+  shiftCount?: number;
+  packSize?: number;
+  leadTimeThresholdHours?: number;
+  // control
+  systemType?: string;
+  planningHorizon?: string;
+  dispositionIntervalHours?: number;
+  extraLotSize?: number;
+  // lead_process
+  leadTimeMin?: number;
+  leadTimeSec?: number;
+  maxConcurrency?: number;
+  // transport_node
+  transitDays?: number;
+  transportationTimeMin?: number;
+  wayBackTimeMin?: number;
+  numberOfTransporters?: number;
+  tripsPerDay?: number;
+  vehicleCapacity?: number;
+  useLoadingTimeout?: boolean;
+  loadingTimeoutMin?: number;
+  minCarriersForDeparture?: number;
+  // heijunka
+  intervalText?: string;
+  pitchSec?: number;
+  // kaizen
+  priority?: string;
+  owner?: string;
+  // comment
+  text?: string;
+  // worker_pool & shared worker constraint
+  totalWorkers?: number;
+  sharedWorkerGroup?: string;
+  workingTimePortionPct?: number;
+  // data provenance
+  dataSource?: DataSourceKind;
+  dataSourceNote?: string;
+}
+
+export interface VsmEdgeData extends Record<string, unknown> {
+  flowKind: FlowKind;
+  label?: string;
+  transitDays?: number;
+  bomMultiplier?: number;
+  medium?: string;
+}
+
+export interface VsmNodeDTO {
+  id: string;
+  type: NodeType;
+  position: { x: number; y: number };
+  data: VsmNodeData;
+}
+
+export interface VsmEdgeDTO {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: string | null;
+  targetHandle?: string | null;
+  type?: string;
+  data: VsmEdgeData;
+}
+
+export interface VsmGraphDTO {
+  nodes: VsmNodeDTO[];
+  edges: VsmEdgeDTO[];
+}
+
+export interface AlternativeSummary {
+  id: string;
+  project_id: string;
+  name: string;
+  description: string;
+  is_main: boolean;
+  sort_index: number;
+  customer_demand_per_day: number;
+  available_time_sec_per_day: number;
+  updated_at: string;
+}
+
+export interface ProductDTO {
+  id: string;
+  project_id: string;
+  name: string;
+  sku_code: string;
+  daily_demand: number;
+  mix_ratio: number;
+}
+
+export interface ShiftWindow {
+  start_hour: number;
+  end_hour: number;
+  pause_minutes?: number;
+}
+
+export interface ShiftCalendarDTO {
+  id: string;
+  project_id: string;
+  name: string;
+  workdays_per_week: number;
+  active_days?: number[];
+  shifts: ShiftWindow[];
+  daily_working_sec: number;
+}
+
+export interface ProjectDTO {
+  id: string;
+  name: string;
+  description: string;
+  customer_demand_per_day: number;
+  available_time_sec_per_day: number;
+  created_at: string;
+  updated_at: string;
+  alternatives: AlternativeSummary[];
+  products: ProductDTO[];
+  shift_calendars: ShiftCalendarDTO[];
+}
+
+export interface AlternativeDetail extends AlternativeSummary {
+  graph: VsmGraphDTO;
+}
+
+export interface ProcessMetric {
+  node_id: string;
+  label: string;
+  cycle_time_sec: number;
+  changeover_time_sec: number;
+  batch_size: number;
+  machines: number;
+  operators: number;
+  uptime_pct: number;
+  yield_pct: number;
+  net_process_sec: number;
+  changeover_per_unit_sec: number;
+  loss_sec: number;
+  effective_cycle_sec: number;
+  load_ratio_pct: number;
+  exceeds_takt: boolean;
+  oee_pct: number;
+  daily_capacity: number;
+  epei_days?: number;
+  is_value_adding?: boolean;
+  node_takt_time_sec?: number;
+  bom_multiplier?: number;
+  process_kind?: string;
+  product_ct_breakdown?: Record<string, number>;
+  data_source?: string;
+  data_source_note?: string;
+  accepted_products?: string[];
+  routed_daily_demand?: number;
+  foreign_load_pct?: number;
+  foreign_equiv_sec_per_unit?: number;
+  foreign_occupied_min_per_day?: number;
+}
+
+export interface DataSourceSummary {
+  system_export_count: number;
+  stopwatch_count: number;
+  estimate_count: number;
+  unset_count: number;
+  total_nodes: number;
+  estimate_ratio_pct: number;
+}
+
+export interface FormulaDeviationNotice {
+  code: string;
+  severity: 'info' | 'warning' | 'high';
+  title: string;
+  estimated_bias_range: string;
+  trigger_reason: string;
+  recommendation: string;
+}
+
+export interface ValidationWarning {
+  severity: 'warning' | 'error';
+  node_id?: string | null;
+  code: string;
+  message: string;
+}
+
+export interface TimelineSegment {
+  id: string;
+  label: string;
+  kind: 'va' | 'nva';
+  node_type: string;
+  duration_sec: number;
+  duration_days: number;
+  quantity?: number | null;
+}
+
+export interface StreamTimeline {
+  stream_id: string;
+  label: string;
+  source_node_id: string;
+  source_label: string;
+  target_node_id: string;
+  target_label: string;
+  is_critical: boolean;
+  total_va_sec: number;
+  total_nva_sec: number;
+  total_lead_time_sec: number;
+  total_lead_time_days: number;
+  va_ratio_pct: number;
+  static_flow_grade: number;
+  segments: TimelineSegment[];
+}
+
+export interface ProductTimeline {
+  product_name: string;
+  daily_demand: number;
+  total_va_sec: number;
+  total_nva_sec: number;
+  total_lead_time_days: number;
+  va_ratio_pct: number;
+  static_flow_grade: number;
+  segments: TimelineSegment[];
+}
+
+export interface WorkerPoolMetric {
+  pool_id: string;
+  label: string;
+  headcount: number;
+  allocated_pct: number;
+  required_headcount: number;
+  overloaded: boolean;
+  assigned_processes: string[];
+}
+
+export interface VsmKpiResult {
+  takt_time_sec: number;
+  customer_demand_per_day: number;
+  available_time_sec_per_day: number;
+  total_va_sec: number;
+  total_nva_sec: number;
+  total_lead_time_sec: number;
+  total_lead_time_days: number;
+  va_ratio_pct: number;
+  total_wip_units: number;
+  total_operators: number;
+  process_count: number;
+  inventory_count: number;
+  bottleneck_node_id: string | null;
+  bottleneck_label: string | null;
+  bottleneck_effective_ct_sec: number;
+  line_balance_efficiency_pct: number;
+  theoretical_daily_capacity: number;
+  takt_attainment_pct: number;
+  static_flow_grade?: number;
+  measurement_range_label?: string | null;
+  process_metrics: ProcessMetric[];
+  timeline_segments: TimelineSegment[];
+  stream_timelines?: StreamTimeline[];
+  warnings?: ValidationWarning[];
+  product_timelines?: ProductTimeline[];
+  worker_pool_metrics?: WorkerPoolMetric[];
+  data_source_summary?: DataSourceSummary | null;
+  formula_deviations?: FormulaDeviationNotice[];
+}
+
+export interface AlternativeCompareItem {
+  alternative_id: string;
+  name: string;
+  is_main: boolean;
+  kpis: VsmKpiResult;
+  delta_lead_time_days: number;
+  lead_time_reduction_pct: number;
+  delta_va_ratio_pct: number;
+  delta_wip_units: number;
+  wip_reduction_pct: number;
+  delta_bottleneck_ct_sec: number;
+  delta_capacity_per_day: number;
+  delta_operators: number;
+}
+
+export interface CompareResponse {
+  project_id: string;
+  baseline_id: string;
+  baseline_name: string;
+  items: AlternativeCompareItem[];
+}
+
+export interface SimulationConfig {
+  sim_days: number;
+  warmup_days: number;
+  replications: number;
+  base_seed: number;
+  ct_cv: number;
+  mttr_min: number;
+  enable_breakdowns: boolean;
+  enable_rework: boolean;
+  shift_calendar_id?: string | null;
+}
+
+export interface ProcessSimMetric {
+  node_id: string;
+  label: string;
+  completed_units: number;
+  scrap_units: number;
+  rework_units: number;
+  working_pct: number;
+  changeover_pct: number;
+  breakdown_pct: number;
+  blocked_pct: number;
+  starved_pct: number;
+  utilization_pct: number;
+  avg_cycle_sec: number;
+  foreign_working_pct?: number;
+  foreign_completed_units?: number;
+}
+
+export interface ProductSimMetric {
+  product_name: string;
+  target_daily_demand: number;
+  avg_daily_throughput: number;
+  total_completed_units: number;
+  avg_lead_time_days: number;
+  p95_lead_time_days: number;
+  service_level_pct: number;
+  on_time_delivery_pct: number;
+}
+
+export interface BufferSimMetric {
+  node_id: string;
+  label: string;
+  node_type: string;
+  avg_wip: number;
+  max_wip: number;
+  end_wip: number;
+  avg_wait_days: number;
+  kanban_triggers: number;
+}
+
+export interface WipTimePoint {
+  day: number;
+  total_wip: number;
+  cumulative_output: number;
+  buffers: Record<string, number>;
+}
+
+export interface ReplicationSummary {
+  seed: number;
+  daily_throughput: number;
+  avg_lead_time_days: number;
+  p95_lead_time_days: number;
+  avg_wip: number;
+  service_level_pct: number;
+}
+
+export interface SimulationResult {
+  avg_daily_throughput: number;
+  target_daily_demand: number;
+  service_level_pct: number;
+  total_completed_units: number;
+  total_scrap_units: number;
+  avg_lead_time_days: number;
+  p50_lead_time_days: number;
+  p95_lead_time_days: number;
+  avg_wip_units: number;
+  max_wip_units: number;
+  sim_bottleneck_node_id: string | null;
+  sim_bottleneck_label: string | null;
+  sim_bottleneck_util_pct: number;
+  static_lead_time_days: number;
+  static_daily_capacity: number;
+  warmup_days: number;
+  sim_days: number;
+  replications: number;
+  daily_working_sec: number;
+  process_metrics: ProcessSimMetric[];
+  buffer_metrics: BufferSimMetric[];
+  wip_series: WipTimePoint[];
+  replication_summaries: ReplicationSummary[];
+  on_time_delivery_pct?: number;
+  pps_disposition_hours?: number;
+  formula_deviations?: FormulaDeviationNotice[];
+  product_metrics?: ProductSimMetric[];
+}
+
+export interface SimCompareRequest {
+  alternative_ids?: string[] | null;
+  baseline_id?: string | null;
+  config?: SimulationConfig;
+  use_latest_saved?: boolean;
+}
+
+export interface SimCompareItem {
+  alternative_id: string;
+  name: string;
+  is_main: boolean;
+  from_cache: boolean;
+  result: SimulationResult;
+  delta_throughput: number;
+  delta_service_level_pct: number;
+  delta_lead_time_days: number;
+  lead_time_reduction_pct: number;
+  delta_wip_units: number;
+  wip_reduction_pct: number;
+}
+
+export interface SimCompareResponse {
+  project_id: string;
+  baseline_id: string;
+  baseline_name: string;
+  items: SimCompareItem[];
+}
+
+export interface SimulationRun {
+  id: string;
+  alternative_id: string;
+  status: string;
+  config: SimulationConfig;
+  result: SimulationResult;
+  created_at: string;
+}
+
+// Phase 3: VSM 4.0 信息流图
+export type Vsm4Frequency = 'n' | 'b' | '-' | 'a' | 'h' | 'd' | 'w';
+export type Vsm4RecordingType = 'n' | 'm' | 's' | 'a' | 'd';
+
+export interface Vsm4LaneGroup {
+  id: string;
+  name: string;
+  color: string;
+  line_style: 'solid' | 'dashed';
+  connector_shape?: 'dot' | 'square' | 'diamond';
+}
+
+export interface Vsm4Lane {
+  id: string;
+  group: string;
+  name: string;
+  color: string;
+  description?: string;
+  is_analog_waste: boolean;
+}
+
+export interface Vsm4Attribute {
+  key: string;
+  label: string;
+  label_en?: string;
+  frequency: Vsm4Frequency;
+  recording_type: Vsm4RecordingType;
+  actual_value: string;
+  hidden?: boolean;
+}
+
+export interface Vsm4Column {
+  node_id: string;
+  label: string;
+  node_type: string;
+  operators: number;
+  shifts: number;
+  comment: string;
+  attributes: Vsm4Attribute[];
+}
+
+export interface Vsm4Link {
+  id: string;
+  node_id: string;
+  attr_key: string;
+  lane_id: string;
+  direction: 'input' | 'output';
+  style: 'solid' | 'dashed';
+  description?: string;
+}
+
+export interface Vsm4DiagramModel {
+  lane_groups?: Vsm4LaneGroup[];
+  lanes: Vsm4Lane[];
+  columns: Vsm4Column[];
+  links: Vsm4Link[];
+}
+
+export interface Vsm4Summary {
+  digital_maturity_pct: number;
+  analog_waste_count: number;
+  analog_waste_pct: number;
+  total_kpis: number;
+  recorded_kpis: number;
+  digital_kpis: number;
+  manual_kpis: number;
+  risk_findings: string[];
+}
+
+export interface Vsm4DiagramOut {
+  alternative_id: string;
+  model: Vsm4DiagramModel;
+  summary: Vsm4Summary;
+}
+
+// Phase 3: 供应链韧性扰动分析
+export type DisruptionType =
+  | 'supplier_outage'
+  | 'machine_breakdown'
+  | 'demand_surge'
+  | 'transport_delay';
+
+export interface DisruptionSpec {
+  disruption_type: DisruptionType;
+  target_node_id: string;
+  start_day: number;
+  duration_days: number;
+  severity: number;
+}
+
+export interface ResilienceRequest {
+  name: string;
+  disruption: DisruptionSpec;
+  sim_days: number;
+  warmup_days: number;
+  replications: number;
+  base_seed: number;
+  shift_calendar_id?: string | null;
+}
+
+export interface ResilienceDayPoint {
+  day: number;
+  baseline_output: number;
+  disrupted_output: number;
+  baseline_wip: number;
+  disrupted_wip: number;
+  disrupted_stockouts: number;
+}
+
+export interface ResilienceResult {
+  baseline_daily_throughput: number;
+  disrupted_daily_throughput: number;
+  baseline_service_level_pct: number;
+  disrupted_service_level_pct: number;
+  service_level_drop_pct: number;
+  total_lost_units: number;
+  time_to_survive_days: number;
+  time_to_recover_days: number;
+  resilience_score: number;
+  risk_level: '低风险' | '中风险' | '高风险';
+  target_node_label: string;
+  recovery_series: ResilienceDayPoint[];
+}
+
+export interface ResilienceScenarioOut {
+  id: string;
+  alternative_id: string;
+  name: string;
+  disruption: DisruptionSpec;
+  result: ResilienceResult;
+}
+
+export type ResilienceStrategyKind =
+  | 'none'
+  | 'extra_safety_stock'
+  | 'dual_sourcing'
+  | 'overtime_recovery';
+
+export interface ResilienceStrategySpec {
+  kind: ResilienceStrategyKind;
+  label: string;
+  param: number;
+}
+
+export interface ResilienceCompareRequest {
+  disruption: DisruptionSpec;
+  sim_days: number;
+  warmup_days: number;
+  replications: number;
+  base_seed: number;
+  shift_calendar_id?: string | null;
+  strategies?: ResilienceStrategySpec[];
+}
+
+export interface ResilienceStrategyItem {
+  strategy_kind: ResilienceStrategyKind;
+  strategy_label: string;
+  param: number;
+  result: ResilienceResult;
+  saved_units_vs_none: number;
+  score_gain_vs_none: number;
+}
+
+export interface ResilienceCompareResponse {
+  alternative_id: string;
+  disruption: DisruptionSpec;
+  items: ResilienceStrategyItem[];
+}

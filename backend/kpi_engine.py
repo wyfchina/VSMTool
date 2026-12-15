@@ -1,0 +1,1679 @@
+"""静态价值流图（VSM）指标计算引擎。
+
+所有时间统一以秒（s）为计算基准：
+- 客户节拍 Takt Time = 日有效工时 / 日客户需求
+- 工序有效周期 CT_eff = CT / (机台数 * 可用率 * 良率) + CO / (批量 * 机台数)
+- 库存/超市等待天数 = WIP / 日客户需求
+- 总前置期 PLT = VA + NVA，增值比 VA% = VA / PLT * 100
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+from typing import Literal
+
+from backend.schemas import (
+    DataSourceSummaryOut,
+    FormulaDeviationNoticeOut,
+    ProcessMetricOut,
+    ProductOut,
+    ProductTimelineOut,
+    StreamTimelineOut,
+    TimelineSegmentOut,
+    ValidationWarningOut,
+    VsmGraph,
+    VsmKpiOut,
+    VsmNode,
+    WorkerPoolMetricOut,
+)
+
+MATERIAL_FLOW_KINDS = {"push", "pull", "fifo", "transport"}
+DATA_SOURCE_NODE_TYPES = {
+    "supplier",
+    "customer",
+    "process",
+    "assembly_process",
+    "lead_process",
+    "inventory",
+    "supermarket",
+    "fifo_lane",
+    "transport_node",
+    "internal_transport",
+}
+VALID_DATA_SOURCES = {"system_export", "stopwatch", "estimate"}
+
+
+def _to_float(value: object, default: float) -> float:
+    try:
+        v = float(value)  # type: ignore[arg-type]
+        if v != v:  # NaN
+            return default
+        return v
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_int(value: object, default: int) -> int:
+    try:
+        return int(round(float(value)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _order_material_nodes(graph: VsmGraph) -> list[VsmNode]:
+    """按物料流拓扑顺序排列已连入物料流的节点，同层按画布 X 坐标从左到右排序；未连入物料流的孤立节点不计入统计。"""
+    material_types = {
+        "supplier",
+        "customer",
+        "process",
+        "assembly_process",
+        "lead_process",
+        "inventory",
+        "supermarket",
+        "fifo_lane",
+        "transport_node",
+        "internal_transport",
+    }
+    all_nodes = [n for n in graph.nodes if n.type in material_types]
+    if not all_nodes:
+        return []
+
+    all_node_map = {n.id: n for n in all_nodes}
+    connected_ids: set[str] = set()
+    material_edges = []
+
+    for edge in graph.edges:
+        flow_kind = str(edge.data.get("flowKind", "push"))
+        if flow_kind not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in all_node_map and edge.target in all_node_map and edge.source != edge.target:
+            connected_ids.add(edge.source)
+            connected_ids.add(edge.target)
+            material_edges.append(edge)
+
+    nodes = [n for n in all_nodes if n.id in connected_ids]
+    if not nodes:
+        return []
+
+    node_map = {n.id: n for n in nodes}
+    adj: dict[str, list[str]] = defaultdict(list)
+    indeg: dict[str, int] = {n.id: 0 for n in nodes}
+
+    for edge in material_edges:
+        adj[edge.source].append(edge.target)
+        indeg[edge.target] += 1
+
+    # Kahn 算法 + X 坐标优先队列（用排序列表保持确定性）
+    ready = sorted(
+        [nid for nid, deg in indeg.items() if deg == 0],
+        key=lambda nid: (node_map[nid].position.x, node_map[nid].position.y, nid),
+    )
+    ordered_ids: list[str] = []
+    q = deque(ready)
+
+    while q:
+        curr = q.popleft()
+        ordered_ids.append(curr)
+        newly_ready: list[str] = []
+        for nxt in adj[curr]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                newly_ready.append(nxt)
+        if newly_ready:
+            merged = sorted(
+                list(q) + newly_ready,
+                key=lambda nid: (node_map[nid].position.x, node_map[nid].position.y, nid),
+            )
+            q = deque(merged)
+
+    # 若存在环，补齐剩余节点
+    if len(ordered_ids) < len(nodes):
+        seen = set(ordered_ids)
+        remaining = sorted(
+            [n.id for n in nodes if n.id not in seen],
+            key=lambda nid: (node_map[nid].position.x, node_map[nid].position.y, nid),
+        )
+        ordered_ids.extend(remaining)
+
+    return [node_map[nid] for nid in ordered_ids]
+
+
+def _compute_bom_multipliers(graph: VsmGraph, ordered_nodes: list[VsmNode]) -> dict[str, float]:
+    """沿物料流逆向传播工序 BOM 消耗配比（连线显式 bomMultiplier 优先于下游节点默认倍率）。"""
+    ordered_ids = [n.id for n in ordered_nodes]
+    id_set = set(ordered_ids)
+    out_edges: dict[str, list[tuple[str, float | None]]] = defaultdict(list)
+    seen_idx: dict[tuple[str, str], int] = {}
+    for edge in graph.edges:
+        if str(edge.data.get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in id_set and edge.target in id_set and edge.source != edge.target:
+            raw_edge_bom = (edge.data or {}).get("bomMultiplier")
+            edge_bom: float | None = None
+            if raw_edge_bom is not None and raw_edge_bom != "":
+                parsed = _to_float(raw_edge_bom, -1.0)
+                if parsed > 0:
+                    edge_bom = max(0.1, parsed)
+            pair = (edge.source, edge.target)
+            if pair not in seen_idx:
+                seen_idx[pair] = len(out_edges[edge.source])
+                out_edges[edge.source].append((edge.target, edge_bom))
+            elif edge_bom is not None and out_edges[edge.source][seen_idx[pair]][1] is None:
+                out_edges[edge.source][seen_idx[pair]] = (edge.target, edge_bom)
+
+    node_map = {n.id: n for n in ordered_nodes}
+    mult: dict[str, float] = {nid: 1.0 for nid in ordered_ids}
+    for nid in reversed(ordered_ids):
+        succs = out_edges.get(nid, [])
+        if not succs:
+            mult[nid] = 1.0
+            continue
+        total_req = 0.0
+        for target_id, edge_bom in succs:
+            if edge_bom is not None:
+                bom = edge_bom
+            else:
+                t_node = node_map[target_id]
+                if t_node.type == "assembly_process":
+                    bom = max(0.1, _to_float((t_node.data or {}).get("bomMultiplier"), 2.0))
+                elif t_node.type == "process":
+                    bom = max(0.1, _to_float((t_node.data or {}).get("bomMultiplier"), 1.0))
+                else:
+                    bom = 1.0
+            # 分叉后继代表按产品或按策略分流（并非同一成品同时消耗多条支路），取下游消耗倍率最大值
+            total_req = max(total_req, mult[target_id] * bom)
+        mult[nid] = max(0.1, total_req)
+    return mult
+
+
+def _resolve_process_product_entries(
+    data: dict,
+    products: list[ProductOut] | None,
+    routed_weight_map: dict[str, float] | None = None,
+) -> tuple[float, float, dict[str, float]]:
+    """若节点维护多产品明细表，按流经产品需求权重计算加权平均 CT 与良率，并输出各产品 CT 拆分。"""
+    base_ct = max(0.0, _to_float(data.get("cycleTimeSec"), 0.0))
+    base_yld = min(100.0, max(1.0, _to_float(data.get("yieldPct"), 100.0)))
+    entries = data.get("productEntries")
+    if not isinstance(entries, list) or not entries:
+        return base_ct, base_yld, {}
+
+    weight_map: dict[str, float] = {}
+    if products:
+        for p in products:
+            w = max(0.01, float(p.mix_ratio))
+            for k in (p.name, p.sku_code, p.id):
+                if k:
+                    weight_map[k] = w
+
+    ct_sum = 0.0
+    yld_sum = 0.0
+    w_sum = 0.0
+    breakdown: dict[str, float] = {}
+    for row in entries:
+        if not isinstance(row, dict):
+            continue
+        pname = str(row.get("productName") or "").strip()
+        if not pname:
+            continue
+        rct = max(0.0, _to_float(row.get("cycleTimeSec"), base_ct))
+        ryld = min(100.0, max(1.0, _to_float(row.get("yieldPct"), base_yld)))
+        if routed_weight_map and pname in routed_weight_map:
+            rw = max(1e-6, routed_weight_map[pname])
+        else:
+            rw = weight_map.get(pname, 1.0)
+        breakdown[pname] = round(rct, 2)
+        ct_sum += rct * rw
+        yld_sum += ryld * rw
+        w_sum += rw
+
+    if w_sum <= 0 or not breakdown:
+        return base_ct, base_yld, {}
+    return ct_sum / w_sum, yld_sum / w_sum, breakdown
+
+
+def _split_product_tokens(raw: str) -> list[str]:
+    """拆分节点 productName 文本中的多个产品名（支持逗号、斜杠、分号分隔）。"""
+    cleaned = raw.replace("，", ",").replace("；", ";").replace(";", ",").replace("/", ",")
+    return [tok.strip() for tok in cleaned.split(",") if tok.strip()]
+
+
+def _build_product_catalog(
+    ordered_nodes: list[VsmNode],
+    demand: float,
+    products: list[ProductOut] | None,
+) -> list[tuple[str, set[str], float]]:
+    """提取全图产品族目录：[(规范名, 别名集合, 日需求量)]；仅当 >= 2 种产品时启用按产品路由。"""
+    catalog: list[tuple[str, set[str], float]] = []
+    if products and len(products) >= 2:
+        total_mix = sum(max(0.01, float(p.mix_ratio)) for p in products)
+        for p in products:
+            share = max(0.01, float(p.mix_ratio)) / total_mix
+            p_dem = float(p.daily_demand) if p.daily_demand > 0 else demand * share
+            aliases = {k for k in (p.name, p.sku_code, p.id) if k}
+            catalog.append((p.name, aliases, max(p_dem, 1e-6)))
+        return catalog
+
+    seen_names: list[str] = []
+    for node in ordered_nodes:
+        entries = (node.data or {}).get("productEntries")
+        if isinstance(entries, list):
+            for row in entries:
+                if isinstance(row, dict):
+                    pn = str(row.get("productName") or "").strip()
+                    if pn and pn not in seen_names:
+                        seen_names.append(pn)
+    if len(seen_names) >= 2:
+        p_dem = demand / len(seen_names)
+        for pn in seen_names:
+            catalog.append((pn, {pn}, max(p_dem, 1e-6)))
+    return catalog
+
+
+def _resolve_node_accepted_products(
+    node: VsmNode,
+    catalog: list[tuple[str, set[str], float]],
+) -> tuple[set[str], bool]:
+    """返回节点承接的产品规范名集合及是否显式声明了子集约束。未声明或使用阶段别名时视为承接全部产品。"""
+    if not catalog:
+        return set(), False
+    all_names = {c[0] for c in catalog}
+    alias_to_canon: dict[str, str] = {}
+    for canon, aliases, _ in catalog:
+        alias_to_canon[canon] = canon
+        for a in aliases:
+            alias_to_canon[a] = canon
+
+    data = node.data or {}
+    entries = data.get("productEntries")
+    if isinstance(entries, list) and entries:
+        matched: set[str] = set()
+        for row in entries:
+            if isinstance(row, dict):
+                pn = str(row.get("productName") or "").strip()
+                if pn in alias_to_canon:
+                    matched.add(alias_to_canon[pn])
+        if matched:
+            return matched, True
+
+    raw_pname = str(data.get("productName") or "").strip()
+    if raw_pname:
+        matched = set()
+        for tok in _split_product_tokens(raw_pname):
+            if tok in alias_to_canon:
+                matched.add(alias_to_canon[tok])
+        if matched:
+            return matched, True
+
+    return all_names, False
+
+
+def _resolve_foreign_occupancy_sec(
+    data: dict,
+    node_avail_sec: float,
+    machines: int,
+    uptime: float,
+    yld: float,
+) -> float:
+    """计算共享设备承接外部/其他产品订单的每日有效工时占用（秒）。"""
+    orders = data.get("foreignOrders")
+    if not isinstance(orders, list) or not orders:
+        return 0.0
+    denom = max(1e-6, machines * uptime * yld)
+    total_sec = 0.0
+    for row in orders:
+        if not isinstance(row, dict):
+            continue
+        mode = str(row.get("mode") or "demand_ct")
+        if mode == "time_share":
+            occ_min = _to_float(row.get("dailyOccupiedMin"), 0.0)
+            if occ_min > 0:
+                total_sec += occ_min * 60.0
+            else:
+                occ_pct = min(100.0, max(0.0, _to_float(row.get("occupiedPct"), 0.0)))
+                total_sec += node_avail_sec * (occ_pct / 100.0)
+        else:
+            f_dem = max(0.0, _to_float(row.get("dailyDemand"), 0.0))
+            f_ct = max(0.0, _to_float(row.get("cycleTimeSec"), 0.0))
+            f_co = max(0.0, _to_float(row.get("changeoverTimeSec"), 0.0))
+            if f_dem > 0 and f_ct > 0:
+                total_sec += (f_dem * f_ct) / denom + (f_co / max(1, machines))
+    return min(node_avail_sec, max(0.0, total_sec))
+
+
+def _estimate_node_static_cap(
+    node: VsmNode,
+    bom_mult: float,
+    shift_calendars: dict[str, float] | None,
+    avail_sec: float,
+    products: list[ProductOut] | None,
+    adj: dict[str, list[str]],
+    node_map: dict[str, VsmNode],
+    depth: int = 0,
+) -> float:
+    """估算节点静态日产能（件/天），用于并行多后继节点的按策略静态分摊。"""
+    data = node.data or {}
+    if node.type in {"process", "assembly_process"}:
+        ct, yld_pct, _ = _resolve_process_product_entries(data, products)
+        co = _resolve_changeover_sec(data, products)
+        batch = max(1.0, _to_float(data.get("batchSize"), 1.0))
+        machines = max(1, _to_int(data.get("machines"), 1))
+        uptime = min(100.0, max(1.0, _to_float(data.get("uptimePct"), 100.0))) / 100.0
+        yld = yld_pct / 100.0
+        cal_id = str(data.get("shiftCalendarId") or "")
+        n_avail = (
+            max(60.0, float(shift_calendars[cal_id]))
+            if (shift_calendars and cal_id in shift_calendars)
+            else avail_sec
+        )
+        co_unit = co / (batch * machines) if co > 0 else 0.0
+        eff = (max(0.1, ct) / (machines * uptime * yld)) + co_unit
+        f_sec = _resolve_foreign_occupancy_sec(data, n_avail, machines, uptime, yld)
+        rem_avail = max(0.0, n_avail - f_sec)
+        return (rem_avail / eff) / max(0.1, bom_mult)
+    if node.type == "lead_process":
+        lt_min = _to_float(data.get("leadTimeMin"), -1.0)
+        lead_sec = max(1.0, lt_min * 60.0) if lt_min >= 0 else max(1.0, _to_float(data.get("leadTimeSec"), 60.0))
+        conc = max(1, _to_int(data.get("maxConcurrency"), 20))
+        return (avail_sec / lead_sec) * conc
+    succs = adj.get(node.id, [])
+    if depth < 2 and len(succs) == 1 and succs[0] in node_map:
+        return _estimate_node_static_cap(
+            node_map[succs[0]], 1.0, shift_calendars, avail_sec, products, adj, node_map, depth + 1
+        )
+    return 1e9
+
+
+def _propagate_product_demands(
+    graph: VsmGraph,
+    ordered_nodes: list[VsmNode],
+    catalog: list[tuple[str, set[str], float]],
+    bom_mults: dict[str, float],
+    shift_calendars: dict[str, float] | None,
+    avail_sec: float,
+    products: list[ProductOut] | None,
+) -> tuple[dict[str, dict[str, float]], dict[str, set[str]], dict[str, bool]]:
+    """沿物料流拓扑按产品承接声明与退出策略向下传播各节点承接的日需求。"""
+    accepted_by_node: dict[str, set[str]] = {}
+    explicit_by_node: dict[str, bool] = {}
+    for node in ordered_nodes:
+        acc, is_exp = _resolve_node_accepted_products(node, catalog)
+        accepted_by_node[node.id] = acc
+        explicit_by_node[node.id] = is_exp
+
+    node_prod_demands: dict[str, dict[str, float]] = {n.id: {} for n in ordered_nodes}
+    if not ordered_nodes or not catalog:
+        return node_prod_demands, accepted_by_node, explicit_by_node
+
+    node_map = {n.id: n for n in ordered_nodes}
+    connected_ids = set(node_map.keys())
+    adj: dict[str, list[str]] = defaultdict(list)
+    seen_edges: set[tuple[str, str]] = set()
+    indeg: dict[str, int] = {nid: 0 for nid in connected_ids}
+    for edge in graph.edges:
+        if str(edge.data.get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in connected_ids and edge.target in connected_ids and edge.source != edge.target:
+            pair = (edge.source, edge.target)
+            if pair not in seen_edges:
+                seen_edges.add(pair)
+                adj[edge.source].append(edge.target)
+                indeg[edge.target] += 1
+
+    for u in adj:
+        adj[u].sort(key=lambda nid: (node_map[nid].position.y, node_map[nid].position.x, nid))
+
+    has_product_entries = any(
+        isinstance((n.data or {}).get("productEntries"), list) and bool((n.data or {}).get("productEntries"))
+        for n in ordered_nodes
+    )
+    has_branching = any(
+        len(adj.get(n.id, [])) >= 2 or indeg.get(n.id, 0) >= 2
+        for n in ordered_nodes
+    )
+    if not has_product_entries and not has_branching:
+        is_stage_chain = any(
+            len(adj.get(u, [])) == 1
+            and explicit_by_node.get(u, False)
+            and explicit_by_node.get(adj[u][0], False)
+            and accepted_by_node[u].isdisjoint(accepted_by_node[adj[u][0]])
+            for u in adj
+        )
+        if is_stage_chain:
+            all_names = {c[0] for c in catalog}
+            for nid in accepted_by_node:
+                accepted_by_node[nid] = set(all_names)
+                explicit_by_node[nid] = False
+            return {}, accepted_by_node, explicit_by_node
+
+    all_sources = sorted(
+        [nid for nid, deg in indeg.items() if deg == 0],
+        key=lambda nid: (node_map[nid].position.y, node_map[nid].position.x, nid),
+    )
+
+    cap_cache: dict[str, float] = {
+        n.id: _estimate_node_static_cap(
+            n, bom_mults.get(n.id, 1.0), shift_calendars, avail_sec, products, adj, node_map
+        )
+        for n in ordered_nodes
+    }
+
+    # 为防止多个产品或重复路由超出并行工位产能，记录每个节点已被前面产品占用的容量
+    cap_used: dict[str, float] = defaultdict(float)
+
+    for canon, _aliases, p_dem in catalog:
+        p_sources = [sid for sid in all_sources if canon in accepted_by_node[sid]]
+        if not p_sources:
+            p_sources = list(all_sources)
+        p_flow: dict[str, float] = defaultdict(float)
+        reached: set[str] = set()
+        if p_sources:
+            init_share = p_dem / len(p_sources)
+            for sid in p_sources:
+                if canon in accepted_by_node[sid]:
+                    p_flow[sid] += init_share
+                    reached.add(sid)
+
+        for node in ordered_nodes:
+            nid = node.id
+            if nid in reached:
+                for nxt in adj.get(nid, []):
+                    if canon in accepted_by_node[nxt]:
+                        reached.add(nxt)
+            inflow = p_flow.get(nid, 0.0)
+            if inflow <= 0.0:
+                continue
+            eligible = [v for v in adj.get(nid, []) if canon in accepted_by_node[v]]
+            if not eligible:
+                continue
+            if len(eligible) == 1:
+                v = eligible[0]
+                p_flow[v] += inflow
+                cap_used[v] += inflow
+                continue
+
+            strategy = str((node.data or {}).get("exitStrategy") or "first_free")
+            if strategy == "start_with_1":
+                rem = inflow
+                for idx_v, v in enumerate(eligible):
+                    if idx_v == len(eligible) - 1:
+                        p_flow[v] += rem
+                        cap_used[v] += rem
+                        rem = 0.0
+                    else:
+                        avail_cap = max(0.0, cap_cache[v] - cap_used[v])
+                        take = min(rem, avail_cap)
+                        if take > 0:
+                            p_flow[v] += take
+                            cap_used[v] += take
+                            rem -= take
+            else:
+                # 均等/轮询/首个空闲按各并行后继产能权重分摊（当含无限大占位产能时退化为均分）
+                raw_caps = [max(1.0, cap_cache[v]) for v in eligible]
+                if any(c >= 1e8 for c in raw_caps):
+                    weights = [1.0 for _ in eligible]
+                else:
+                    weights = raw_caps
+                w_sum = sum(weights)
+                for v, w in zip(eligible, weights):
+                    share = inflow * (w / w_sum)
+                    p_flow[v] += share
+                    cap_used[v] += share
+
+        for node in ordered_nodes:
+            nid = node.id
+            if nid not in reached and canon in accepted_by_node[nid]:
+                # 仅对无上游起点的孤立环路节点按目录需求兜底
+                node_prod_demands[nid][canon] = p_dem
+            elif p_flow.get(nid, 0.0) > 0:
+                node_prod_demands[nid][canon] = p_flow[nid]
+
+    return node_prod_demands, accepted_by_node, explicit_by_node
+
+
+def _resolve_changeover_sec(data: dict, products: list[ProductOut] | None) -> float:
+    """解析工序换型耗时：支持固定简单换型与产品二维换型矩阵加权均值。"""
+    simple_co = max(0.0, _to_float(data.get("changeoverTimeSec"), 0.0))
+    if str(data.get("setupMode") or "simple") != "matrix":
+        return simple_co
+    matrix = data.get("setupMatrix")
+    if not isinstance(matrix, dict) or not matrix:
+        return simple_co
+
+    weight_map: dict[str, float] = {}
+    if products:
+        for p in products:
+            w = max(0.01, float(p.mix_ratio))
+            for key in (p.name, p.sku_code, p.id):
+                if key:
+                    weight_map[key] = w
+
+    weighted_sum = 0.0
+    weight_total = 0.0
+    plain_vals: list[float] = []
+    for src, targets in matrix.items():
+        if not isinstance(targets, dict):
+            continue
+        for dst, raw_val in targets.items():
+            if src == dst:
+                continue
+            val = max(0.0, _to_float(raw_val, -1.0))
+            if val < 0:
+                continue
+            plain_vals.append(val)
+            if src in weight_map and dst in weight_map:
+                pair_w = weight_map[src] * weight_map[dst]
+                weighted_sum += val * pair_w
+                weight_total += pair_w
+
+    if weight_total > 0:
+        return weighted_sum / weight_total
+    if plain_vals:
+        return sum(plain_vals) / len(plain_vals)
+    return simple_co
+
+
+def _extract_material_stream_paths(
+    graph: VsmGraph,
+    ordered_nodes: list[VsmNode],
+    max_streams: int = 24,
+) -> list[list[VsmNode]]:
+    """按物料流有向图提取全部独立起点→终点路径（支持多供应商并行与汇入组装，含防环与上限保护）。"""
+    if not ordered_nodes:
+        return []
+
+    node_map = {n.id: n for n in ordered_nodes}
+    connected_ids = set(node_map.keys())
+    adj: dict[str, list[str]] = defaultdict(list)
+    seen_edges: set[tuple[str, str]] = set()
+    indeg: dict[str, int] = {nid: 0 for nid in connected_ids}
+
+    for edge in graph.edges:
+        flow_kind = str(edge.data.get("flowKind", "push"))
+        if flow_kind not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in connected_ids and edge.target in connected_ids and edge.source != edge.target:
+            pair = (edge.source, edge.target)
+            if pair not in seen_edges:
+                seen_edges.add(pair)
+                adj[edge.source].append(edge.target)
+                indeg[edge.target] += 1
+
+    for u in adj:
+        adj[u].sort(key=lambda nid: (node_map[nid].position.y, node_map[nid].position.x, nid))
+
+    sources = sorted(
+        [nid for nid, deg in indeg.items() if deg == 0],
+        key=lambda nid: (node_map[nid].position.y, node_map[nid].position.x, nid),
+    )
+
+    paths: list[list[VsmNode]] = []
+    visited: set[str] = set()
+
+    def _dfs(curr: str, path: list[str], on_path: set[str]) -> None:
+        if len(paths) >= max_streams:
+            return
+        visited.add(curr)
+        next_nodes = [v for v in adj.get(curr, []) if v not in on_path]
+        if not next_nodes:
+            paths.append([node_map[nid] for nid in path])
+            return
+        for nxt in next_nodes:
+            if len(paths) >= max_streams:
+                break
+            path.append(nxt)
+            on_path.add(nxt)
+            _dfs(nxt, path, on_path)
+            on_path.remove(nxt)
+            path.pop()
+
+    for src in sources:
+        if len(paths) >= max_streams:
+            break
+        _dfs(src, [src], {src})
+
+    while len(paths) < max_streams:
+        remaining = sorted(
+            [nid for nid in connected_ids if nid not in visited],
+            key=lambda nid: (node_map[nid].position.x, node_map[nid].position.y, nid),
+        )
+        if not remaining:
+            break
+        root = remaining[0]
+        _dfs(root, [root], {root})
+
+    return paths
+
+
+def _resolve_measurement_endpoints(
+    ordered_nodes: list[VsmNode],
+) -> tuple[str | None, str | None, str | None]:
+    """若拓扑中存在唯一的度量起点与度量终点且顺序合法，返回 (起点ID, 终点ID, 展示标签)。"""
+    starts = [
+        (idx, n)
+        for idx, n in enumerate(ordered_nodes)
+        if str((n.data or {}).get("measurementPoint") or "none") in {"start", "both"}
+    ]
+    ends = [
+        (idx, n)
+        for idx, n in enumerate(ordered_nodes)
+        if str((n.data or {}).get("measurementPoint") or "none") in {"end", "both"}
+    ]
+    if len(starts) == 1 and len(ends) == 1:
+        si, s_node = starts[0]
+        ei, e_node = ends[0]
+        if si <= ei:
+            s_lbl = str((s_node.data or {}).get("label") or s_node.id)
+            e_lbl = str((e_node.data or {}).get("label") or e_node.id)
+            return s_node.id, e_node.id, f"{s_lbl} → {e_lbl}"
+    return None, None, None
+
+
+def _slice_path_for_measurement(
+    path: list[VsmNode],
+    start_id: str | None,
+    end_id: str | None,
+) -> list[VsmNode]:
+    """若存在成对度量起终点，截取路径中从起点到终点的子段；不经过起终点则返回空。"""
+    if start_id is None or end_id is None:
+        return path
+    id_to_idx = {n.id: idx for idx, n in enumerate(path)}
+    p_si = id_to_idx.get(start_id)
+    p_ei = id_to_idx.get(end_id)
+    if p_si is None or p_ei is None or p_si > p_ei:
+        return []
+    return path[p_si : p_ei + 1]
+
+
+def _resolve_measurement_range(
+    ordered_nodes: list[VsmNode],
+) -> tuple[set[str] | None, str | None]:
+    """若拓扑中存在唯一的度量起点与度量终点且顺序合法，返回区间节点集合及展示标签。"""
+    start_id, end_id, label = _resolve_measurement_endpoints(ordered_nodes)
+    if start_id is None or end_id is None:
+        return None, None
+    ordered_ids = [n.id for n in ordered_nodes]
+    si = ordered_ids.index(start_id)
+    ei = ordered_ids.index(end_id)
+    return set(ordered_ids[si : ei + 1]), label
+
+
+def calculate_vsm_kpis(
+    graph: VsmGraph,
+    customer_demand_per_day: float,
+    available_time_sec_per_day: float,
+    shift_calendars: dict[str, float] | None = None,
+    products: list[ProductOut] | None = None,
+) -> VsmKpiOut:
+    """计算给定 VSM 图谱的完整静态指标、山积图数据与时间阶梯线。"""
+    demand = max(customer_demand_per_day, 1e-6)
+    avail_sec = max(available_time_sec_per_day, 1.0)
+    takt_time_sec = avail_sec / demand
+
+    ordered_nodes = _order_material_nodes(graph)
+    node_map = {n.id: n for n in graph.nodes}
+    bom_mults = _compute_bom_multipliers(graph, ordered_nodes)
+    catalog = _build_product_catalog(ordered_nodes, demand, products)
+    node_prod_demands, accepted_by_node, explicit_by_node = _propagate_product_demands(
+        graph=graph,
+        ordered_nodes=ordered_nodes,
+        catalog=catalog,
+        bom_mults=bom_mults,
+        shift_calendars=shift_calendars,
+        avail_sec=avail_sec,
+        products=products,
+    )
+    stream_paths = _extract_material_stream_paths(graph, ordered_nodes)
+    start_id, end_id, measurement_range_label = _resolve_measurement_endpoints(ordered_nodes)
+
+    process_metrics: list[ProcessMetricOut] = []
+    node_segment_map: dict[str, TimelineSegmentOut] = {}
+    node_raw_sec_map: dict[str, float] = {}
+
+    # 识别共享工人池及其连线映射
+    pool_nodes = {n.id: n for n in graph.nodes if n.type == "worker_pool"}
+    pool_by_label = {
+        str((n.data or {}).get("label") or n.id): n.id
+        for n in pool_nodes.values()
+    }
+    edge_pool_map: dict[str, str] = {}
+    for e in graph.edges:
+        if e.source in pool_nodes and e.target not in pool_nodes:
+            edge_pool_map[e.target] = e.source
+        elif e.target in pool_nodes and e.source not in pool_nodes:
+            edge_pool_map[e.source] = e.target
+
+    pool_allocations: dict[str, list[tuple[str, float]]] = defaultdict(list)
+
+    ds_counts = {"system_export": 0, "stopwatch": 0, "estimate": 0, "unset": 0}
+    proc_shift_secs: list[float] = []
+    matrix_ratios: list[tuple[str, float]] = []
+    bounded_buffers: list[tuple[str, float]] = []
+
+    total_wip_units = 0.0
+    total_operators = 0
+    inventory_count = 0
+
+    # 记录每条外部运输边（带 transitDays > 0），按边对挂载到经过该边的流向路径
+    transport_edges_by_pair: dict[tuple[str, str], list[tuple[str, str, float]]] = defaultdict(list)
+    for edge in graph.edges:
+        if str(edge.data.get("flowKind", "")) == "transport":
+            transit_days = max(0.0, _to_float(edge.data.get("transitDays"), 0.0))
+            if transit_days > 0 and edge.source in node_map and edge.target in node_map:
+                edge_label = str(edge.data.get("label") or "外部运输在途")
+                transport_edges_by_pair[(edge.source, edge.target)].append((edge.id, edge_label, transit_days))
+
+    for node in ordered_nodes:
+        data = node.data or {}
+        label = str(data.get("label") or node.id)
+        node_mult = bom_mults.get(node.id, 1.0)
+        if catalog and node_prod_demands:
+            routed_base = sum(node_prod_demands.get(node.id, {}).values())
+            node_demand = routed_base * node_mult
+            routed_weight_map: dict[str, float] | None = {}
+            node_pd = node_prod_demands.get(node.id, {})
+            for canon, aliases, _ in catalog:
+                w = node_pd.get(canon, 0.0)
+                if w > 0:
+                    routed_weight_map[canon] = w
+                    for a in aliases:
+                        routed_weight_map[a] = w
+            if explicit_by_node.get(node.id):
+                accepted_list = [c[0] for c in catalog if c[0] in accepted_by_node.get(node.id, set())]
+            else:
+                accepted_list = [c[0] for c in catalog if c[0] in node_pd]
+        else:
+            routed_base = demand
+            node_demand = demand * node_mult
+            routed_weight_map = None
+            accepted_list = []
+
+        raw_ds = str(data.get("dataSource") or "").strip()
+        node_ds = raw_ds if raw_ds in VALID_DATA_SOURCES else "unset"
+        node_ds_note = str(data.get("dataSourceNote") or "").strip()
+        if node.type in DATA_SOURCE_NODE_TYPES:
+            ds_counts[node_ds] += 1
+
+        if node.type in {"process", "assembly_process"}:
+            ct, yield_pct, prod_ct_breakdown = _resolve_process_product_entries(data, products, routed_weight_map)
+            co = _resolve_changeover_sec(data, products)
+            batch = max(1.0, _to_float(data.get("batchSize"), 1.0))
+            machines = max(1, _to_int(data.get("machines"), 1))
+            operators = max(0, _to_int(data.get("operators"), 1))
+            uptime_pct = min(100.0, max(1.0, _to_float(data.get("uptimePct"), 100.0)))
+            is_va = bool(data.get("isValueAdding", True))
+
+            cal_id = str(data.get("shiftCalendarId") or "")
+            node_avail_sec = (
+                max(60.0, float(shift_calendars[cal_id]))
+                if (shift_calendars and cal_id in shift_calendars)
+                else avail_sec
+            )
+            proc_shift_secs.append(node_avail_sec)
+            node_takt = (node_avail_sec / node_demand) if node_demand > 0 else 0.0
+
+            if str(data.get("setupMode") or "simple") == "matrix" and isinstance(data.get("setupMatrix"), dict):
+                vals: list[float] = []
+                for sk, row in data["setupMatrix"].items():
+                    if isinstance(row, dict):
+                        for dk, rv in row.items():
+                            if sk != dk:
+                                v = _to_float(rv, -1.0)
+                                if v > 0:
+                                    vals.append(v)
+                if len(vals) >= 2 and min(vals) > 0:
+                    matrix_ratios.append((label, max(vals) / min(vals)))
+
+            uptime = uptime_pct / 100.0
+            yld = yield_pct / 100.0
+
+            net_process_sec = ct / machines
+            changeover_per_unit_sec = co / (batch * machines) if co > 0 else 0.0
+            effective_cycle_sec = (ct / (machines * uptime * yld)) + changeover_per_unit_sec
+            loss_sec = max(0.0, effective_cycle_sec - net_process_sec - changeover_per_unit_sec)
+            foreign_sec = _resolve_foreign_occupancy_sec(data, node_avail_sec, machines, uptime, yld)
+            foreign_load_pct = (foreign_sec / node_avail_sec) * 100.0 if node_avail_sec > 0 else 0.0
+            foreign_equiv_sec = (foreign_sec / node_demand) if node_demand > 0 else 0.0
+            vsm_load_pct = (effective_cycle_sec / node_takt) * 100.0 if node_takt > 0 else 0.0
+            load_ratio_pct = vsm_load_pct + foreign_load_pct
+            oee_pct = uptime * yld * 100.0
+            rem_avail_sec = max(0.0, node_avail_sec - foreign_sec)
+            daily_capacity = ((rem_avail_sec / effective_cycle_sec) / node_mult) if effective_cycle_sec > 0 else 0.0
+            epei_days = (batch / node_demand) if node_demand > 0 else 0.0
+
+            shared_grp = str(data.get("sharedWorkerGroup") or "").strip()
+            assigned_pool_id: str | None = None
+            if shared_grp in pool_nodes:
+                assigned_pool_id = shared_grp
+            elif shared_grp in pool_by_label:
+                assigned_pool_id = pool_by_label[shared_grp]
+            elif node.id in edge_pool_map:
+                assigned_pool_id = edge_pool_map[node.id]
+
+            if assigned_pool_id is not None:
+                portion = _to_float(data.get("workingTimePortionPct"), 0.0)
+                if portion <= 0:
+                    portion = 50.0
+                pool_allocations[assigned_pool_id].append((label, portion))
+            else:
+                total_operators += operators
+            node_raw_sec_map[node.id] = net_process_sec
+            node_segment_map[node.id] = TimelineSegmentOut(
+                id=node.id,
+                label=label,
+                kind="va" if is_va else "nva",
+                node_type=node.type,
+                duration_sec=round(net_process_sec, 2),
+                duration_days=round(net_process_sec / avail_sec, 5),
+                quantity=None,
+            )
+
+            process_metrics.append(
+                ProcessMetricOut(
+                    node_id=node.id,
+                    label=label,
+                    cycle_time_sec=round(ct, 2),
+                    changeover_time_sec=round(co, 2),
+                    batch_size=round(batch, 2),
+                    machines=machines,
+                    operators=operators,
+                    uptime_pct=round(uptime_pct, 2),
+                    yield_pct=round(yield_pct, 2),
+                    net_process_sec=round(net_process_sec, 2),
+                    changeover_per_unit_sec=round(changeover_per_unit_sec, 2),
+                    loss_sec=round(loss_sec, 2),
+                    effective_cycle_sec=round(effective_cycle_sec, 2),
+                    load_ratio_pct=round(load_ratio_pct, 2),
+                    exceeds_takt=load_ratio_pct > 100.0 + 1e-4,
+                    oee_pct=round(oee_pct, 2),
+                    daily_capacity=round(daily_capacity, 1),
+                    epei_days=round(epei_days, 3),
+                    is_value_adding=is_va,
+                    node_takt_time_sec=round(node_takt, 2),
+                    bom_multiplier=round(node_mult, 2),
+                    process_kind=node.type,
+                    product_ct_breakdown=prod_ct_breakdown,
+                    data_source=node_ds,
+                    data_source_note=node_ds_note,
+                    accepted_products=accepted_list,
+                    routed_daily_demand=round(routed_base, 1),
+                    foreign_load_pct=round(foreign_load_pct, 2),
+                    foreign_equiv_sec_per_unit=round(foreign_equiv_sec, 2),
+                    foreign_occupied_min_per_day=round(foreign_sec / 60.0, 1),
+                )
+            )
+
+        elif node.type == "lead_process":
+            lt_min = _to_float(data.get("leadTimeMin"), -1.0)
+            lead_sec = (
+                max(0.0, lt_min * 60.0)
+                if lt_min >= 0
+                else max(0.0, _to_float(data.get("leadTimeSec"), 0.0))
+            )
+            is_va = bool(data.get("isValueAdding", True))
+            if lead_sec > 0:
+                node_raw_sec_map[node.id] = lead_sec
+                node_segment_map[node.id] = TimelineSegmentOut(
+                    id=node.id,
+                    label=label,
+                    kind="va" if is_va else "nva",
+                    node_type="lead_process",
+                    duration_sec=round(lead_sec, 2),
+                    duration_days=round(lead_sec / avail_sec, 5),
+                    quantity=None,
+                )
+
+        elif node.type in {"inventory", "supermarket", "fifo_lane"}:
+            entries = data.get("productEntries")
+            if isinstance(entries, list) and entries:
+                qty_sum = sum(
+                    max(0.0, _to_float(r.get("quantity"), 0.0))
+                    for r in entries
+                    if isinstance(r, dict)
+                )
+                qty = qty_sum if qty_sum > 0 else max(0.0, _to_float(data.get("quantity"), 0.0))
+            else:
+                qty = max(0.0, _to_float(data.get("quantity"), 0.0))
+            delay_sec = max(0.0, _to_float(data.get("delayTimeSec"), 0.0))
+            wait_days = (qty / node_demand) if node_demand > 0 else 0.0
+            wait_sec = wait_days * avail_sec + delay_sec
+            total_wait_days = wait_sec / avail_sec
+            max_cap = _to_float(data.get("maxCapacity"), -1.0)
+            if node.type in {"fifo_lane", "supermarket"} and max_cap <= 0:
+                max_cap = 50.0 if node.type == "fifo_lane" else 400.0
+            if max_cap > 0 and node_demand > 0:
+                cap_days = max_cap / max(node_demand, 1e-6)
+                if cap_days < 0.15:
+                    bounded_buffers.append((label, cap_days))
+
+            inventory_count += 1
+            total_wip_units += qty
+            node_raw_sec_map[node.id] = wait_sec
+            node_segment_map[node.id] = TimelineSegmentOut(
+                id=node.id,
+                label=label,
+                kind="nva",
+                node_type=node.type,
+                duration_sec=round(wait_sec, 2),
+                duration_days=round(total_wait_days, 3),
+                quantity=round(qty, 1),
+            )
+
+        elif node.type in {"transport_node", "internal_transport"}:
+            t_min = _to_float(data.get("transportationTimeMin"), -1.0)
+            if t_min > 0:
+                transit_sec = t_min * 60.0
+                transit_days = transit_sec / avail_sec
+            else:
+                transit_days = max(0.0, _to_float(data.get("transitDays"), 0.5))
+                transit_sec = transit_days * avail_sec
+            if transit_sec > 0:
+                node_raw_sec_map[node.id] = transit_sec
+                node_segment_map[node.id] = TimelineSegmentOut(
+                    id=node.id,
+                    label=label,
+                    kind="nva",
+                    node_type=node.type,
+                    duration_sec=round(transit_sec, 2),
+                    duration_days=round(transit_days, 3),
+                    quantity=None,
+                )
+
+    # 按流向路径拆分组时序（多供应商并行或多路汇合时保留各自独立时间梯）
+    raw_stream_rows: list[tuple[str, str, str, str, list[TimelineSegmentOut], float, float]] = []
+    for full_path in stream_paths:
+        measured_path = _slice_path_for_measurement(full_path, start_id, end_id)
+        if not measured_path:
+            continue
+        segs: list[TimelineSegmentOut] = []
+        s_va = 0.0
+        s_nva = 0.0
+        for idx, p_node in enumerate(measured_path):
+            seg = node_segment_map.get(p_node.id)
+            if seg is not None:
+                segs.append(seg)
+                raw_sec = node_raw_sec_map.get(p_node.id, seg.duration_sec)
+                if seg.kind == "va":
+                    s_va += raw_sec
+                else:
+                    s_nva += raw_sec
+            if idx + 1 < len(measured_path):
+                nxt_node = measured_path[idx + 1]
+                for edge_id, edge_label, transit_days in transport_edges_by_pair.get((p_node.id, nxt_node.id), []):
+                    transit_sec = transit_days * avail_sec
+                    s_nva += transit_sec
+                    segs.append(
+                        TimelineSegmentOut(
+                            id=edge_id,
+                            label=edge_label,
+                            kind="nva",
+                            node_type="transport",
+                            duration_sec=round(transit_sec, 2),
+                            duration_days=round(transit_days, 3),
+                            quantity=None,
+                        )
+                    )
+        if not segs:
+            continue
+        src_node = full_path[0]
+        tgt_node = full_path[-1]
+        src_lbl = str((src_node.data or {}).get("label") or src_node.id)
+        tgt_lbl = str((tgt_node.data or {}).get("label") or tgt_node.id)
+        raw_stream_rows.append((src_node.id, src_lbl, tgt_node.id, tgt_lbl, segs, s_va, s_nva))
+
+    label_totals: dict[str, int] = defaultdict(int)
+    for _src_id, src_lbl, _tgt_id, tgt_lbl, _segs, _sva, _snva in raw_stream_rows:
+        label_totals[f"{src_lbl} → {tgt_lbl}"] += 1
+    label_seen: dict[str, int] = defaultdict(int)
+
+    stream_timelines: list[StreamTimelineOut] = []
+    for idx, (src_id, src_lbl, tgt_id, tgt_lbl, segs, s_va, s_nva) in enumerate(raw_stream_rows, start=1):
+        base_lbl = f"{src_lbl} → {tgt_lbl}"
+        if label_totals[base_lbl] > 1:
+            label_seen[base_lbl] += 1
+            disp_lbl = f"{base_lbl} ({label_seen[base_lbl]})"
+        else:
+            disp_lbl = base_lbl
+        s_plt = s_va + s_nva
+        s_days = s_plt / avail_sec
+        s_va_ratio = (s_va / s_plt) * 100.0 if s_plt > 0 else 0.0
+        s_flow_grade = (s_plt / s_va) if s_va > 0 else 0.0
+        stream_timelines.append(
+            StreamTimelineOut(
+                stream_id=f"stream-{idx}",
+                label=disp_lbl,
+                source_node_id=src_id,
+                source_label=src_lbl,
+                target_node_id=tgt_id,
+                target_label=tgt_lbl,
+                is_critical=False,
+                total_va_sec=round(s_va, 2),
+                total_nva_sec=round(s_nva, 2),
+                total_lead_time_sec=round(s_plt, 2),
+                total_lead_time_days=round(s_days, 3),
+                va_ratio_pct=round(s_va_ratio, 3),
+                static_flow_grade=round(s_flow_grade, 2),
+                segments=segs,
+            )
+        )
+
+    if stream_timelines:
+        critical = max(stream_timelines, key=lambda st: (st.total_lead_time_sec, st.total_va_sec))
+        critical.is_critical = True
+        total_va_sec = critical.total_va_sec
+        total_nva_sec = critical.total_nva_sec
+        total_lead_time_sec = critical.total_lead_time_sec
+        total_lead_time_days = critical.total_lead_time_days
+        va_ratio_pct = critical.va_ratio_pct
+        static_flow_grade = critical.static_flow_grade
+        timeline_segments = list(critical.segments)
+    else:
+        total_va_sec = 0.0
+        total_nva_sec = 0.0
+        total_lead_time_sec = 0.0
+        total_lead_time_days = 0.0
+        va_ratio_pct = 0.0
+        static_flow_grade = 0.0
+        timeline_segments = []
+
+    bottleneck_node_id: str | None = None
+    bottleneck_label: str | None = None
+    bottleneck_effective_ct_sec = 0.0
+    line_balance_efficiency_pct = 0.0
+    theoretical_daily_capacity = 0.0
+    takt_attainment_pct = 0.0
+
+    if process_metrics:
+        bn = max(process_metrics, key=lambda p: p.load_ratio_pct)
+        bottleneck_node_id = bn.node_id
+        bottleneck_label = bn.label
+        bottleneck_effective_ct_sec = bn.effective_cycle_sec
+        if bn.load_ratio_pct > 0:
+            sum_load = sum(p.load_ratio_pct for p in process_metrics)
+            line_balance_efficiency_pct = (sum_load / (len(process_metrics) * bn.load_ratio_pct)) * 100.0
+            theoretical_daily_capacity = min(p.daily_capacity for p in process_metrics)
+            takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
+        elif bottleneck_effective_ct_sec > 0:
+            sum_eff_ct = sum(p.effective_cycle_sec for p in process_metrics)
+            line_balance_efficiency_pct = (
+                sum_eff_ct / (len(process_metrics) * bottleneck_effective_ct_sec)
+            ) * 100.0
+            theoretical_daily_capacity = min(p.daily_capacity for p in process_metrics)
+            takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
+
+    static_flow_grade = (total_lead_time_sec / total_va_sec) if total_va_sec > 0 else 0.0
+
+    # 汇总共享工人池负荷与总人工（避免在共享池内重复累加）
+    worker_pool_metrics: list[WorkerPoolMetricOut] = []
+    for pool_id, pool_node in pool_nodes.items():
+        pd = pool_node.data or {}
+        p_label = str(pd.get("label") or pool_id)
+        headcount = max(1, _to_int(pd.get("totalWorkers"), 1))
+        total_operators += headcount
+        allocs = pool_allocations.get(pool_id, [])
+        allocated_pct = round(sum(pct for _proc_lbl, pct in allocs), 1)
+        req_hc = round(allocated_pct / 100.0, 2)
+        overloaded = allocated_pct > headcount * 100.0 + 1e-6
+        worker_pool_metrics.append(
+            WorkerPoolMetricOut(
+                pool_id=pool_id,
+                label=p_label,
+                headcount=headcount,
+                allocated_pct=allocated_pct,
+                required_headcount=req_hc,
+                overloaded=overloaded,
+                assigned_processes=[proc_lbl for proc_lbl, _pct in allocs],
+            )
+        )
+
+    # 计算多产品独立时间梯（仅当项目产品或节点明细存在 >= 2 种产品时生成）
+    product_timelines = _build_product_timelines(
+        ordered_nodes=ordered_nodes,
+        stream_paths=stream_paths,
+        start_id=start_id,
+        end_id=end_id,
+        bom_mults=bom_mults,
+        transport_edges_by_pair=transport_edges_by_pair,
+        demand=demand,
+        avail_sec=avail_sec,
+        products=products,
+        accepted_by_node=accepted_by_node if catalog else None,
+        node_prod_demands=node_prod_demands if catalog else None,
+    )
+
+    connected_ids = {n.id for n in ordered_nodes}
+    warnings = validate_vsm_graph(graph, process_metrics, connected_ids, worker_pool_metrics)
+
+    total_ds_nodes = sum(ds_counts.values())
+    estimate_ratio = (
+        round(((ds_counts["estimate"] + ds_counts["unset"]) / total_ds_nodes) * 100.0, 1)
+        if total_ds_nodes > 0
+        else 0.0
+    )
+    data_source_summary = DataSourceSummaryOut(
+        system_export_count=ds_counts["system_export"],
+        stopwatch_count=ds_counts["stopwatch"],
+        estimate_count=ds_counts["estimate"],
+        unset_count=ds_counts["unset"],
+        total_nodes=total_ds_nodes,
+        estimate_ratio_pct=estimate_ratio,
+    )
+
+    formula_deviations = _detect_static_formula_deviations(
+        ordered_nodes=ordered_nodes,
+        process_metrics=process_metrics,
+        worker_pool_metrics=worker_pool_metrics,
+        product_count=len(product_timelines) if product_timelines else (len(products) if products else 1),
+        proc_shift_secs=proc_shift_secs,
+        matrix_ratios=matrix_ratios,
+        bounded_buffers=bounded_buffers,
+        data_source_summary=data_source_summary,
+    )
+
+    return VsmKpiOut(
+        takt_time_sec=round(takt_time_sec, 2),
+        customer_demand_per_day=round(demand, 2),
+        available_time_sec_per_day=round(avail_sec, 2),
+        total_va_sec=round(total_va_sec, 2),
+        total_nva_sec=round(total_nva_sec, 2),
+        total_lead_time_sec=round(total_lead_time_sec, 2),
+        total_lead_time_days=round(total_lead_time_days, 3),
+        va_ratio_pct=round(va_ratio_pct, 3),
+        total_wip_units=round(total_wip_units, 1),
+        total_operators=total_operators,
+        process_count=len(process_metrics),
+        inventory_count=inventory_count,
+        bottleneck_node_id=bottleneck_node_id,
+        bottleneck_label=bottleneck_label,
+        bottleneck_effective_ct_sec=round(bottleneck_effective_ct_sec, 2),
+        line_balance_efficiency_pct=round(line_balance_efficiency_pct, 2),
+        theoretical_daily_capacity=round(theoretical_daily_capacity, 1),
+        takt_attainment_pct=round(takt_attainment_pct, 2),
+        static_flow_grade=round(static_flow_grade, 2),
+        measurement_range_label=measurement_range_label,
+        process_metrics=process_metrics,
+        timeline_segments=timeline_segments,
+        stream_timelines=stream_timelines,
+        warnings=warnings,
+        product_timelines=product_timelines,
+        worker_pool_metrics=worker_pool_metrics,
+        data_source_summary=data_source_summary,
+        formula_deviations=formula_deviations,
+    )
+
+
+def _detect_static_formula_deviations(
+    ordered_nodes: list[VsmNode],
+    process_metrics: list[ProcessMetricOut],
+    worker_pool_metrics: list[WorkerPoolMetricOut],
+    product_count: int,
+    proc_shift_secs: list[float],
+    matrix_ratios: list[tuple[str, float]],
+    bounded_buffers: list[tuple[str, float]],
+    data_source_summary: DataSourceSummaryOut,
+) -> list[FormulaDeviationNoticeOut]:
+    """主动识别多品种高频换型、强非稳态拥堵、紧耦合阻塞与估算数据占比偏高引起的静态公式偏差风险。"""
+    notices: list[FormulaDeviationNoticeOut] = []
+
+    # 1. 多品种高频换型偏差
+    high_co_procs = [
+        pm
+        for pm in process_metrics
+        if pm.effective_cycle_sec > 0
+        and (pm.changeover_per_unit_sec / pm.effective_cycle_sec) >= 0.15
+    ]
+    low_epei_procs = (
+        [pm for pm in process_metrics if pm.changeover_time_sec > 0 and 0 < pm.epei_days <= 0.5]
+        if product_count >= 2
+        else []
+    )
+    wide_matrices = [(lbl, r) for lbl, r in matrix_ratios if r >= 2.0]
+    if high_co_procs or low_epei_procs or wide_matrices:
+        reasons: list[str] = []
+        max_co_share = 0.0
+        for pm in high_co_procs:
+            share = (pm.changeover_per_unit_sec / pm.effective_cycle_sec) * 100.0
+            max_co_share = max(max_co_share, share)
+            reasons.append(f"工序「{pm.label}」单件换型分摊占有效周期 {share:.1f}%")
+        if low_epei_procs:
+            reasons.append(
+                f"多品种({product_count}类)混线下「{low_epei_procs[0].label}」等 EPEI ≤ 0.5 天"
+            )
+        if wide_matrices:
+            lbl, r = max(wide_matrices, key=lambda x: x[1])
+            reasons.append(f"「{lbl}」换型矩阵高低切换比达 {r:.1f} 倍")
+        is_high = max_co_share >= 25.0 or any(r >= 3.0 for _, r in wide_matrices)
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="high_changeover_mix",
+                severity="high" if is_high else "warning",
+                title="多品种高频换型：批次均摊公式存在偏差",
+                estimated_bias_range="静态均摊公式对有效周期与前置期偏差约 ±15%–35%（序列聚集换型时可能低估前置期 20%–45%）",
+                trigger_reason="；".join(reasons),
+                recommendation="建议开启「离散仿真」按混线序列与换型矩阵复核真实换型占比，并评估 OXOX 均衡或 SMED 降换型。",
+            )
+        )
+
+    # 2. 强非稳态与逼近满载排队拥堵偏差
+    over_100 = [pm for pm in process_metrics if pm.load_ratio_pct > 100.0]
+    high_load = [
+        pm
+        for pm in process_metrics
+        if pm.load_ratio_pct >= 85.0 or (pm.uptime_pct < 90.0 and pm.load_ratio_pct >= 75.0)
+    ]
+    tight_pools = [
+        wp
+        for wp in worker_pool_metrics
+        if wp.overloaded or wp.allocated_pct >= wp.headcount * 90.0
+    ]
+    shift_ratio = (
+        max(proc_shift_secs) / min(proc_shift_secs)
+        if len(proc_shift_secs) >= 2 and min(proc_shift_secs) > 0
+        else 1.0
+    )
+    if high_load or tight_pools or shift_ratio >= 1.3:
+        reasons = []
+        if over_100:
+            worst = max(over_100, key=lambda x: x.load_ratio_pct)
+            reasons.append(f"瓶颈「{worst.label}」静负荷率 {worst.load_ratio_pct:.1f}% (>100%)")
+        elif high_load:
+            worst = max(high_load, key=lambda x: x.load_ratio_pct)
+            reasons.append(f"工序「{worst.label}」处于高负荷波动区（负荷 {worst.load_ratio_pct:.1f}%，可用率 {worst.uptime_pct:.0f}%）")
+        if tight_pools:
+            wp = tight_pools[0]
+            reasons.append(f"共享工人池「{wp.label}」分配负荷 {wp.allocated_pct:.0f}% / {wp.headcount} 人")
+        if shift_ratio >= 1.3:
+            reasons.append(f"跨工序班次有效工时极差比达 {shift_ratio:.2f}x（间歇停开易致 WIP 周期积压）")
+        if over_100 or any(wp.overloaded for wp in tight_pools):
+            bias = "产线在制品持续发散，稳态利特尔法则失效，实际前置期可能高于静态测算 50% 以上"
+            sev: Literal["info", "warning", "high"] = "high"
+        else:
+            bias = "排队等待呈非线性陡增，静态均值公式可能低估实际前置期与 P95 交付周期 20%–60%"
+            sev = "warning"
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="non_steady_state",
+                severity=sev,
+                title="强非稳态排队：稳态均值公式易低估交付期",
+                estimated_bias_range=bias,
+                trigger_reason="；".join(reasons),
+                recommendation="建议使用「离散仿真」观察 WIP 爬坡曲线与 P95 前置期，勿直接用静态平均交期承诺客户。",
+            )
+        )
+
+    # 3. 紧耦合 / 潜在严重阻塞偏差
+    pm_map = {pm.node_id: pm for pm in process_metrics}
+    tight_pairs: list[str] = []
+    for i in range(len(ordered_nodes) - 1):
+        u_node, v_node = ordered_nodes[i], ordered_nodes[i + 1]
+        if u_node.id in pm_map and v_node.id in pm_map:
+            pu, pv = pm_map[u_node.id], pm_map[v_node.id]
+            if pu.effective_cycle_sec > 0 and (
+                pv.effective_cycle_sec / pu.effective_cycle_sec >= 1.25
+                or pv.load_ratio_pct - pu.load_ratio_pct >= 15.0
+            ):
+                tight_pairs.append(f"「{pu.label} → {pv.label}」无缓冲直连且下游更慢")
+    if bounded_buffers or tight_pairs:
+        reasons = [f"缓冲「{lbl}」容量仅 {days:.2f} 天需求" for lbl, days in bounded_buffers[:2]]
+        reasons.extend(tight_pairs[:2])
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="severe_blocking",
+                severity="warning",
+                title="紧耦合或窄缓冲：存在上游阻塞传播风险",
+                estimated_bias_range="静态单工位产能未计入下游满仓阻塞传播，实际日产出可能低于静态理论产能 10%–25%",
+                trigger_reason="；".join(reasons),
+                recommendation="建议运行离散仿真核对上游「阻塞占比 (blocked%)」，并为高耦合工位校核合理 FIFO/超市容量。",
+            )
+        )
+
+    # 4. 估算数据占比偏高置信度提示
+    if data_source_summary.total_nodes >= 2 and data_source_summary.estimate_ratio_pct >= 50.0:
+        est_n = data_source_summary.estimate_count + data_source_summary.unset_count
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="estimate_heavy",
+                severity="info",
+                title="输入参数以估算/未标注为主，结论不确定度偏高",
+                estimated_bias_range=f"经验估算与未标注节点占 {data_source_summary.estimate_ratio_pct:.0f}%（{est_n}/{data_source_summary.total_nodes}），输入口径误差可传导 ±15%–30% KPI 波动",
+                trigger_reason="半数以上物流或工序节点尚未绑定 MES/ERP 系统导出或现场秒表实测来源",
+                recommendation="优先在瓶颈工序与关键缓冲仓开展现场秒表测定或导入 ERP/MES 历史统计。",
+            )
+        )
+
+    return notices
+
+
+def _build_product_timelines(
+    ordered_nodes: list[VsmNode],
+    stream_paths: list[list[VsmNode]],
+    start_id: str | None,
+    end_id: str | None,
+    bom_mults: dict[str, float],
+    transport_edges_by_pair: dict[tuple[str, str], list[tuple[str, str, float]]],
+    demand: float,
+    avail_sec: float,
+    products: list[ProductOut] | None,
+    accepted_by_node: dict[str, set[str]] | None = None,
+    node_prod_demands: dict[str, dict[str, float]] | None = None,
+) -> list[ProductTimelineOut]:
+    """为多产品场景生成各 SKU 独立的价值流时间梯（仅筛选该产品被允许通过的路径）。"""
+    prod_specs: list[tuple[str, set[str], float, float]] = []
+    if products and len(products) >= 2:
+        total_mix = sum(max(0.01, float(p.mix_ratio)) for p in products)
+        for p in products:
+            share = max(0.01, float(p.mix_ratio)) / total_mix
+            p_dem = float(p.daily_demand) if p.daily_demand > 0 else demand * share
+            aliases = {k for k in (p.name, p.sku_code, p.id) if k}
+            prod_specs.append((p.name, aliases, max(p_dem, 1e-6), share))
+    else:
+        seen_names: list[str] = []
+        for node in ordered_nodes:
+            entries = (node.data or {}).get("productEntries")
+            if isinstance(entries, list):
+                for row in entries:
+                    if isinstance(row, dict):
+                        pn = str(row.get("productName") or "").strip()
+                        if pn and pn not in seen_names:
+                            seen_names.append(pn)
+        if len(seen_names) >= 2:
+            share = 1.0 / len(seen_names)
+            for pn in seen_names:
+                prod_specs.append((pn, {pn}, max(demand * share, 1e-6), share))
+
+    if len(prod_specs) < 2:
+        return []
+
+    timelines: list[ProductTimelineOut] = []
+    for p_name, aliases, p_dem, p_share in prod_specs:
+        best_choice: tuple[float, float, list[TimelineSegmentOut]] | None = None
+
+        for full_path in stream_paths:
+            if accepted_by_node and not all(
+                p_name in accepted_by_node.get(n.id, {p_name}) for n in full_path
+            ):
+                continue
+            measured_path = _slice_path_for_measurement(full_path, start_id, end_id)
+            if not measured_path:
+                continue
+            p_va = 0.0
+            p_nva = 0.0
+            segs: list[TimelineSegmentOut] = []
+
+            for idx, node in enumerate(measured_path):
+                data = node.data or {}
+                label = str(data.get("label") or node.id)
+                node_mult = bom_mults.get(node.id, 1.0)
+                routed_p = (
+                    node_prod_demands.get(node.id, {}).get(p_name)
+                    if node_prod_demands is not None
+                    else None
+                )
+                effective_p_dem = routed_p if (routed_p is not None and routed_p > 0) else p_dem
+                node_p_dem = max(effective_p_dem * node_mult, 1e-6)
+                entries = data.get("productEntries")
+                matched_row: dict | None = None
+                if isinstance(entries, list):
+                    for row in entries:
+                        if isinstance(row, dict) and str(row.get("productName") or "").strip() in aliases:
+                            matched_row = row
+                            break
+
+                if node.type in {"process", "assembly_process"}:
+                    base_ct = max(0.0, _to_float(data.get("cycleTimeSec"), 0.0))
+                    ct = (
+                        max(0.0, _to_float(matched_row.get("cycleTimeSec"), base_ct))
+                        if matched_row is not None
+                        else base_ct
+                    )
+                    machines = max(1, _to_int(data.get("machines"), 1))
+                    net_sec = ct / machines
+                    is_va = bool(data.get("isValueAdding", True))
+                    if is_va:
+                        p_va += net_sec
+                    else:
+                        p_nva += net_sec
+                    segs.append(
+                        TimelineSegmentOut(
+                            id=node.id,
+                            label=label,
+                            kind="va" if is_va else "nva",
+                            node_type=node.type,
+                            duration_sec=round(net_sec, 2),
+                            duration_days=round(net_sec / avail_sec, 5),
+                            quantity=None,
+                        )
+                    )
+
+                elif node.type == "lead_process":
+                    lt_min = _to_float(data.get("leadTimeMin"), -1.0)
+                    lead_sec = max(0.0, lt_min * 60.0) if lt_min >= 0 else max(0.0, _to_float(data.get("leadTimeSec"), 0.0))
+                    is_va = bool(data.get("isValueAdding", True))
+                    if lead_sec > 0:
+                        if is_va:
+                            p_va += lead_sec
+                        else:
+                            p_nva += lead_sec
+                        segs.append(
+                            TimelineSegmentOut(
+                                id=node.id,
+                                label=label,
+                                kind="va" if is_va else "nva",
+                                node_type="lead_process",
+                                duration_sec=round(lead_sec, 2),
+                                duration_days=round(lead_sec / avail_sec, 5),
+                                quantity=None,
+                            )
+                        )
+
+                elif node.type in {"inventory", "supermarket", "fifo_lane"}:
+                    if matched_row is not None and "quantity" in matched_row:
+                        p_qty = max(0.0, _to_float(matched_row.get("quantity"), 0.0))
+                    elif isinstance(entries, list) and entries:
+                        qty_sum = sum(max(0.0, _to_float(r.get("quantity"), 0.0)) for r in entries if isinstance(r, dict))
+                        p_qty = (qty_sum if qty_sum > 0 else max(0.0, _to_float(data.get("quantity"), 0.0))) * p_share
+                    else:
+                        p_qty = max(0.0, _to_float(data.get("quantity"), 0.0)) * p_share
+                    delay_sec = max(0.0, _to_float(data.get("delayTimeSec"), 0.0))
+                    wait_days = p_qty / node_p_dem
+                    wait_sec = wait_days * avail_sec + delay_sec
+                    p_nva += wait_sec
+                    segs.append(
+                        TimelineSegmentOut(
+                            id=node.id,
+                            label=label,
+                            kind="nva",
+                            node_type=node.type,
+                            duration_sec=round(wait_sec, 2),
+                            duration_days=round(wait_sec / avail_sec, 3),
+                            quantity=round(p_qty, 1),
+                        )
+                    )
+
+                elif node.type in {"transport_node", "internal_transport"}:
+                    t_min = _to_float(data.get("transportationTimeMin"), -1.0)
+                    if t_min > 0:
+                        transit_sec = t_min * 60.0
+                        transit_days = transit_sec / avail_sec
+                    else:
+                        transit_days = max(0.0, _to_float(data.get("transitDays"), 0.5))
+                        transit_sec = transit_days * avail_sec
+                    if transit_sec > 0:
+                        p_nva += transit_sec
+                        segs.append(
+                            TimelineSegmentOut(
+                                id=node.id,
+                                label=label,
+                                kind="nva",
+                                node_type=node.type,
+                                duration_sec=round(transit_sec, 2),
+                                duration_days=round(transit_days, 3),
+                                quantity=None,
+                            )
+                        )
+
+                if idx + 1 < len(measured_path):
+                    nxt_node = measured_path[idx + 1]
+                    for edge_id, edge_label, transit_days in transport_edges_by_pair.get((node.id, nxt_node.id), []):
+                        transit_sec = transit_days * avail_sec
+                        p_nva += transit_sec
+                        segs.append(
+                            TimelineSegmentOut(
+                                id=edge_id,
+                                label=edge_label,
+                                kind="nva",
+                                node_type="transport",
+                                duration_sec=round(transit_sec, 2),
+                                duration_days=round(transit_days, 3),
+                                quantity=None,
+                            )
+                        )
+
+            if not segs:
+                continue
+            if best_choice is None or (p_va + p_nva, p_va) > (best_choice[0] + best_choice[1], best_choice[0]):
+                best_choice = (p_va, p_nva, segs)
+
+        if best_choice is None:
+            continue
+        p_va, p_nva, segs = best_choice
+        p_plt = p_va + p_nva
+        p_va_ratio = (p_va / p_plt) * 100.0 if p_plt > 0 else 0.0
+        p_flow_grade = (p_plt / p_va) if p_va > 0 else 0.0
+        timelines.append(
+            ProductTimelineOut(
+                product_name=p_name,
+                daily_demand=round(p_dem, 1),
+                total_va_sec=round(p_va, 2),
+                total_nva_sec=round(p_nva, 2),
+                total_lead_time_days=round(p_plt / avail_sec, 3),
+                va_ratio_pct=round(p_va_ratio, 2),
+                static_flow_grade=round(p_flow_grade, 2),
+                segments=segs,
+            )
+        )
+
+    return timelines
+
+
+def validate_vsm_graph(
+    graph: VsmGraph,
+    process_metrics: list[ProcessMetricOut],
+    connected_ids: set[str],
+    worker_pool_metrics: list[WorkerPoolMetricOut] | None = None,
+) -> list[ValidationWarningOut]:
+    """对标 SimVSM ModelValidator：检查价值流建模完整性与参数合理性。"""
+    warnings: list[ValidationWarningOut] = []
+    node_types = {n.type for n in graph.nodes}
+
+    if "customer" not in node_types:
+        warnings.append(
+            ValidationWarningOut(
+                severity="warning",
+                code="missing_customer",
+                message="画布缺少「客户」节点，无法明确外部交付节拍来源",
+            )
+        )
+    if "supplier" not in node_types:
+        warnings.append(
+            ValidationWarningOut(
+                severity="warning",
+                code="missing_supplier",
+                message="画布缺少「供应商」节点，建议补充供货周期与批量",
+            )
+        )
+
+    material_types = {
+        "supplier",
+        "customer",
+        "process",
+        "assembly_process",
+        "lead_process",
+        "inventory",
+        "supermarket",
+        "fifo_lane",
+        "transport_node",
+        "internal_transport",
+    }
+    for node in graph.nodes:
+        label = str(node.data.get("label") or node.id)
+        if node.type in material_types and node.id not in connected_ids:
+            warnings.append(
+                ValidationWarningOut(
+                    severity="warning",
+                    node_id=node.id,
+                    code="orphan_node",
+                    message=f"「{label}」未连入物料流，不计入时序图与仿真",
+                )
+            )
+        if node.type in {"process", "assembly_process"}:
+            ct = _to_float(node.data.get("cycleTimeSec"), 0.0)
+            entries = node.data.get("productEntries")
+            has_entry_ct = isinstance(entries, list) and len(entries) > 0
+            if ct <= 0 and not has_entry_ct:
+                warnings.append(
+                    ValidationWarningOut(
+                        severity="error",
+                        node_id=node.id,
+                        code="zero_cycle_time",
+                        message=f"工序「{label}」周期时间 CT ≤ 0，请核对节拍参数",
+                    )
+                )
+        elif node.type == "supermarket":
+            max_cap = _to_float(node.data.get("maxCapacity"), 0.0)
+            reorder = _to_float(node.data.get("reorderPoint"), 0.0)
+            safety = _to_float(node.data.get("safetyStock"), 0.0)
+            if max_cap > 0 and (reorder > max_cap or safety > max_cap):
+                warnings.append(
+                    ValidationWarningOut(
+                        severity="error",
+                        node_id=node.id,
+                        code="supermarket_limit_conflict",
+                        message=f"超市「{label}」补货点或安全库存大于最大容量上限",
+                    )
+                )
+
+    for pm in process_metrics:
+        if pm.exceeds_takt:
+            warnings.append(
+                ValidationWarningOut(
+                    severity="warning",
+                    node_id=pm.node_id,
+                    code="exceeds_takt",
+                    message=f"工序「{pm.label}」有效周期 {pm.effective_cycle_sec}s 超出客户节拍（负荷 {pm.load_ratio_pct:.0f}%）",
+                )
+            )
+
+    m_starts = [
+        n for n in graph.nodes
+        if str((n.data or {}).get("measurementPoint") or "none") in {"start", "both"}
+    ]
+    m_ends = [
+        n for n in graph.nodes
+        if str((n.data or {}).get("measurementPoint") or "none") in {"end", "both"}
+    ]
+    if (m_starts or m_ends) and not (len(m_starts) == 1 and len(m_ends) == 1):
+        warnings.append(
+            ValidationWarningOut(
+                severity="warning",
+                code="measurement_point_incomplete",
+                message=f"度量起终点需成对设置（当前起点 {len(m_starts)} 个、终点 {len(m_ends)} 个），未成对前将统计全线指标",
+            )
+        )
+
+    if worker_pool_metrics:
+        for wp in worker_pool_metrics:
+            if wp.overloaded:
+                warnings.append(
+                    ValidationWarningOut(
+                        severity="warning",
+                        node_id=wp.pool_id,
+                        code="worker_overload",
+                        message=(
+                            f"共享工人池「{wp.label}」分配负荷达 {wp.allocated_pct:.0f}%，"
+                            f"超出配置人数 {wp.headcount} 人（需 {wp.required_headcount:.2f} 人）"
+                        ),
+                    )
+                )
+
+    return warnings

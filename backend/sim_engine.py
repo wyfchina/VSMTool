@@ -1,0 +1,2233 @@
+"""纯 Python 离散事件仿真引擎（Phase 2 · 零新增依赖）。
+
+将画布 VSM 拓扑自动编译为事件队列（heapq）驱动的离散事件仿真模型：
+- 仅编译已连入物料流（push/pull/fifo/transport）的节点，保持与静态 KPI 引擎一致；
+- 支持并行机台、多产品混线与换型、CT 随机波动、MTBF/MTTR 设备故障、良率报废与返工；
+- 支持有限容量阻塞传播、超市看板补货拉动、供应商周期补货、客户节拍拉动、班次日历、预热期与多随机种子蒙特卡洛聚合。
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+import random
+from collections import deque
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from backend.kpi_engine import (
+    MATERIAL_FLOW_KINDS,
+    _order_material_nodes,
+    _split_product_tokens,
+    _to_float,
+    _to_int,
+    calculate_vsm_kpis,
+)
+from backend.schemas import (
+    BufferSimMetricOut,
+    DailySimPointOut,
+    DisruptionSpec,
+    FormulaDeviationNoticeOut,
+    ProcessSimMetricOut,
+    ProductOut,
+    ProductSimMetricOut,
+    ReplicationSummaryOut,
+    SimulationConfigIn,
+    SimulationResultOut,
+    VsmGraph,
+    VsmNode,
+    WipTimePointOut,
+)
+
+
+@dataclass
+class _Item:
+    product_idx: int
+    entered_at: float | None  # None 表示 t=0 预装在制品；>=0 表示 t>=0 新投料工件
+    measure_started_at: float | None = None
+    is_foreign: bool = False
+    foreign_ct_sec: float = 0.0
+    foreign_co_sec: float = 0.0
+
+
+@dataclass
+class _BufferSim:
+    node_id: str
+    label: str
+    node_type: str  # inventory | supermarket | fifo_lane | implicit
+    explicit: bool
+    max_cap: float
+    reorder_point: float
+    is_supermarket: bool
+    queue: deque[_Item] = field(default_factory=deque)
+    kanban_open: bool = True
+    kanban_triggers: int = 0
+    delay_sec: float = 0.0
+    stock_check_interval_sec: float = 0.0
+    is_measure_start: bool = False
+    is_measure_end: bool = False
+    accepted_products: set[int] | None = None
+    exit_strategy: str = "first_free"
+    rr_cursor: int = 0
+    is_fifo_strict: bool = False
+    # 统计累加器（仅在 warmup_sec 之后记录）
+    area_wip: float = 0.0
+    last_change_t: float = 0.0
+    max_wip: int = 0
+    total_wait_sec: float = 0.0
+    exited_count: int = 0
+    upstream_proc_indices: list[int] = field(default_factory=list)
+    downstream_proc_indices: list[int] = field(default_factory=list)
+    upstream_buf_indices: list[int] = field(default_factory=list)
+    downstream_buf_indices: list[int] = field(default_factory=list)
+    downstream_buf_indices: list[int] = field(default_factory=list)
+
+    def record_wip(self, now: float, warmup_sec: float) -> None:
+        if now > self.last_change_t:
+            start = max(self.last_change_t, warmup_sec)
+            if now > start:
+                self.area_wip += len(self.queue) * (now - start)
+            self.last_change_t = now
+        if now >= warmup_sec and len(self.queue) > self.max_wip:
+            self.max_wip = len(self.queue)
+
+    def push(self, item: _Item, now: float, warmup_sec: float) -> None:
+        self.record_wip(now, warmup_sec)
+        self.queue.append(item)
+        if now >= warmup_sec and len(self.queue) > self.max_wip:
+            self.max_wip = len(self.queue)
+        if self.is_supermarket and math.isfinite(self.max_cap) and len(self.queue) >= self.max_cap:
+            self.kanban_open = False
+
+    def _on_popped(self, now: float, warmup_sec: float) -> None:
+        if self.is_supermarket and not self.kanban_open and len(self.queue) <= self.reorder_point:
+            self.kanban_open = True
+            if now >= warmup_sec:
+                self.kanban_triggers += 1
+
+    def pop(self, now: float, warmup_sec: float) -> _Item | None:
+        if not self.queue:
+            return None
+        self.record_wip(now, warmup_sec)
+        item = self.queue.popleft()
+        self._on_popped(now, warmup_sec)
+        return item
+
+    def has_item_for(self, accepted: set[int] | None, strict_fifo: bool = False) -> bool:
+        if not self.queue:
+            return False
+        if accepted is None:
+            return True
+        if strict_fifo:
+            return self.queue[0].product_idx in accepted
+        return any(it.product_idx in accepted for it in self.queue)
+
+    def pop_for_products(
+        self,
+        accepted: set[int] | None,
+        now: float,
+        warmup_sec: float,
+        strict_fifo: bool = False,
+    ) -> _Item | None:
+        if not self.queue:
+            return None
+        if accepted is None:
+            return self.pop(now, warmup_sec)
+        if strict_fifo:
+            if self.queue[0].product_idx not in accepted:
+                return None
+            return self.pop(now, warmup_sec)
+        for idx, it in enumerate(self.queue):
+            if it.product_idx in accepted:
+                self.record_wip(now, warmup_sec)
+                if idx == 0:
+                    item = self.queue.popleft()
+                else:
+                    item = it
+                    del self.queue[idx]
+                self._on_popped(now, warmup_sec)
+                return item
+        return None
+
+
+@dataclass
+class _MachineSim:
+    state: str = "starved"  # working | changeover | breakdown | blocked | starved
+    state_since: float = 0.0
+    durations: dict[str, float] = field(
+        default_factory=lambda: {
+            "working": 0.0,
+            "changeover": 0.0,
+            "breakdown": 0.0,
+            "blocked": 0.0,
+            "starved": 0.0,
+        }
+    )
+    foreign_working_sec: float = 0.0
+    is_foreign_work: bool = False
+    last_was_foreign: bool = False
+    current_item: _Item | None = None
+    last_product_idx: int | None = None
+    units_since_co: int = 0
+    remaining_proc_sec: float = 0.0
+    proc_started_at: float = 0.0
+    next_breakdown_at: float = float("inf")
+    working_accum_since_bd: float = 0.0
+    epoch: int = 0
+    holding_worker_pool: str | None = None
+
+    def transition(self, new_state: str, now: float, warmup_sec: float) -> None:
+        if now > self.state_since:
+            start = max(self.state_since, warmup_sec)
+            if now > start:
+                dt = now - start
+                self.durations[self.state] += dt
+                if self.state == "working" and self.is_foreign_work:
+                    self.foreign_working_sec += dt
+        self.state = new_state
+        self.state_since = now
+
+
+@dataclass
+class _ProcessSim:
+    idx: int
+    node_id: str
+    label: str
+    ct_sec: float
+    co_sec: float
+    batch_size: int
+    uptime: float
+    yld: float
+    in_buf_indices: list[int] = field(default_factory=list)
+    out_buf_indices: list[int] = field(default_factory=list)
+    machines: list[_MachineSim] = field(default_factory=list)
+    completed_units: int = 0
+    scrap_units: int = 0
+    rework_units: int = 0
+    total_cycle_sec: float = 0.0
+    mtbf_sec: float = float("inf")
+    mttr_sec: float = 1200.0
+    forced_down: bool = False
+    shift_off: bool = False
+    node_avail_sec: float | None = None
+    setup_mode: str = "simple"
+    setup_matrix: dict[str, dict[str, float]] = field(default_factory=dict)
+    scrap_rate: float = 0.0
+    rework_rate: float = 0.0
+    rework_at_station: bool = False
+    min_rework_sec: float = 0.0
+    max_rework_sec: float = 0.0
+    is_measure_start: bool = False
+    is_measure_end: bool = False
+    product_ct_map: dict[str, float] = field(default_factory=dict)
+    worker_pool_id: str | None = None
+    accepted_products: set[int] | None = None
+    exit_strategy: str = "first_free"
+    rr_cursor: int = 0
+    is_terminal: bool = False
+    foreign_orders: list[tuple[str, float, float, float]] = field(default_factory=list)
+    foreign_queue: deque[_Item] = field(default_factory=deque)
+    foreign_completed_units: int = 0
+
+
+def _resolve_sim_node_accepted(
+    node: VsmNode,
+    product_keys: list[list[str]],
+) -> set[int] | None:
+    """解析仿真节点允许承接的产品下标集合；多产品模式下未匹配任何产品名时返回 None（通配全部）。"""
+    if len(product_keys) < 2:
+        return None
+    alias_to_idx: dict[str, int] = {}
+    for p_idx, keys in enumerate(product_keys):
+        for k in keys:
+            if k:
+                alias_to_idx[k] = p_idx
+    if not alias_to_idx:
+        return None
+
+    data = node.data or {}
+    entries = data.get("productEntries")
+    if isinstance(entries, list) and entries:
+        matched: set[int] = set()
+        for row in entries:
+            if isinstance(row, dict):
+                pn = str(row.get("productName") or "").strip()
+                if pn in alias_to_idx:
+                    matched.add(alias_to_idx[pn])
+        if matched:
+            return matched
+
+    raw_pname = str(data.get("productName") or "").strip()
+    if raw_pname:
+        matched = set()
+        for tok in _split_product_tokens(raw_pname):
+            if tok in alias_to_idx:
+                matched.add(alias_to_idx[tok])
+        if matched:
+            return matched
+
+    return None
+
+
+def _compile_topology(
+    graph: VsmGraph,
+    demand: float,
+    avail_sec: float,
+    config: SimulationConfigIn,
+    rng: random.Random,
+    shift_calendars: dict[str, float] | None = None,
+    product_keys: list[list[str]] | None = None,
+    cum_weights: list[float] | None = None,
+) -> tuple[
+    list[_ProcessSim],
+    list[_BufferSim],
+    list[tuple[int, float, int]],
+    list[int],
+    list[int],
+    bool,
+    dict[str, int],
+]:
+    """将 VSM 图谱物料流子图编译为支持多支路分流、溢出路由与外部占用的有向离散仿真网络。"""
+    p_keys = product_keys or []
+    c_weights = cum_weights or [1.0]
+
+    pool_nodes = {n.id: n for n in graph.nodes if n.type == "worker_pool"}
+    pool_capacity: dict[str, int] = {
+        pid: max(1, _to_int((pn.data or {}).get("totalWorkers"), 1))
+        for pid, pn in pool_nodes.items()
+    }
+    pool_by_label = {
+        str((pn.data or {}).get("label") or pid): pid
+        for pid, pn in pool_nodes.items()
+    }
+    edge_pool_map: dict[str, str] = {}
+    for edge in graph.edges:
+        if edge.source in pool_nodes and edge.target not in pool_nodes:
+            edge_pool_map[edge.target] = edge.source
+        elif edge.target in pool_nodes and edge.source not in pool_nodes:
+            edge_pool_map[edge.source] = edge.target
+
+    ordered = _order_material_nodes(graph)
+    if not ordered:
+        return [], [], [], [], [], False, pool_capacity
+
+    node_map = {n.id: n for n in ordered}
+    flow_types = {"process", "assembly_process", "lead_process", "inventory", "supermarket", "fifo_lane"}
+    flow_nodes = [n for n in ordered if n.type in flow_types]
+    if not flow_nodes:
+        return [], [], [], [], [], False, pool_capacity
+    flow_id_set = {n.id for n in flow_nodes}
+
+    # 构建完整物料流有向邻接表，并穿透非流程节点（供应商/运输/客户）直连相邻流程节点
+    raw_adj: dict[str, list[str]] = {}
+    for nid in node_map:
+        raw_adj[nid] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for edge in graph.edges:
+        if str(edge.data.get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in node_map and edge.target in node_map and edge.source != edge.target:
+            pair = (edge.source, edge.target)
+            if pair not in seen_pairs:
+                seen_pairs.add(pair)
+                raw_adj[edge.source].append(edge.target)
+    for u in raw_adj:
+        raw_adj[u].sort(key=lambda nid: (node_map[nid].position.y, node_map[nid].position.x, nid))
+
+    def _reach_next_flows(start_id: str, include_self: bool = False) -> list[str]:
+        found: list[str] = []
+        seen: set[str] = set()
+        q: deque[str] = deque([start_id] if include_self else raw_adj.get(start_id, []))
+        while q:
+            curr = q.popleft()
+            if curr in seen:
+                continue
+            seen.add(curr)
+            if curr in flow_id_set and (include_self or curr != start_id):
+                found.append(curr)
+                continue
+            for nxt in raw_adj.get(curr, []):
+                if nxt not in seen:
+                    q.append(nxt)
+        found.sort(key=lambda nid: (node_map[nid].position.y, node_map[nid].position.x, nid))
+        return found
+
+    flow_succs: dict[str, list[str]] = {n.id: _reach_next_flows(n.id) for n in flow_nodes}
+    flow_indeg: dict[str, int] = {n.id: 0 for n in flow_nodes}
+    for u, succs in flow_succs.items():
+        for v in succs:
+            flow_indeg[v] += 1
+
+    # 单链且无多产品明细的阶段命名图谱（如 原材料→半成品→成品），关闭按产品名过滤避免误阻断
+    disable_product_filter = False
+    has_pe = any(
+        isinstance((n.data or {}).get("productEntries"), list) and bool((n.data or {}).get("productEntries"))
+        for n in flow_nodes
+    )
+    has_branch = any(len(flow_succs.get(nid, [])) >= 2 or flow_indeg.get(nid, 0) >= 2 for nid in flow_id_set)
+    if not has_pe and not has_branch and len(p_keys) >= 2:
+        raw_acc = {n.id: _resolve_sim_node_accepted(n, p_keys) for n in flow_nodes}
+        for u, succs in flow_succs.items():
+            if len(succs) == 1:
+                au = raw_acc.get(u)
+                av = raw_acc.get(succs[0])
+                if au is not None and av is not None and au.isdisjoint(av):
+                    disable_product_filter = True
+                    break
+
+    def _node_acc(node: VsmNode) -> set[int] | None:
+        return None if disable_product_filter else _resolve_sim_node_accepted(node, p_keys)
+
+    # 控制中心 (PPS) 排程间隔
+    pps_interval_sec = 0.0
+    pps_extra_lot = 0.0
+    for n in graph.nodes:
+        if n.type == "control":
+            nd = n.data or {}
+            dh = _to_float(nd.get("dispositionIntervalHours"), 0.0)
+            if dh > 0:
+                pps_interval_sec = dh * 3600.0
+                pps_extra_lot = max(0.0, _to_float(nd.get("extraLotSize"), 0.0))
+                break
+
+    m_starts = [
+        i
+        for i, n in enumerate(flow_nodes)
+        if str((n.data or {}).get("measurementPoint") or "none") in {"start", "both"}
+    ]
+    m_ends = [
+        i
+        for i, n in enumerate(flow_nodes)
+        if str((n.data or {}).get("measurementPoint") or "none") in {"end", "both"}
+    ]
+    has_measure_range = len(m_starts) == 1 and len(m_ends) == 1 and m_starts[0] <= m_ends[0]
+    start_node_id = flow_nodes[m_starts[0]].id if has_measure_range else None
+    end_node_id = flow_nodes[m_ends[0]].id if has_measure_range else None
+
+    buffers: list[_BufferSim] = []
+    processes: list[_ProcessSim] = []
+    buf_idx_by_id: dict[str, int] = {}
+    proc_idx_by_id: dict[str, int] = {}
+
+    alias_to_idx: dict[str, int] = {}
+    for p_idx, keys in enumerate(p_keys):
+        for k in keys:
+            if k:
+                alias_to_idx[k] = p_idx
+
+    def _make_explicit_buf(node: VsmNode) -> int:
+        d = node.data or {}
+        acc = _node_acc(node)
+        entries = d.get("productEntries")
+        init_items: list[_Item] = []
+        if isinstance(entries, list) and entries:
+            per_prod: list[tuple[int, int]] = []
+            untagged_qty = 0
+            for r in entries:
+                if not isinstance(r, dict):
+                    continue
+                rq = max(0, _to_int(r.get("quantity"), 0))
+                pn = str(r.get("productName") or "").strip()
+                if pn in alias_to_idx and rq > 0:
+                    per_prod.append((alias_to_idx[pn], rq))
+                else:
+                    untagged_qty += rq
+            if per_prod:
+                rem_map = {pi: q for pi, q in per_prod}
+                keys_order = [pi for pi, _ in per_prod]
+                while any(rem_map[pi] > 0 for pi in keys_order):
+                    for pi in keys_order:
+                        if rem_map[pi] > 0:
+                            init_items.append(_Item(product_idx=pi, entered_at=None))
+                            rem_map[pi] -= 1
+                qty = len(init_items) + untagged_qty
+                for _ in range(untagged_qty):
+                    pi = rng.choice(sorted(acc)) if acc else _pick_product(rng, c_weights)
+                    init_items.append(_Item(product_idx=pi, entered_at=None))
+            else:
+                qty = untagged_qty if untagged_qty > 0 else max(0, _to_int(d.get("quantity"), 0))
+        else:
+            qty = max(0, _to_int(d.get("quantity"), 0))
+
+        if not init_items and qty > 0:
+            if acc:
+                acc_list = sorted(acc)
+                for q_i in range(qty):
+                    init_items.append(_Item(product_idx=acc_list[q_i % len(acc_list)], entered_at=None))
+            elif len(p_keys) >= 2:
+                # 多产品按混合权重轮询分布，避免初期队列单一品种阻塞
+                for _ in range(qty):
+                    init_items.append(_Item(product_idx=_pick_product(rng, c_weights), entered_at=None))
+            else:
+                for _ in range(qty):
+                    init_items.append(_Item(product_idx=0, entered_at=None))
+
+        raw_cap = _to_float(d.get("maxCapacity"), 0.0)
+        is_sm = node.type == "supermarket"
+        is_fifo = node.type == "fifo_lane"
+        if raw_cap > 0:
+            max_cap = raw_cap
+        elif is_sm:
+            max_cap = max(float(qty) * 1.5, 400.0)
+        elif is_fifo:
+            max_cap = max(float(qty), 50.0)
+        else:
+            max_cap = float("inf")
+        reorder = _to_float(d.get("reorderPoint"), 0.0)
+        if is_sm and reorder <= 0 and math.isfinite(max_cap):
+            reorder = max_cap * 0.45
+        b = _BufferSim(
+            node_id=node.id,
+            label=str(d.get("label") or node.id),
+            node_type=node.type,
+            explicit=True,
+            max_cap=max_cap,
+            reorder_point=reorder,
+            is_supermarket=is_sm,
+            kanban_open=(not is_sm) or (qty <= reorder) or (qty < max_cap),
+            delay_sec=max(0.0, _to_float(d.get("delayTimeSec"), 0.0)),
+            stock_check_interval_sec=max(0.0, _to_float(d.get("stockCheckIntervalSec"), 0.0)),
+            is_measure_start=(node.id == start_node_id),
+            is_measure_end=(node.id == end_node_id),
+            accepted_products=acc,
+            exit_strategy=str(d.get("exitStrategy") or "first_free"),
+            is_fifo_strict=bool(d.get("isFifo", False)) or is_fifo,
+        )
+        for it in init_items:
+            b.queue.append(it)
+        buffers.append(b)
+        idx = len(buffers) - 1
+        buf_idx_by_id[node.id] = idx
+        return idx
+
+    def _make_process(node: VsmNode) -> int:
+        d = node.data or {}
+        acc = _node_acc(node)
+        product_ct_map: dict[str, float] = {}
+        entries = d.get("productEntries")
+        entry_cts: list[float] = []
+        if isinstance(entries, list):
+            for row in entries:
+                if isinstance(row, dict) and str(row.get("productName") or "").strip():
+                    pname = str(row.get("productName")).strip()
+                    rct = _to_float(row.get("cycleTimeSec"), 0.0)
+                    if rct > 0:
+                        product_ct_map[pname] = rct
+                        entry_cts.append(rct)
+
+        if node.type == "lead_process":
+            lt_min = _to_float(d.get("leadTimeMin"), -1.0)
+            ct = max(1.0, lt_min * 60.0) if lt_min >= 0 else max(1.0, _to_float(d.get("leadTimeSec"), 60.0))
+            co = 0.0
+            batch = 1
+            machines_n = max(1, min(60, _to_int(d.get("maxConcurrency"), 20)))
+            uptime = 1.0
+            yld = 1.0
+            mttr_sec = 0.0
+            mtbf_sec = float("inf")
+            setup_mode = "simple"
+            setup_matrix: dict[str, dict[str, float]] = {}
+            node_avail_sec = None
+            scrap_rate = 0.0
+            rework_rate = 0.0
+            rework_at_station = False
+            min_rew = 0.0
+            max_rew = 0.0
+            foreign_specs: list[tuple[str, float, float, float]] = []
+        else:
+            raw_ct = _to_float(d.get("cycleTimeSec"), 30.0)
+            ct = max(0.5, raw_ct if raw_ct > 0 else (sum(entry_cts) / len(entry_cts) if entry_cts else 30.0))
+            co = max(0.0, _to_float(d.get("changeoverTimeSec"), 0.0))
+            batch = max(1, _to_int(d.get("batchSize"), 1))
+            machines_n = max(1, _to_int(d.get("machines"), 1))
+            uptime = min(1.0, max(0.05, _to_float(d.get("uptimePct"), 100.0) / 100.0))
+            yld = min(1.0, max(0.05, _to_float(d.get("yieldPct"), 100.0) / 100.0))
+            node_mttr_sec = _to_float(d.get("mttrSec"), 0.0)
+            mttr_sec = node_mttr_sec if node_mttr_sec > 0 else config.mttr_min * 60.0
+            mtbf_sec = (
+                mttr_sec * uptime / (1.0 - uptime)
+                if config.enable_breakdowns and uptime < 0.9999
+                else float("inf")
+            )
+            setup_mode = str(d.get("setupMode") or "simple")
+            raw_mat = d.get("setupMatrix")
+            setup_matrix = {}
+            if isinstance(raw_mat, dict):
+                for sk, row in raw_mat.items():
+                    if isinstance(row, dict):
+                        setup_matrix[str(sk)] = {
+                            str(dk): max(0.0, _to_float(dv, 0.0)) for dk, dv in row.items()
+                        }
+            cal_id = str(d.get("shiftCalendarId") or "")
+            node_avail_sec = (
+                float(shift_calendars[cal_id])
+                if (shift_calendars and cal_id in shift_calendars)
+                else None
+            )
+            eff_avail = node_avail_sec if node_avail_sec is not None else avail_sec
+            scrap_rate = min(0.95, max(0.0, _to_float(d.get("scrapRatePct"), 0.0) / 100.0))
+            rework_rate = min(0.95, max(0.0, _to_float(d.get("reworkRatePct"), 0.0) / 100.0))
+            rework_at_station = bool(d.get("reworkAtStation", False))
+            min_rew = max(0.0, _to_float(d.get("minReworkSec"), 0.0))
+            max_rew = max(min_rew, _to_float(d.get("maxReworkSec"), 0.0))
+
+            foreign_specs = []
+            raw_foreign = d.get("foreignOrders")
+            if isinstance(raw_foreign, list):
+                for row in raw_foreign:
+                    if not isinstance(row, dict):
+                        continue
+                    fname = str(row.get("name") or "外部订单").strip()
+                    fmode = str(row.get("mode") or "demand_ct")
+                    if fmode == "time_share":
+                        occ_min = _to_float(row.get("dailyOccupiedMin"), 0.0)
+                        if occ_min > 0:
+                            occ_sec = occ_min * 60.0
+                        else:
+                            occ_pct = min(99.0, max(0.0, _to_float(row.get("occupiedPct"), 0.0)))
+                            occ_sec = eff_avail * (occ_pct / 100.0)
+                        if occ_sec > 0:
+                            rep_ct = max(20.0, ct)
+                            f_dem = (occ_sec * machines_n) / rep_ct
+                            foreign_specs.append((fname, eff_avail / max(1e-6, f_dem), rep_ct, 0.0))
+                    else:
+                        f_dem = max(0.0, _to_float(row.get("dailyDemand"), 0.0))
+                        f_ct = max(0.0, _to_float(row.get("cycleTimeSec"), 0.0))
+                        f_co = max(0.0, _to_float(row.get("changeoverTimeSec"), 0.0))
+                        if f_dem > 0 and f_ct > 0:
+                            foreign_specs.append((fname, eff_avail / f_dem, f_ct, f_co))
+
+        proc_idx = len(processes)
+        machs: list[_MachineSim] = []
+        for _ in range(machines_n):
+            m = _MachineSim()
+            if math.isfinite(mtbf_sec):
+                m.next_breakdown_at = rng.expovariate(1.0 / mtbf_sec)
+            machs.append(m)
+
+        shared_grp = str(d.get("sharedWorkerGroup") or "").strip()
+        assigned_pool_id: str | None = None
+        if node.type in {"process", "assembly_process"}:
+            if shared_grp in pool_nodes:
+                assigned_pool_id = shared_grp
+            elif shared_grp in pool_by_label:
+                assigned_pool_id = pool_by_label[shared_grp]
+            elif node.id in edge_pool_map:
+                assigned_pool_id = edge_pool_map[node.id]
+
+        processes.append(
+            _ProcessSim(
+                idx=proc_idx,
+                node_id=node.id,
+                label=str(d.get("label") or node.id),
+                ct_sec=ct,
+                co_sec=co,
+                batch_size=batch,
+                uptime=uptime,
+                yld=yld,
+                machines=machs,
+                mtbf_sec=mtbf_sec,
+                mttr_sec=mttr_sec,
+                node_avail_sec=node_avail_sec,
+                setup_mode=setup_mode,
+                setup_matrix=setup_matrix,
+                scrap_rate=scrap_rate,
+                rework_rate=rework_rate,
+                rework_at_station=rework_at_station,
+                min_rework_sec=min_rew,
+                max_rework_sec=max_rew,
+                is_measure_start=(node.id == start_node_id),
+                is_measure_end=(node.id == end_node_id),
+                product_ct_map=product_ct_map,
+                worker_pool_id=assigned_pool_id,
+                accepted_products=acc,
+                exit_strategy=str(d.get("exitStrategy") or "first_free"),
+                foreign_orders=foreign_specs,
+            )
+        )
+        proc_idx_by_id[node.id] = proc_idx
+        return proc_idx
+
+    for node in flow_nodes:
+        if node.type in {"inventory", "supermarket", "fifo_lane"}:
+            _make_explicit_buf(node)
+        else:
+            _make_process(node)
+
+    # 根据 flow_succs 建立真实有向连接
+    for u_id, succ_ids in flow_succs.items():
+        if u_id in buf_idx_by_id:
+            bu = buf_idx_by_id[u_id]
+            for v_id in succ_ids:
+                if v_id in proc_idx_by_id:
+                    pv = proc_idx_by_id[v_id]
+                    if pv not in buffers[bu].downstream_proc_indices:
+                        buffers[bu].downstream_proc_indices.append(pv)
+                    if bu not in processes[pv].in_buf_indices:
+                        processes[pv].in_buf_indices.append(bu)
+                elif v_id in buf_idx_by_id:
+                    bv = buf_idx_by_id[v_id]
+                    if bv not in buffers[bu].downstream_buf_indices:
+                        buffers[bu].downstream_buf_indices.append(bv)
+                    if bu not in buffers[bv].upstream_buf_indices:
+                        buffers[bv].upstream_buf_indices.append(bu)
+        elif u_id in proc_idx_by_id:
+            pu = proc_idx_by_id[u_id]
+            for v_id in succ_ids:
+                if v_id in buf_idx_by_id:
+                    bv = buf_idx_by_id[v_id]
+                    if bv not in processes[pu].out_buf_indices:
+                        processes[pu].out_buf_indices.append(bv)
+                    if pu not in buffers[bv].upstream_proc_indices:
+                        buffers[bv].upstream_proc_indices.append(pu)
+                elif v_id in proc_idx_by_id:
+                    pv = proc_idx_by_id[v_id]
+                    mid_b = _BufferSim(
+                        node_id=f"__mid_{u_id}_{v_id}",
+                        label=f"{processes[pu].label}->{processes[pv].label}队列",
+                        node_type="implicit",
+                        explicit=False,
+                        max_cap=4.0,
+                        reorder_point=0.0,
+                        is_supermarket=False,
+                        accepted_products=processes[pv].accepted_products,
+                        upstream_proc_indices=[pu],
+                        downstream_proc_indices=[pv],
+                    )
+                    buffers.append(mid_b)
+                    mb_idx = len(buffers) - 1
+                    processes[pu].out_buf_indices.append(mb_idx)
+                    processes[pv].in_buf_indices.append(mb_idx)
+
+    # 识别供应商供料入口缓冲（每个显式供应商映射到它指向的入口流程节点/缓冲）
+    supplier_nodes = [n for n in ordered if n.type == "supplier"]
+    supplier_schedules: list[tuple[int, float, int]] = []
+    entry_buf_indices: list[int] = []
+
+    def _ensure_entry_buf_for_flow(fid: str) -> int | None:
+        if fid in buf_idx_by_id:
+            return buf_idx_by_id[fid]
+        if fid in proc_idx_by_id:
+            p_idx = proc_idx_by_id[fid]
+            p = processes[p_idx]
+            for ib in p.in_buf_indices:
+                if not buffers[ib].upstream_proc_indices:
+                    return ib
+            in_b = _BufferSim(
+                node_id=f"__in_{p.node_id}",
+                label=f"{p.label}入口队列",
+                node_type="implicit",
+                explicit=False,
+                max_cap=float("inf"),
+                reorder_point=0.0,
+                is_supermarket=False,
+                accepted_products=p.accepted_products,
+                downstream_proc_indices=[p_idx],
+            )
+            buffers.append(in_b)
+            ib_idx = len(buffers) - 1
+            p.in_buf_indices.append(ib_idx)
+            return ib_idx
+        return None
+
+    for sup in supplier_nodes:
+        sd = sup.data or {}
+        freq_days = max(0.25, _to_float(sd.get("deliveryFrequencyDays"), 5.0))
+        batch_sz = max(1.0, _to_float(sd.get("batchSize"), demand * freq_days))
+        if pps_interval_sec > 0:
+            interval_sec = pps_interval_sec
+            qty = max(1, int(round(demand * (pps_interval_sec / avail_sec) + pps_extra_lot)))
+        else:
+            interval_sec = freq_days * avail_sec
+            qty = max(1, int(round(batch_sz)))
+        targets = _reach_next_flows(sup.id)
+        for tgt in targets:
+            eb = _ensure_entry_buf_for_flow(tgt)
+            if eb is not None:
+                supplier_schedules.append((eb, interval_sec, qty))
+                if eb not in entry_buf_indices:
+                    entry_buf_indices.append(eb)
+
+    # 无上游工序也未绑定供应商的入口流程（包括直接以库存作为入口的拓扑），启用无限供料并补齐隐式入口队列
+    if not supplier_schedules:
+        for b_idx, b in enumerate(buffers):
+            if not b.upstream_proc_indices and not b.upstream_buf_indices and b_idx not in entry_buf_indices:
+                entry_buf_indices.append(b_idx)
+        for p in processes:
+            if not p.in_buf_indices:
+                eb = _ensure_entry_buf_for_flow(p.node_id)
+                if eb is not None and eb not in entry_buf_indices:
+                    entry_buf_indices.append(eb)
+                    acc_list = sorted(p.accepted_products) if p.accepted_products else None
+                    for _ in range(50):
+                        pi = rng.choice(acc_list) if acc_list else _pick_product(rng, c_weights)
+                        buffers[eb].queue.append(_Item(product_idx=pi, entered_at=0.0))
+
+    # 为末端工序（无任何下游缓冲）创建隐式成品输出队列
+    for p in processes:
+        if not p.out_buf_indices:
+            out_b = _BufferSim(
+                node_id=f"__out_{p.node_id}",
+                label=f"{p.label}成品输出队列",
+                node_type="implicit",
+                explicit=False,
+                max_cap=float("inf"),
+                reorder_point=0.0,
+                is_supermarket=False,
+                accepted_products=p.accepted_products,
+                upstream_proc_indices=[p.idx],
+            )
+            buffers.append(out_b)
+            ob_idx = len(buffers) - 1
+            p.out_buf_indices.append(ob_idx)
+
+    # 仅保留无任何下游工序的末端缓冲作为成品交付缓冲 fg_buf_indices
+    def _buf_has_downstream_proc(b_idx: int, seen: set[int] | None = None) -> bool:
+        s = seen or set()
+        if b_idx in s:
+            return False
+        s.add(b_idx)
+        b = buffers[b_idx]
+        if b.downstream_proc_indices:
+            return True
+        return any(_buf_has_downstream_proc(db, s) for db in b.downstream_buf_indices)
+
+    fg_buf_indices = [idx for idx in range(len(buffers)) if not _buf_has_downstream_proc(idx)]
+    for p in processes:
+        p.is_terminal = all(not _buf_has_downstream_proc(ob) for ob in p.out_buf_indices)
+
+    # fifo_lane 多下游同集合时严格 FIFO；分流仓（如 Storage_AllParts）按产品拣选
+    for b in buffers:
+        if b.is_fifo_strict and len(b.downstream_proc_indices) >= 2:
+            sets = [processes[pi].accepted_products for pi in b.downstream_proc_indices]
+            first_set = sets[0]
+            b.is_fifo_strict = all(s == first_set for s in sets)
+
+    return (
+        processes,
+        buffers,
+        supplier_schedules,
+        entry_buf_indices,
+        fg_buf_indices,
+        has_measure_range,
+        pool_capacity,
+    )
+
+
+def _pick_product(rng: random.Random, cum_weights: list[float]) -> int:
+    if len(cum_weights) <= 1:
+        return 0
+    r = rng.random() * cum_weights[-1]
+    for idx, cw in enumerate(cum_weights):
+        if r <= cw:
+            return idx
+    return len(cum_weights) - 1
+
+
+def _sample_ct(rng: random.Random, mean_ct: float, cv: float) -> float:
+    if cv <= 0.0:
+        return mean_ct
+    val = rng.gauss(mean_ct, mean_ct * cv)
+    return max(mean_ct * 0.25, val)
+
+
+def _lookup_changeover_sec(
+    p: _ProcessSim,
+    from_idx: int | None,
+    to_idx: int,
+    product_keys: list[list[str]],
+) -> float:
+    if p.setup_mode == "matrix" and p.setup_matrix and from_idx is not None and from_idx != to_idx:
+        if 0 <= from_idx < len(product_keys) and 0 <= to_idx < len(product_keys):
+            for sk in product_keys[from_idx]:
+                row = p.setup_matrix.get(sk)
+                if not row:
+                    continue
+                for dk in product_keys[to_idx]:
+                    if dk in row:
+                        return max(0.0, float(row[dk]))
+    return p.co_sec
+
+
+def _run_single_replication(
+    graph: VsmGraph,
+    demand: float,
+    avail_sec: float,
+    config: SimulationConfigIn,
+    cum_weights: list[float],
+    seed: int,
+    disruption: DisruptionSpec | None = None,
+    shift_calendars: dict[str, float] | None = None,
+    product_keys: list[list[str]] | None = None,
+) -> tuple[
+    ReplicationSummaryOut,
+    list[ProcessSimMetricOut],
+    list[BufferSimMetricOut],
+    list[WipTimePointOut],
+    float,
+    float,
+    list[float],
+    list[DailySimPointOut],
+    dict[int, list[float]],
+    dict[int, int],
+    dict[int, int],
+    dict[int, int],
+]:
+    rng = random.Random(seed)
+    p_keys = product_keys or []
+    n_products = max(1, len(cum_weights))
+    (
+        processes,
+        buffers,
+        supplier_schedules,
+        entry_buf_indices,
+        fg_buf_indices,
+        has_measure_range,
+        pool_capacity,
+    ) = _compile_topology(
+        graph,
+        demand,
+        avail_sec,
+        config,
+        rng,
+        shift_calendars=shift_calendars,
+        product_keys=p_keys,
+        cum_weights=cum_weights,
+    )
+    pool_available: dict[str, int] = dict(pool_capacity)
+    pool_members: dict[str, list[int]] = {}
+    for p in processes:
+        if p.worker_pool_id:
+            pool_members.setdefault(p.worker_pool_id, []).append(p.idx)
+
+    has_infinite_entry = len(supplier_schedules) == 0
+    infinite_entry_set = set(entry_buf_indices) if has_infinite_entry else set()
+
+    total_sec = config.sim_days * avail_sec
+    warmup_sec = min(config.warmup_days * avail_sec, total_sec * 0.8)
+    measure_sec = max(1.0, total_sec - warmup_sec)
+    takt_sec = avail_sec / max(demand, 1e-6)
+
+    disrupt_start_sec = disruption.start_day * avail_sec if disruption else float("inf")
+    disrupt_end_sec = (
+        (disruption.start_day + disruption.duration_days) * avail_sec
+        if disruption
+        else float("-inf")
+    )
+
+    n_days = max(1, math.ceil(config.sim_days))
+    daily_output = [0.0] * n_days
+    daily_stockouts = [0.0] * n_days
+    daily_wip_sum = [0.0] * n_days
+    daily_wip_cnt = [0] * n_days
+
+    def day_index(t_sec: float) -> int:
+        return min(n_days - 1, max(0, int(t_sec // avail_sec)))
+
+    ev_seq = 0
+    pq: list[tuple[float, int, str, int, int]] = []
+
+    def push_ev(at: float, kind: str, a1: int = 0, a2: int = 0) -> None:
+        nonlocal ev_seq
+        if at <= total_sec + 1e-9:
+            ev_seq += 1
+            heapq.heappush(pq, (at, ev_seq, kind, a1, a2))
+
+    def pack_pm(p_idx: int, m_idx: int) -> int:
+        return (p_idx << 12) | m_idx
+
+    # 注册供应商补货调度
+    for s_idx, (_eb_idx, interval_sec, _qty) in enumerate(supplier_schedules):
+        push_ev(min(interval_sec * 0.5, total_sec * 0.25), "SUPPLIER_DELIVERY", s_idx, 0)
+
+    # 注册共享设备外部订单到达
+    foreign_specs: list[tuple[int, float, float, float]] = []
+    for p in processes:
+        for _fname, interarrival, f_ct, f_co in p.foreign_orders:
+            f_spec_idx = len(foreign_specs)
+            foreign_specs.append((p.idx, interarrival, f_ct, f_co))
+            first_at = min(interarrival * 0.5, total_sec * 0.2)
+            push_ev(first_at, "FOREIGN_ARRIVAL", f_spec_idx, 0)
+
+    if fg_buf_indices:
+        push_ev(takt_sec, "CUSTOMER_DEMAND", 0, 0)
+
+    # 若为工序强制宕机扰动，注入起止事件
+    if disruption and disruption.disruption_type == "machine_breakdown" and processes:
+        target_p = next((p for p in processes if p.node_id == disruption.target_node_id), None)
+        if target_p is None:
+            target_p = max(processes, key=lambda pr: pr.ct_sec / max(1, len(pr.machines)))
+        push_ev(disrupt_start_sec, "FORCED_BD_START", target_p.idx, 0)
+        push_ev(disrupt_end_sec, "FORCED_BD_END", target_p.idx, 0)
+
+    # 节点级班次日历停班/复工窗口
+    for p in processes:
+        if p.node_avail_sec is not None and 0 < p.node_avail_sec < avail_sec - 1.0:
+            for d_i in range(n_days):
+                off_at = d_i * avail_sec + p.node_avail_sec
+                on_at = (d_i + 1) * avail_sec
+                if off_at < total_sec:
+                    push_ev(off_at, "SHIFT_OFF", p.idx, 0)
+                if on_at < total_sec:
+                    push_ev(on_at, "SHIFT_ON", p.idx, 0)
+
+    sample_step = max(avail_sec / 4.0, total_sec / 120.0)
+    t_samp = sample_step
+    while t_samp <= total_sec + 1e-6:
+        push_ev(t_samp, "SAMPLE_WIP", 0, 0)
+        t_samp += sample_step
+
+    lead_times_days: list[float] = []
+    prod_lt_samples: dict[int, list[float]] = {i: [] for i in range(n_products)}
+    prod_completed: dict[int, int] = {i: 0 for i in range(n_products)}
+    prod_demand_events: dict[int, int] = {i: 0 for i in range(n_products)}
+    prod_fulfilled: dict[int, int] = {i: 0 for i in range(n_products)}
+    fulfilled_demand = 0
+    total_demand_events = 0
+    total_completed_fg = 0
+    wip_points: list[WipTimePointOut] = []
+
+    def _pick_prod_for_buf(b: _BufferSim) -> int:
+        if n_products <= 1:
+            return 0
+        if b.accepted_products:
+            sub_weights = []
+            sub_indices = sorted(b.accepted_products)
+            prev_cw = 0.0
+            acc = 0.0
+            for idx in range(n_products):
+                w = cum_weights[idx] - prev_cw
+                prev_cw = cum_weights[idx]
+                if idx in b.accepted_products:
+                    acc += max(1e-6, w)
+                    sub_weights.append(acc)
+            if sub_indices and sub_weights:
+                r = rng.random() * sub_weights[-1]
+                for idx_pos, cw in enumerate(sub_weights):
+                    if r <= cw:
+                        return sub_indices[idx_pos]
+                return sub_indices[-1]
+        return _pick_product(rng, cum_weights)
+
+    def _out_buf_for_item(p: _ProcessSim, item: _Item) -> int | None:
+        if not p.out_buf_indices:
+            return None
+        eligible = [
+            ob
+            for ob in p.out_buf_indices
+            if buffers[ob].accepted_products is None or item.product_idx in buffers[ob].accepted_products
+        ]
+        if not eligible:
+            eligible = list(p.out_buf_indices)
+        ready = [ob for ob in eligible if len(buffers[ob].queue) < buffers[ob].max_cap]
+        if not ready:
+            return None
+        if len(ready) == 1 or p.exit_strategy in {"first_free", "start_with_1"}:
+            return ready[0]
+        if p.exit_strategy == "cyclic":
+            n_e = len(eligible)
+            for off in range(n_e):
+                cand = eligible[(p.rr_cursor + off) % n_e]
+                if cand in ready:
+                    p.rr_cursor = (p.rr_cursor + off + 1) % n_e
+                    return cand
+            return ready[0]
+        if p.exit_strategy == "lowest_usage":
+            return min(
+                ready,
+                key=lambda ob: (
+                    len(buffers[ob].queue) / buffers[ob].max_cap if math.isfinite(buffers[ob].max_cap) else float(len(buffers[ob].queue))
+                ),
+            )
+        return ready[0]
+
+    def _has_open_out_for_process(p: _ProcessSim) -> bool:
+        if not p.out_buf_indices:
+            return True
+        return any(
+            (not buffers[ob].is_supermarket) or buffers[ob].kanban_open
+            for ob in p.out_buf_indices
+        )
+
+    def _push_buf_and_forward(buf_idx: int, item: _Item, now: float) -> None:
+        b = buffers[buf_idx]
+        if b.downstream_buf_indices and not b.downstream_proc_indices:
+            elig_b = [
+                db
+                for db in b.downstream_buf_indices
+                if (buffers[db].accepted_products is None or item.product_idx in buffers[db].accepted_products)
+                and len(buffers[db].queue) < buffers[db].max_cap
+            ]
+            if elig_b:
+                _push_buf_and_forward(elig_b[0], item, now)
+                return
+        b.push(item, now, warmup_sec)
+
+    def _try_forward_to_buf(target_buf_idx: int, now: float) -> None:
+        tb = buffers[target_buf_idx]
+        for ub_idx in tb.upstream_buf_indices:
+            ub = buffers[ub_idx]
+            while ub.queue and len(tb.queue) < tb.max_cap:
+                it = ub.pop_for_products(tb.accepted_products, now, warmup_sec, strict_fifo=ub.is_fifo_strict)
+                if it is None:
+                    break
+                tb.push(it, now, warmup_sec)
+                try_release_blocked(ub_idx, now)
+
+    def try_acquire_worker(p: _ProcessSim, m: _MachineSim) -> bool:
+        if not p.worker_pool_id or m.holding_worker_pool == p.worker_pool_id:
+            return True
+        if pool_available.get(p.worker_pool_id, 0) <= 0:
+            return False
+        pool_available[p.worker_pool_id] -= 1
+        m.holding_worker_pool = p.worker_pool_id
+        return True
+
+    def try_resume_or_start(p_idx: int, m_idx: int, now: float) -> None:
+        p = processes[p_idx]
+        m = p.machines[m_idx]
+        if p.forced_down or p.shift_off or m.state != "starved":
+            return
+        if m.current_item is not None and m.remaining_proc_sec > 0:
+            if not try_acquire_worker(p, m):
+                return
+            dur = max(1.0, m.remaining_proc_sec)
+            m.proc_started_at = now
+            m.is_foreign_work = m.current_item.is_foreign
+            m.transition("working", now, warmup_sec)
+            time_to_bd = m.next_breakdown_at - m.working_accum_since_bd
+            if math.isfinite(p.mtbf_sec) and time_to_bd <= dur:
+                bd_at = now + max(0.01, time_to_bd)
+                m.remaining_proc_sec = max(0.01, dur - max(0.01, time_to_bd))
+                m.working_accum_since_bd = 0.0
+                m.next_breakdown_at = rng.expovariate(1.0 / p.mtbf_sec)
+                push_ev(bd_at, "BREAKDOWN_HIT", pack_pm(p_idx, m_idx), m.epoch)
+            else:
+                m.working_accum_since_bd += dur
+                push_ev(now + dur, "PROC_DONE", pack_pm(p_idx, m_idx), m.epoch)
+            return
+        try_start_machine(p_idx, m_idx, now)
+
+    def release_worker_and_wake(m: _MachineSim, now: float) -> None:
+        pid = m.holding_worker_pool
+        if not pid:
+            return
+        m.holding_worker_pool = None
+        pool_available[pid] = min(pool_capacity[pid], pool_available.get(pid, 0) + 1)
+        for peer_p_idx in pool_members.get(pid, []):
+            peer_p = processes[peer_p_idx]
+            if peer_p.forced_down or peer_p.shift_off:
+                continue
+            for peer_m_idx in range(len(peer_p.machines)):
+                if pool_available.get(pid, 0) <= 0:
+                    return
+                if peer_p.machines[peer_m_idx].state == "starved":
+                    try_resume_or_start(peer_p_idx, peer_m_idx, now)
+
+    def _can_start_normal_from(p: _ProcessSim, b_idx: int) -> bool:
+        b = buffers[b_idx]
+        if not b.has_item_for(p.accepted_products, strict_fifo=b.is_fifo_strict):
+            return b_idx in infinite_entry_set
+        if len(b.downstream_proc_indices) >= 2 and b.exit_strategy == "start_with_1":
+            # 若上游 FIFO/缓冲设置「优先后继 1」，仅当更靠前的可承接后继无空闲机台时才允许当前后继拉取
+            my_pos = b.downstream_proc_indices.index(p.idx)
+            for earlier_idx in b.downstream_proc_indices[:my_pos]:
+                ep = processes[earlier_idx]
+                if ep.forced_down or ep.shift_off or not _has_open_out_for_process(ep):
+                    continue
+                if not b.has_item_for(ep.accepted_products, strict_fifo=b.is_fifo_strict):
+                    continue
+                if ep.worker_pool_id and pool_available.get(ep.worker_pool_id, 0) <= 0:
+                    continue
+                if any(em.state == "starved" and em.current_item is None for em in ep.machines):
+                    return False
+        return True
+
+    def try_start_machine(p_idx: int, m_idx: int, now: float, preferred_buf_idx: int | None = None) -> None:
+        p = processes[p_idx]
+        m = p.machines[m_idx]
+        if p.forced_down or p.shift_off or m.state != "starved":
+            return
+        if m.current_item is not None and m.remaining_proc_sec > 0:
+            try_resume_or_start(p_idx, m_idx, now)
+            return
+
+        if p.worker_pool_id and m.holding_worker_pool is None and pool_available.get(p.worker_pool_id, 0) <= 0:
+            return
+
+        can_normal = _has_open_out_for_process(p) and any(
+            _can_start_normal_from(p, ib) for ib in p.in_buf_indices
+        )
+        can_foreign = bool(p.foreign_queue)
+
+        # 当外部工单与本线在制品同时存在时交替服务，防止任何一方长期饿死
+        take_foreign = False
+        if can_foreign and not can_normal:
+            take_foreign = True
+        elif can_foreign and can_normal and not m.last_was_foreign:
+            take_foreign = True
+
+        if not take_foreign and not can_normal:
+            return
+
+        if not try_acquire_worker(p, m):
+            return
+
+        item: _Item | None = None
+        pulled_buf_idx: int | None = None
+        if take_foreign:
+            item = p.foreign_queue.popleft()
+        else:
+            search_order = (
+                [preferred_buf_idx] + [ib for ib in p.in_buf_indices if ib != preferred_buf_idx]
+                if preferred_buf_idx is not None and preferred_buf_idx in p.in_buf_indices
+                else list(p.in_buf_indices)
+            )
+            for ib in search_order:
+                if not _can_start_normal_from(p, ib):
+                    continue
+                b = buffers[ib]
+                if not b.queue and ib in infinite_entry_set:
+                    b.push(
+                        _Item(
+                            product_idx=_pick_prod_for_buf(b),
+                            entered_at=now,
+                            measure_started_at=now if b.is_measure_start else None,
+                        ),
+                        now,
+                        warmup_sec,
+                    )
+                popped = b.pop_for_products(p.accepted_products, now, warmup_sec, strict_fifo=b.is_fifo_strict)
+                if popped is not None:
+                    item = popped
+                    pulled_buf_idx = ib
+                    if item.entered_at is None and not b.upstream_proc_indices:
+                        item = _Item(
+                            product_idx=item.product_idx,
+                            entered_at=now,
+                            measure_started_at=item.measure_started_at,
+                        )
+                    if ib in infinite_entry_set:
+                        b.push(
+                            _Item(
+                                product_idx=_pick_prod_for_buf(b),
+                                entered_at=now,
+                                measure_started_at=now if b.is_measure_start else None,
+                            ),
+                            now,
+                            warmup_sec,
+                        )
+                    break
+
+        if item is None:
+            release_worker_and_wake(m, now)
+            return
+
+        if not item.is_foreign and p.is_measure_start and item.measure_started_at is None:
+            item.measure_started_at = now
+
+        m.current_item = item
+        m.is_foreign_work = item.is_foreign
+        if item.is_foreign:
+            co_dur = item.foreign_co_sec if (m.last_product_idx is not None and m.last_product_idx != -1) else 0.0
+            need_co = co_dur > 0
+        else:
+            co_dur = _lookup_changeover_sec(p, m.last_product_idx, item.product_idx, p_keys)
+            switched_sku = m.last_product_idx is not None and item.product_idx != m.last_product_idx
+            need_co = (co_dur > 0 and switched_sku) or (p.co_sec > 0 and m.units_since_co >= p.batch_size)
+
+        if need_co:
+            m.epoch += 1
+            m.units_since_co = 0
+            m.transition("changeover", now, warmup_sec)
+            push_ev(now + max(co_dur, 0.1), "CO_DONE", pack_pm(p_idx, m_idx), m.epoch)
+        else:
+            start_processing(p_idx, m_idx, now)
+
+        if pulled_buf_idx is not None:
+            try_release_blocked(pulled_buf_idx, now)
+
+    def start_processing(p_idx: int, m_idx: int, now: float) -> None:
+        p = processes[p_idx]
+        m = p.machines[m_idx]
+        m.epoch += 1
+        if m.current_item is not None:
+            m.is_foreign_work = m.current_item.is_foreign
+            m.last_product_idx = -1 if m.current_item.is_foreign else m.current_item.product_idx
+        m.units_since_co += 1
+        if m.current_item is not None and m.current_item.is_foreign:
+            base_ct = max(0.5, m.current_item.foreign_ct_sec)
+        else:
+            base_ct = p.ct_sec
+            if m.current_item is not None and p.product_ct_map and 0 <= m.current_item.product_idx < len(p_keys):
+                for k in p_keys[m.current_item.product_idx]:
+                    if k in p.product_ct_map:
+                        base_ct = p.product_ct_map[k]
+                        break
+        dur = _sample_ct(rng, base_ct, config.ct_cv)
+        m.remaining_proc_sec = dur
+        m.proc_started_at = now
+        m.transition("working", now, warmup_sec)
+
+        time_to_bd = m.next_breakdown_at - m.working_accum_since_bd
+        if math.isfinite(p.mtbf_sec) and time_to_bd <= dur:
+            bd_at = now + max(0.01, time_to_bd)
+            m.remaining_proc_sec = max(0.01, dur - max(0.01, time_to_bd))
+            m.working_accum_since_bd = 0.0
+            m.next_breakdown_at = rng.expovariate(1.0 / p.mtbf_sec)
+            push_ev(bd_at, "BREAKDOWN_HIT", pack_pm(p_idx, m_idx), m.epoch)
+        else:
+            m.working_accum_since_bd += dur
+            push_ev(now + dur, "PROC_DONE", pack_pm(p_idx, m_idx), m.epoch)
+
+    def try_release_blocked(buf_idx: int, now: float) -> None:
+        """下游缓冲腾出空间后，唤醒上游缓冲转发或可能处于 blocked 的上游工序机台。"""
+        _try_forward_to_buf(buf_idx, now)
+        b = buffers[buf_idx]
+        for up_idx in b.upstream_proc_indices:
+            up_p = processes[up_idx]
+            if up_p.forced_down or up_p.shift_off:
+                continue
+            for m_idx, m in enumerate(up_p.machines):
+                if m.state == "blocked" and len(b.queue) < b.max_cap and m.current_item is not None:
+                    item_prod = m.current_item.product_idx
+                    if b.accepted_products is not None and item_prod not in b.accepted_products:
+                        continue
+                    if has_measure_range and (up_p.is_measure_end or b.is_measure_end) and now >= warmup_sec:
+                        if m.current_item.measure_started_at is not None:
+                            lt_d = (now - m.current_item.measure_started_at) / avail_sec
+                            lead_times_days.append(lt_d)
+                            prod_lt_samples.setdefault(item_prod, []).append(lt_d)
+                    _push_buf_and_forward(buf_idx, m.current_item, now)
+                    m.current_item = None
+                    if up_p.is_terminal:
+                        daily_output[day_index(now)] += 1.0
+                    if now >= warmup_sec:
+                        up_p.completed_units += 1
+                        if up_p.is_terminal:
+                            nonlocal total_completed_fg
+                            total_completed_fg += 1
+                            prod_completed[item_prod] = prod_completed.get(item_prod, 0) + 1
+                    m.transition("starved", now, warmup_sec)
+                    m.is_foreign_work = False
+                    try_feed_downstream(buf_idx, now)
+                    try_start_machine(up_p.idx, m_idx, now)
+                elif m.state == "starved" and (not b.is_supermarket or b.kanban_open):
+                    try_start_machine(up_p.idx, m_idx, now)
+
+    def try_feed_downstream(buf_idx: int, now: float) -> None:
+        """按缓冲退出策略（start_with_1/first_free/cyclic/lowest_usage）将待加工工件分派给空闲且承接该产品的下游工序。"""
+        b = buffers[buf_idx]
+        if not b.downstream_proc_indices or not b.queue:
+            return
+        if len(b.downstream_proc_indices) == 1:
+            dp = processes[b.downstream_proc_indices[0]]
+            if dp.forced_down or dp.shift_off:
+                return
+            for m_idx, m in enumerate(dp.machines):
+                if not b.queue:
+                    break
+                if m.state == "starved" and m.current_item is None:
+                    try_start_machine(dp.idx, m_idx, now, preferred_buf_idx=buf_idx)
+            return
+
+        max_dispatch = len(b.queue)
+        dispatched = 0
+        while b.queue and dispatched < max_dispatch:
+            # 找出当前可被某个就绪下游承接的工件与可选目标工序（同一产品类型只评估一次）
+            iter_items = (b.queue[0],) if b.is_fifo_strict else b.queue
+            chosen_target: tuple[int, int] | None = None
+            checked_prods: set[int] = set()
+            for it in iter_items:
+                pi = it.product_idx
+                if pi in checked_prods:
+                    continue
+                checked_prods.add(pi)
+                eligible = [
+                    dp_idx
+                    for dp_idx in b.downstream_proc_indices
+                    if (processes[dp_idx].accepted_products is None or pi in processes[dp_idx].accepted_products)
+                    and not processes[dp_idx].forced_down
+                    and not processes[dp_idx].shift_off
+                    and _has_open_out_for_process(processes[dp_idx])
+                ]
+                ready_candidates: list[tuple[int, int]] = []
+                for dp_idx in eligible:
+                    dp = processes[dp_idx]
+                    if dp.worker_pool_id and pool_available.get(dp.worker_pool_id, 0) <= 0:
+                        continue
+                    free_m = next(
+                        (mi for mi, m in enumerate(dp.machines) if m.state == "starved" and m.current_item is None),
+                        None,
+                    )
+                    if free_m is not None:
+                        ready_candidates.append((dp_idx, free_m))
+                if not ready_candidates:
+                    if len(checked_prods) >= n_products:
+                        break
+                    continue
+
+                if b.exit_strategy == "cyclic" and len(eligible) >= 2:
+                    n_e = len(eligible)
+                    ready_map = dict(ready_candidates)
+                    picked = ready_candidates[0]
+                    for off in range(n_e):
+                        cand_dp = eligible[(b.rr_cursor + off) % n_e]
+                        if cand_dp in ready_map:
+                            b.rr_cursor = (b.rr_cursor + off + 1) % n_e
+                            picked = (cand_dp, ready_map[cand_dp])
+                            break
+                    chosen_target = picked
+                elif b.exit_strategy == "lowest_usage" and len(ready_candidates) >= 2:
+                    chosen_target = min(
+                        ready_candidates,
+                        key=lambda pair: (
+                            sum(1 for m in processes[pair[0]].machines if m.state != "starved")
+                            / max(1, len(processes[pair[0]].machines))
+                        ),
+                    )
+                else:
+                    # first_free / start_with_1 均按画布从上到下的后继顺序选第一个可用机台
+                    chosen_target = ready_candidates[0]
+                break
+
+            if chosen_target is None:
+                break
+            dp_idx, free_m = chosen_target
+            prev_len = len(b.queue)
+            try_start_machine(dp_idx, free_m, now, preferred_buf_idx=buf_idx)
+            if len(b.queue) >= prev_len:
+                break
+            dispatched += 1
+
+    for p in processes:
+        for m_idx in range(len(p.machines)):
+            try_start_machine(p.idx, m_idx, 0.0)
+
+    while pq:
+        now, _seq, kind, a1, a2 = heapq.heappop(pq)
+        if now > total_sec + 1e-9:
+            break
+
+        if kind == "SUPPLIER_DELIVERY":
+            s_idx = a1
+            buf_idx, interval_sec, qty = supplier_schedules[s_idx]
+            if (
+                disruption
+                and disruption.disruption_type == "transport_delay"
+                and disrupt_start_sec <= now < disrupt_end_sec
+            ):
+                delay_sec = disruption.duration_days * avail_sec * max(0.2, disruption.severity)
+                push_ev(now + delay_sec, "SUPPLIER_DELIVERY_DELAYED", s_idx, 0)
+                push_ev(now + interval_sec, "SUPPLIER_DELIVERY", s_idx, 0)
+                continue
+
+            delivered_qty = qty
+            if (
+                disruption
+                and disruption.disruption_type == "supplier_outage"
+                and disrupt_start_sec <= now < disrupt_end_sec
+            ):
+                delivered_qty = int(round(qty * max(0.0, 1.0 - disruption.severity)))
+
+            b = buffers[buf_idx]
+            for _ in range(delivered_qty):
+                if len(b.queue) >= b.max_cap:
+                    break
+                _push_buf_and_forward(
+                    buf_idx,
+                    _Item(
+                        product_idx=_pick_prod_for_buf(b),
+                        entered_at=now,
+                        measure_started_at=now if b.is_measure_start else None,
+                    ),
+                    now,
+                )
+            try_feed_downstream(buf_idx, now)
+            push_ev(now + interval_sec, "SUPPLIER_DELIVERY", s_idx, 0)
+
+        elif kind == "SUPPLIER_DELIVERY_DELAYED":
+            s_idx = a1
+            buf_idx, _interval_sec, qty = supplier_schedules[s_idx]
+            b = buffers[buf_idx]
+            for _ in range(qty):
+                if len(b.queue) >= b.max_cap:
+                    break
+                _push_buf_and_forward(
+                    buf_idx,
+                    _Item(
+                        product_idx=_pick_prod_for_buf(b),
+                        entered_at=now,
+                        measure_started_at=now if b.is_measure_start else None,
+                    ),
+                    now,
+                )
+            try_feed_downstream(buf_idx, now)
+
+        elif kind == "FOREIGN_ARRIVAL":
+            f_spec_idx = a1
+            p_idx, interarrival, f_ct, f_co = foreign_specs[f_spec_idx]
+            p = processes[p_idx]
+            if len(p.foreign_queue) < 200:
+                p.foreign_queue.append(
+                    _Item(
+                        product_idx=-1,
+                        entered_at=None,
+                        is_foreign=True,
+                        foreign_ct_sec=f_ct,
+                        foreign_co_sec=f_co,
+                    )
+                )
+            for m_idx, m in enumerate(p.machines):
+                if m.state == "starved" and m.current_item is None:
+                    try_start_machine(p_idx, m_idx, now)
+                    break
+            push_ev(now + interarrival, "FOREIGN_ARRIVAL", f_spec_idx, 0)
+
+        elif kind == "FORCED_BD_START":
+            p_idx = a1
+            p = processes[p_idx]
+            p.forced_down = True
+            for m in p.machines:
+                m.epoch += 1
+                if m.state == "working":
+                    elapsed = max(0.0, now - m.proc_started_at)
+                    m.remaining_proc_sec = max(1.0, m.remaining_proc_sec - elapsed)
+                m.transition("breakdown", now, warmup_sec)
+                release_worker_and_wake(m, now)
+
+        elif kind == "FORCED_BD_END":
+            p_idx = a1
+            p = processes[p_idx]
+            p.forced_down = False
+            if not p.shift_off:
+                for m_idx, m in enumerate(p.machines):
+                    m.epoch += 1
+                    m.transition("starved", now, warmup_sec)
+                    if m.current_item is not None and m.remaining_proc_sec <= 0:
+                        m.remaining_proc_sec = max(1.0, p.ct_sec)
+                    try_resume_or_start(p_idx, m_idx, now)
+
+        elif kind == "SHIFT_OFF":
+            p_idx = a1
+            p = processes[p_idx]
+            p.shift_off = True
+            for m in p.machines:
+                m.epoch += 1
+                if m.state == "working":
+                    elapsed = max(0.0, now - m.proc_started_at)
+                    m.remaining_proc_sec = max(1.0, m.remaining_proc_sec - elapsed)
+                m.transition("starved", now, warmup_sec)
+                release_worker_and_wake(m, now)
+
+        elif kind == "SHIFT_ON":
+            p_idx = a1
+            p = processes[p_idx]
+            p.shift_off = False
+            if not p.forced_down:
+                for m_idx, m in enumerate(p.machines):
+                    m.epoch += 1
+                    m.transition("starved", now, warmup_sec)
+                    if m.current_item is not None and m.remaining_proc_sec <= 0:
+                        m.remaining_proc_sec = max(1.0, p.ct_sec)
+                    try_resume_or_start(p_idx, m_idx, now)
+
+        elif kind == "CO_DONE":
+            p_idx, m_idx = a1 >> 12, a1 & 0xFFF
+            m = processes[p_idx].machines[m_idx]
+            if a2 != m.epoch or processes[p_idx].forced_down or processes[p_idx].shift_off:
+                continue
+            start_processing(p_idx, m_idx, now)
+
+        elif kind == "BREAKDOWN_HIT":
+            p_idx, m_idx = a1 >> 12, a1 & 0xFFF
+            p = processes[p_idx]
+            m = p.machines[m_idx]
+            if a2 != m.epoch or p.forced_down or p.shift_off:
+                continue
+            m.transition("breakdown", now, warmup_sec)
+            release_worker_and_wake(m, now)
+            repair_dur = max(60.0, rng.expovariate(1.0 / p.mttr_sec))
+            push_ev(now + repair_dur, "REPAIR_DONE", pack_pm(p_idx, m_idx), m.epoch)
+
+        elif kind == "REPAIR_DONE":
+            p_idx, m_idx = a1 >> 12, a1 & 0xFFF
+            p = processes[p_idx]
+            m = p.machines[m_idx]
+            if a2 != m.epoch or p.forced_down or p.shift_off:
+                continue
+            m.transition("starved", now, warmup_sec)
+            try_resume_or_start(p_idx, m_idx, now)
+
+        elif kind == "PROC_DONE":
+            p_idx, m_idx = a1 >> 12, a1 & 0xFFF
+            p = processes[p_idx]
+            m = p.machines[m_idx]
+            if a2 != m.epoch or p.forced_down or p.shift_off:
+                continue
+
+            is_foreign_item = m.current_item is not None and m.current_item.is_foreign
+            if not is_foreign_item and (p.scrap_rate > 0 or p.rework_rate > 0):
+                roll = rng.random()
+                if roll < p.scrap_rate:
+                    if now >= warmup_sec:
+                        p.scrap_units += 1
+                    m.current_item = None
+                    m.remaining_proc_sec = 0.0
+                    m.transition("starved", now, warmup_sec)
+                    m.is_foreign_work = False
+                    release_worker_and_wake(m, now)
+                    try_start_machine(p_idx, m_idx, now)
+                    continue
+                if roll < p.scrap_rate + p.rework_rate and (p.rework_at_station or config.enable_rework):
+                    if now >= warmup_sec:
+                        p.rework_units += 1
+                    dur = (
+                        rng.uniform(p.min_rework_sec, p.max_rework_sec)
+                        if p.max_rework_sec > 0
+                        else _sample_ct(rng, p.ct_sec, config.ct_cv)
+                    )
+                    m.remaining_proc_sec = max(1.0, dur)
+                    m.proc_started_at = now
+                    m.working_accum_since_bd += dur
+                    push_ev(now + max(1.0, dur), "PROC_DONE", pack_pm(p_idx, m_idx), m.epoch)
+                    continue
+            elif not is_foreign_item and p.yld < 0.9999 and rng.random() > p.yld:
+                if config.enable_rework or p.rework_at_station:
+                    if now >= warmup_sec:
+                        p.rework_units += 1
+                    dur = (
+                        rng.uniform(p.min_rework_sec, p.max_rework_sec)
+                        if p.max_rework_sec > 0
+                        else _sample_ct(rng, p.ct_sec, config.ct_cv)
+                    )
+                    m.remaining_proc_sec = max(1.0, dur)
+                    m.proc_started_at = now
+                    m.working_accum_since_bd += dur
+                    push_ev(now + max(1.0, dur), "PROC_DONE", pack_pm(p_idx, m_idx), m.epoch)
+                    continue
+                else:
+                    if now >= warmup_sec:
+                        p.scrap_units += 1
+                    m.current_item = None
+                    m.remaining_proc_sec = 0.0
+                    m.transition("starved", now, warmup_sec)
+                    m.is_foreign_work = False
+                    release_worker_and_wake(m, now)
+                    try_start_machine(p_idx, m_idx, now)
+                    continue
+
+            if now >= warmup_sec and not is_foreign_item:
+                p.total_cycle_sec += now - m.proc_started_at
+            m.remaining_proc_sec = 0.0
+
+            if is_foreign_item:
+                # 外部订单完工直接离场，不占本价值流下游库存且不计入本价值流成品产出
+                if now >= warmup_sec:
+                    p.foreign_completed_units += 1
+                m.current_item = None
+                m.last_was_foreign = True
+                m.transition("starved", now, warmup_sec)
+                m.is_foreign_work = False
+                release_worker_and_wake(m, now)
+                try_start_machine(p_idx, m_idx, now)
+                continue
+
+            m.last_was_foreign = False
+            if p.out_buf_indices and m.current_item is not None:
+                chosen_ob = _out_buf_for_item(p, m.current_item)
+                if chosen_ob is None:
+                    m.transition("blocked", now, warmup_sec)
+                    release_worker_and_wake(m, now)
+                    continue
+                ob = buffers[chosen_ob]
+                item_prod = m.current_item.product_idx
+                if (
+                    has_measure_range
+                    and (p.is_measure_end or ob.is_measure_end)
+                    and now >= warmup_sec
+                    and m.current_item.measure_started_at is not None
+                ):
+                    lt_d = (now - m.current_item.measure_started_at) / avail_sec
+                    lead_times_days.append(lt_d)
+                    prod_lt_samples.setdefault(item_prod, []).append(lt_d)
+                _push_buf_and_forward(chosen_ob, m.current_item, now)
+                m.current_item = None
+                if p.is_terminal:
+                    daily_output[day_index(now)] += 1.0
+                if now >= warmup_sec:
+                    p.completed_units += 1
+                    if p.is_terminal:
+                        total_completed_fg += 1
+                        prod_completed[item_prod] = prod_completed.get(item_prod, 0) + 1
+                m.transition("starved", now, warmup_sec)
+                m.is_foreign_work = False
+                release_worker_and_wake(m, now)
+                try_feed_downstream(chosen_ob, now)
+                for ib in p.in_buf_indices:
+                    try_release_blocked(ib, now)
+                try_start_machine(p_idx, m_idx, now)
+            else:
+                if (
+                    has_measure_range
+                    and p.is_measure_end
+                    and now >= warmup_sec
+                    and m.current_item is not None
+                    and m.current_item.measure_started_at is not None
+                ):
+                    lt_d = (now - m.current_item.measure_started_at) / avail_sec
+                    lead_times_days.append(lt_d)
+                    prod_lt_samples.setdefault(m.current_item.product_idx, []).append(lt_d)
+                item_prod = m.current_item.product_idx if m.current_item is not None else 0
+                m.current_item = None
+                if p.is_terminal:
+                    daily_output[day_index(now)] += 1.0
+                if now >= warmup_sec:
+                    p.completed_units += 1
+                    if p.is_terminal:
+                        total_completed_fg += 1
+                        prod_completed[item_prod] = prod_completed.get(item_prod, 0) + 1
+                m.transition("starved", now, warmup_sec)
+                m.is_foreign_work = False
+                release_worker_and_wake(m, now)
+                try_start_machine(p_idx, m_idx, now)
+
+        elif kind == "CUSTOMER_DEMAND":
+            req_prod = _pick_product(rng, cum_weights)
+            if now >= warmup_sec:
+                total_demand_events += 1
+                prod_demand_events[req_prod] = prod_demand_events.get(req_prod, 0) + 1
+
+            popped_item: _Item | None = None
+            popped_buf_idx: int | None = None
+            for fb_idx in fg_buf_indices:
+                fb = buffers[fb_idx]
+                cand = (
+                    fb.pop_for_products({req_prod}, now, warmup_sec, strict_fifo=False)
+                    if n_products >= 2
+                    else fb.pop(now, warmup_sec)
+                )
+                if cand is not None:
+                    popped_item = cand
+                    popped_buf_idx = fb_idx
+                    break
+
+            if popped_item is not None and popped_buf_idx is not None:
+                if now >= warmup_sec:
+                    fulfilled_demand += 1
+                    prod_fulfilled[req_prod] = prod_fulfilled.get(req_prod, 0) + 1
+                    if not has_measure_range and popped_item.entered_at is not None and popped_item.entered_at >= 0:
+                        lt_d = (now - popped_item.entered_at) / avail_sec
+                        lead_times_days.append(lt_d)
+                        prod_lt_samples.setdefault(popped_item.product_idx, []).append(lt_d)
+                try_release_blocked(popped_buf_idx, now)
+            else:
+                daily_stockouts[day_index(now)] += 1.0
+
+            next_takt = takt_sec
+            if (
+                disruption
+                and disruption.disruption_type == "demand_surge"
+                and disrupt_start_sec <= now < disrupt_end_sec
+            ):
+                next_takt = takt_sec / (1.0 + max(0.0, disruption.severity))
+            push_ev(now + next_takt, "CUSTOMER_DEMAND", 0, 0)
+
+        elif kind == "SAMPLE_WIP":
+            explicit_bufs = {b.node_id: float(len(b.queue)) for b in buffers if b.explicit}
+            total_wip = sum(float(len(b.queue)) for b in buffers)
+            d_idx = day_index(now)
+            daily_wip_sum[d_idx] += total_wip
+            daily_wip_cnt[d_idx] += 1
+            wip_points.append(
+                WipTimePointOut(
+                    day=round(now / avail_sec, 2),
+                    total_wip=round(total_wip, 1),
+                    cumulative_output=float(total_completed_fg),
+                    buffers=explicit_bufs,
+                )
+            )
+
+    # 仿真结束时收尾计时
+    for p in processes:
+        for m in p.machines:
+            m.transition(m.state, total_sec, warmup_sec)
+    for b in buffers:
+        b.record_wip(total_sec, warmup_sec)
+
+    # 汇总工序五态占比（含外部工单加工占比）
+    proc_metrics: list[ProcessSimMetricOut] = []
+    for p in processes:
+        n_m = max(1, len(p.machines))
+        denom = measure_sec * n_m
+        sums = {k: sum(m.durations[k] for m in p.machines) for k in ("working", "changeover", "breakdown", "blocked", "starved")}
+        w_pct = sums["working"] / denom * 100.0
+        fw_pct = sum(m.foreign_working_sec for m in p.machines) / denom * 100.0
+        co_pct = sums["changeover"] / denom * 100.0
+        bd_pct = sums["breakdown"] / denom * 100.0
+        bl_pct = sums["blocked"] / denom * 100.0
+        st_pct = sums["starved"] / denom * 100.0
+        avg_ct = (p.total_cycle_sec / p.completed_units) if p.completed_units > 0 else p.ct_sec
+        proc_metrics.append(
+            ProcessSimMetricOut(
+                node_id=p.node_id,
+                label=p.label,
+                completed_units=float(p.completed_units),
+                scrap_units=float(p.scrap_units),
+                rework_units=float(p.rework_units),
+                working_pct=round(w_pct, 2),
+                changeover_pct=round(co_pct, 2),
+                breakdown_pct=round(bd_pct, 2),
+                blocked_pct=round(bl_pct, 2),
+                starved_pct=round(st_pct, 2),
+                utilization_pct=round(w_pct + co_pct, 2),
+                avg_cycle_sec=round(avg_ct, 2),
+                foreign_working_pct=round(min(w_pct, fw_pct), 2),
+                foreign_completed_units=float(p.foreign_completed_units),
+            )
+        )
+
+    buf_metrics: list[BufferSimMetricOut] = []
+    for b in buffers:
+        if not b.explicit:
+            continue
+        avg_w = b.area_wip / measure_sec
+        avg_wait = avg_w / max(demand, 1e-6)
+        buf_metrics.append(
+            BufferSimMetricOut(
+                node_id=b.node_id,
+                label=b.label,
+                node_type=b.node_type,
+                avg_wip=round(avg_w, 1),
+                max_wip=float(b.max_wip),
+                end_wip=float(len(b.queue)),
+                avg_wait_days=round(avg_wait, 3),
+                kanban_triggers=float(b.kanban_triggers),
+            )
+        )
+
+    measure_days = measure_sec / avail_sec
+    daily_tp = total_completed_fg / max(measure_days, 1e-6)
+    avg_wip_all = sum(b.area_wip / measure_sec for b in buffers)
+    service_level = (fulfilled_demand / total_demand_events * 100.0) if total_demand_events > 0 else 100.0
+
+    if lead_times_days:
+        lt_arr = np.array(lead_times_days, dtype=float)
+        avg_lt = float(np.mean(lt_arr))
+        p95_lt = float(np.percentile(lt_arr, 95))
+    else:
+        avg_lt = avg_wip_all / max(daily_tp, 1e-6) if daily_tp > 0 else 0.0
+        p95_lt = avg_lt
+
+    rep_summary = ReplicationSummaryOut(
+        seed=seed,
+        daily_throughput=round(daily_tp, 1),
+        avg_lead_time_days=round(avg_lt, 3),
+        p95_lead_time_days=round(p95_lt, 3),
+        avg_wip=round(avg_wip_all, 1),
+        service_level_pct=round(service_level, 2),
+    )
+
+    daily_series = [
+        DailySimPointOut(
+            day=i + 1,
+            output_units=round(daily_output[i], 1),
+            stockout_units=round(daily_stockouts[i], 1),
+            avg_wip=round(daily_wip_sum[i] / daily_wip_cnt[i], 1) if daily_wip_cnt[i] > 0 else 0.0,
+        )
+        for i in range(n_days)
+    ]
+
+    total_scrap = float(sum(p.scrap_units for p in processes))
+    return (
+        rep_summary,
+        proc_metrics,
+        buf_metrics,
+        wip_points,
+        float(total_completed_fg),
+        total_scrap,
+        lead_times_days,
+        daily_series,
+        prod_lt_samples,
+        prod_completed,
+        prod_demand_events,
+        prod_fulfilled,
+    )
+
+
+def run_discrete_simulation(
+    graph: VsmGraph,
+    customer_demand_per_day: float,
+    available_time_sec_per_day: float,
+    config: SimulationConfigIn,
+    products: list[ProductOut] | None = None,
+    daily_working_sec_override: float | None = None,
+    disruption: DisruptionSpec | None = None,
+    shift_calendars: dict[str, float] | None = None,
+) -> SimulationResultOut:
+    """运行多随机种子蒙特卡洛离散事件仿真并聚合统计。"""
+    avail_sec = daily_working_sec_override or available_time_sec_per_day
+    avail_sec = max(60.0, avail_sec)
+    demand = max(1.0, customer_demand_per_day)
+
+    static_kpis = calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=demand,
+        available_time_sec_per_day=avail_sec,
+        shift_calendars=shift_calendars,
+        products=products,
+    )
+
+    # 构建产品混线累计权重与多键索引（项目未配置产品族时尝试从节点明细自动识别）
+    cum_weights: list[float] = []
+    product_keys: list[list[str]] = []
+    product_names: list[str] = []
+    product_target_demands: list[float] = []
+    if products:
+        total_mix = sum(max(0.01, float(p.mix_ratio)) for p in products)
+        acc = 0.0
+        for prod in products:
+            w = max(0.01, float(prod.mix_ratio))
+            acc += w
+            cum_weights.append(acc)
+            keys = [k for k in (prod.name, prod.sku_code, prod.id) if k]
+            product_keys.append(keys)
+            product_names.append(prod.name)
+            p_dem = float(prod.daily_demand) if prod.daily_demand > 0 else demand * (w / total_mix)
+            product_target_demands.append(p_dem)
+    else:
+        seen_names: list[str] = []
+        for n in graph.nodes:
+            entries = (n.data or {}).get("productEntries")
+            if isinstance(entries, list):
+                for row in entries:
+                    if isinstance(row, dict):
+                        pn = str(row.get("productName") or "").strip()
+                        if pn and pn not in seen_names:
+                            seen_names.append(pn)
+        if len(seen_names) >= 2:
+            per_dem = demand / len(seen_names)
+            for idx, pn in enumerate(seen_names, start=1):
+                cum_weights.append(float(idx))
+                product_keys.append([pn])
+                product_names.append(pn)
+                product_target_demands.append(per_dem)
+
+    if not cum_weights:
+        cum_weights = [1.0]
+        product_keys = [[]]
+        product_names = []
+        product_target_demands = [demand]
+
+    rep_summaries: list[ReplicationSummaryOut] = []
+    all_proc: list[list[ProcessSimMetricOut]] = []
+    all_buf: list[list[BufferSimMetricOut]] = []
+    all_wip_series: list[list[WipTimePointOut]] = []
+    all_completed: list[float] = []
+    all_scrap: list[float] = []
+    all_lt_samples: list[float] = []
+    all_daily: list[list[DailySimPointOut]] = []
+    agg_prod_lt: dict[int, list[float]] = {i: [] for i in range(len(cum_weights))}
+    agg_prod_comp: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
+    agg_prod_dem: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_prod_ful: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+
+    for r in range(config.replications):
+        seed = config.base_seed + r
+        (
+            rep_sum,
+            procs,
+            bufs,
+            wip_pts,
+            comp,
+            scrap,
+            lt_samples,
+            d_series,
+            p_lt,
+            p_comp,
+            p_dem,
+            p_ful,
+        ) = _run_single_replication(
+            graph=graph,
+            demand=demand,
+            avail_sec=avail_sec,
+            config=config,
+            cum_weights=cum_weights,
+            seed=seed,
+            disruption=disruption,
+            shift_calendars=shift_calendars,
+            product_keys=product_keys,
+        )
+        rep_summaries.append(rep_sum)
+        all_proc.append(procs)
+        all_buf.append(bufs)
+        all_wip_series.append(wip_pts)
+        all_completed.append(comp)
+        all_scrap.append(scrap)
+        all_lt_samples.extend(lt_samples)
+        all_daily.append(d_series)
+        for pi in range(len(cum_weights)):
+            agg_prod_lt[pi].extend(p_lt.get(pi, []))
+            agg_prod_comp[pi] += float(p_comp.get(pi, 0))
+            agg_prod_dem[pi] += int(p_dem.get(pi, 0))
+            agg_prod_ful[pi] += int(p_ful.get(pi, 0))
+
+    n_rep = max(1, len(rep_summaries))
+
+    # 聚合工序指标
+    agg_procs: list[ProcessSimMetricOut] = []
+    if all_proc and all_proc[0]:
+        for idx in range(len(all_proc[0])):
+            sample = all_proc[0][idx]
+            rows = [rep[idx] for rep in all_proc]
+            agg_procs.append(
+                ProcessSimMetricOut(
+                    node_id=sample.node_id,
+                    label=sample.label,
+                    completed_units=round(sum(x.completed_units for x in rows) / n_rep, 1),
+                    scrap_units=round(sum(x.scrap_units for x in rows) / n_rep, 1),
+                    rework_units=round(sum(x.rework_units for x in rows) / n_rep, 1),
+                    working_pct=round(sum(x.working_pct for x in rows) / n_rep, 2),
+                    changeover_pct=round(sum(x.changeover_pct for x in rows) / n_rep, 2),
+                    breakdown_pct=round(sum(x.breakdown_pct for x in rows) / n_rep, 2),
+                    blocked_pct=round(sum(x.blocked_pct for x in rows) / n_rep, 2),
+                    starved_pct=round(sum(x.starved_pct for x in rows) / n_rep, 2),
+                    utilization_pct=round(sum(x.utilization_pct for x in rows) / n_rep, 2),
+                    avg_cycle_sec=round(sum(x.avg_cycle_sec for x in rows) / n_rep, 2),
+                    foreign_working_pct=round(sum(x.foreign_working_pct for x in rows) / n_rep, 2),
+                    foreign_completed_units=round(sum(x.foreign_completed_units for x in rows) / n_rep, 1),
+                )
+            )
+
+    # 聚合缓冲指标
+    agg_bufs: list[BufferSimMetricOut] = []
+    if all_buf and all_buf[0]:
+        for idx in range(len(all_buf[0])):
+            sample = all_buf[0][idx]
+            rows = [rep[idx] for rep in all_buf]
+            agg_bufs.append(
+                BufferSimMetricOut(
+                    node_id=sample.node_id,
+                    label=sample.label,
+                    node_type=sample.node_type,
+                    avg_wip=round(sum(x.avg_wip for x in rows) / n_rep, 1),
+                    max_wip=round(max(x.max_wip for x in rows), 1),
+                    end_wip=round(sum(x.end_wip for x in rows) / n_rep, 1),
+                    avg_wait_days=round(sum(x.avg_wait_days for x in rows) / n_rep, 3),
+                    kanban_triggers=round(sum(x.kanban_triggers for x in rows) / n_rep, 1),
+                )
+            )
+
+    # 聚合 WIP 时间序列（按最小对齐点取均值）
+    agg_wip_series: list[WipTimePointOut] = []
+    if all_wip_series and all_wip_series[0]:
+        pt_len = min(len(s) for s in all_wip_series)
+        for idx in range(pt_len):
+            pts = [s[idx] for s in all_wip_series]
+            buf_keys = list(pts[0].buffers.keys())
+            avg_buf_dict = {
+                k: round(sum(p.buffers.get(k, 0.0) for p in pts) / n_rep, 1) for k in buf_keys
+            }
+            agg_wip_series.append(
+                WipTimePointOut(
+                    day=pts[0].day,
+                    total_wip=round(sum(p.total_wip for p in pts) / n_rep, 1),
+                    cumulative_output=round(sum(p.cumulative_output for p in pts) / n_rep, 1),
+                    buffers=avg_buf_dict,
+                )
+            )
+
+    avg_tp = sum(r.daily_throughput for r in rep_summaries) / n_rep
+    avg_service = sum(r.service_level_pct for r in rep_summaries) / n_rep
+    avg_wip = sum(r.avg_wip for r in rep_summaries) / n_rep
+    max_wip = max((p.total_wip for p in agg_wip_series), default=avg_wip)
+
+    if all_lt_samples:
+        arr = np.array(all_lt_samples, dtype=float)
+        avg_lt = float(np.mean(arr))
+        p50_lt = float(np.percentile(arr, 50))
+        p95_lt = float(np.percentile(arr, 95))
+    else:
+        avg_lt = sum(r.avg_lead_time_days for r in rep_summaries) / n_rep
+        p50_lt = avg_lt
+        p95_lt = sum(r.p95_lead_time_days for r in rep_summaries) / n_rep
+
+    bn = max(agg_procs, key=lambda x: x.utilization_pct, default=None)
+
+    agg_daily: list[DailySimPointOut] = []
+    if all_daily and all_daily[0]:
+        for idx in range(len(all_daily[0])):
+            pts = [d[idx] for d in all_daily]
+            agg_daily.append(
+                DailySimPointOut(
+                    day=pts[0].day,
+                    output_units=round(sum(p.output_units for p in pts) / n_rep, 1),
+                    stockout_units=round(sum(p.stockout_units for p in pts) / n_rep, 1),
+                    avg_wip=round(sum(p.avg_wip for p in pts) / n_rep, 1),
+                )
+            )
+
+    pps_hours = 0.0
+    for n in graph.nodes:
+        if n.type == "control":
+            dh = _to_float((n.data or {}).get("dispositionIntervalHours"), 0.0)
+            if dh > 0:
+                pps_hours = dh
+                break
+
+    threshold_hours = 0.0
+    for n in graph.nodes:
+        if n.type == "customer":
+            th = _to_float((n.data or {}).get("leadTimeThresholdHours"), 0.0)
+            if th > 0:
+                threshold_hours = th
+                break
+
+    if threshold_hours > 0 and all_lt_samples:
+        thresh_days = (threshold_hours * 3600.0) / avail_sec
+        otd_pct = (sum(1 for lt in all_lt_samples if lt <= thresh_days) / len(all_lt_samples)) * 100.0
+    else:
+        otd_pct = avg_service
+
+    # 聚合多产品离散仿真 KPI 明细
+    agg_product_metrics: list[ProductSimMetricOut] = []
+    if len(product_names) >= 2:
+        measure_days_cfg = max(1e-6, (config.sim_days - min(config.warmup_days, config.sim_days * 0.8)))
+        for pi, pname in enumerate(product_names):
+            p_lts = agg_prod_lt.get(pi, [])
+            p_tot_comp = agg_prod_comp.get(pi, 0.0) / n_rep
+            p_tp = p_tot_comp / measure_days_cfg
+            p_dem_ev = agg_prod_dem.get(pi, 0)
+            p_ful_ev = agg_prod_ful.get(pi, 0)
+            p_srv = (p_ful_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            if p_lts:
+                p_arr = np.array(p_lts, dtype=float)
+                p_avg_lt = float(np.mean(p_arr))
+                p_p95_lt = float(np.percentile(p_arr, 95))
+                if threshold_hours > 0:
+                    thresh_days = (threshold_hours * 3600.0) / avail_sec
+                    p_otd = (sum(1 for x in p_lts if x <= thresh_days) / len(p_lts)) * 100.0
+                else:
+                    p_otd = p_srv
+            else:
+                p_avg_lt = 0.0
+                p_p95_lt = 0.0
+                p_otd = p_srv
+            agg_product_metrics.append(
+                ProductSimMetricOut(
+                    product_name=pname,
+                    target_daily_demand=round(product_target_demands[pi], 1),
+                    avg_daily_throughput=round(p_tp, 1),
+                    total_completed_units=round(p_tot_comp, 1),
+                    avg_lead_time_days=round(p_avg_lt, 3),
+                    p95_lead_time_days=round(p_p95_lt, 3),
+                    service_level_pct=round(p_srv, 2),
+                    on_time_delivery_pct=round(p_otd, 2),
+                )
+            )
+
+    des_deviations = _detect_des_formula_deviations(
+        agg_procs=agg_procs,
+        avg_tp=avg_tp,
+        static_daily_cap=static_kpis.theoretical_daily_capacity,
+        avg_lt=avg_lt,
+        p95_lt=p95_lt,
+        static_lt=static_kpis.total_lead_time_days,
+    )
+
+    return SimulationResultOut(
+        avg_daily_throughput=round(avg_tp, 1),
+        target_daily_demand=round(demand, 1),
+        service_level_pct=round(avg_service, 2),
+        total_completed_units=round(sum(all_completed) / n_rep, 1),
+        total_scrap_units=round(sum(all_scrap) / n_rep, 1),
+        avg_lead_time_days=round(avg_lt, 3),
+        p50_lead_time_days=round(p50_lt, 3),
+        p95_lead_time_days=round(p95_lt, 3),
+        avg_wip_units=round(avg_wip, 1),
+        max_wip_units=round(max_wip, 1),
+        sim_bottleneck_node_id=bn.node_id if bn else None,
+        sim_bottleneck_label=bn.label if bn else None,
+        sim_bottleneck_util_pct=round(bn.utilization_pct, 2) if bn else 0.0,
+        static_lead_time_days=static_kpis.total_lead_time_days,
+        static_daily_capacity=static_kpis.theoretical_daily_capacity,
+        warmup_days=config.warmup_days,
+        sim_days=config.sim_days,
+        replications=config.replications,
+        daily_working_sec=avail_sec,
+        process_metrics=agg_procs,
+        buffer_metrics=agg_bufs,
+        wip_series=agg_wip_series,
+        replication_summaries=rep_summaries,
+        daily_series=agg_daily,
+        on_time_delivery_pct=round(otd_pct, 2),
+        pps_disposition_hours=round(pps_hours, 2),
+        formula_deviations=des_deviations,
+        product_metrics=agg_product_metrics,
+    )
+
+
+def _detect_des_formula_deviations(
+    agg_procs: list[ProcessSimMetricOut],
+    avg_tp: float,
+    static_daily_cap: float,
+    avg_lt: float,
+    p95_lt: float,
+    static_lt: float,
+) -> list[FormulaDeviationNoticeOut]:
+    """根据 DES 仿真实际观测到的阻塞、长尾波动与换型耗时占比生成实证偏差提示。"""
+    notices: list[FormulaDeviationNoticeOut] = []
+
+    blocked_procs = [p for p in agg_procs if p.blocked_pct >= 12.0]
+    if blocked_procs:
+        worst_b = max(blocked_procs, key=lambda x: x.blocked_pct)
+        cap_gap_pct = (
+            max(0.0, (static_daily_cap - avg_tp) / static_daily_cap * 100.0)
+            if static_daily_cap > 0
+            else 0.0
+        )
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="des_severe_blocking",
+                severity="high" if worst_b.blocked_pct >= 25.0 else "warning",
+                title="DES 实测存在严重下游阻塞传播",
+                estimated_bias_range=f"仿真日均产出 ({avg_tp:.0f} 件) 较静态理论产能 ({static_daily_cap:.0f} 件) 折损约 {cap_gap_pct:.1f}%",
+                trigger_reason=f"工序「{worst_b.label}」实测阻塞占比达 {worst_b.blocked_pct:.1f}%",
+                recommendation="优先扩大下游受阻缓冲容量，或提升下游慢速工位能力以打通流阻。",
+            )
+        )
+
+    lt_diff_pct = (
+        abs(avg_lt - static_lt) / static_lt * 100.0
+        if static_lt > 0 and avg_lt > 0
+        else 0.0
+    )
+    long_tail = avg_lt > 0 and p95_lt >= max(avg_lt * 1.6, avg_lt + 0.5)
+    if long_tail or lt_diff_pct >= 25.0:
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="des_non_steady_state",
+                severity="high" if (long_tail and lt_diff_pct >= 40.0) else "warning",
+                title="DES 实测处于强非稳态或长尾排队波动",
+                estimated_bias_range=f"静态前置期 {static_lt:.2f} 天 vs 仿真均值 {avg_lt:.2f} 天 / P95 {p95_lt:.2f} 天（偏差 {lt_diff_pct:.0f}%）",
+                trigger_reason="P95 前置期显著拉长或静态利特尔法则与动态排队结果偏离 >= 25%",
+                recommendation="对外部客户交期承诺应参考仿真 P95 水平，并排查瓶颈饱和与设备故障拖尾。",
+            )
+        )
+
+    co_procs = [p for p in agg_procs if p.changeover_pct >= 15.0]
+    if co_procs:
+        worst_co = max(co_procs, key=lambda x: x.changeover_pct)
+        notices.append(
+            FormulaDeviationNoticeOut(
+                code="des_high_changeover",
+                severity="warning",
+                title="DES 实测高频换型占用大量有效工时",
+                estimated_bias_range=f"换型工时实占 {worst_co.changeover_pct:.1f}%，批次固定均摊公式低估切换排队损耗",
+                trigger_reason=f"工序「{worst_co.label}」仿真换型时间占比高达 {worst_co.changeover_pct:.1f}%",
+                recommendation="建议优化批量与换型顺序或推进 SMED 快速换模。",
+            )
+        )
+
+    return notices
