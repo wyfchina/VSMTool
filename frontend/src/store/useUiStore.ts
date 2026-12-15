@@ -25,6 +25,17 @@ export interface PromptOptions {
   cancelLabel?: string;
 }
 
+export type UnsavedGuardChoice = 'save' | 'discard' | 'cancel';
+
+export interface UnsavedGuardOptions {
+  actionLabel: string;
+  discardLabel?: string;
+}
+
+interface UnsavedGuardState extends UnsavedGuardOptions {
+  resolve: (choice: UnsavedGuardChoice) => void;
+}
+
 interface ConfirmState extends ConfirmOptions {
   resolve: (confirmed: boolean) => void;
 }
@@ -37,6 +48,7 @@ export interface UiState {
   toasts: ToastItem[];
   confirmModal: ConfirmState | null;
   promptModal: PromptState | null;
+  unsavedGuardModal: UnsavedGuardState | null;
   diagnosticsOpen: boolean;
   shortcutsHelpOpen: boolean;
 
@@ -46,6 +58,8 @@ export interface UiState {
   resolveConfirm: (confirmed: boolean) => void;
   openPrompt: (options: PromptOptions) => Promise<string | null>;
   resolvePrompt: (value: string | null) => void;
+  openUnsavedGuard: (options: UnsavedGuardOptions) => Promise<UnsavedGuardChoice>;
+  resolveUnsavedGuard: (choice: UnsavedGuardChoice) => void;
   setDiagnosticsOpen: (open: boolean) => void;
   toggleDiagnostics: () => void;
   setShortcutsHelpOpen: (open: boolean) => void;
@@ -57,6 +71,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   toasts: [],
   confirmModal: null,
   promptModal: null,
+  unsavedGuardModal: null,
   diagnosticsOpen: false,
   shortcutsHelpOpen: false,
 
@@ -98,6 +113,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     const cur = get().promptModal;
     set({ promptModal: null });
     cur?.resolve(value);
+  },
+
+  openUnsavedGuard: (options) =>
+    new Promise<UnsavedGuardChoice>((resolve) => {
+      const prev = get().unsavedGuardModal;
+      if (prev) prev.resolve('cancel');
+      set({ unsavedGuardModal: { ...options, resolve } });
+    }),
+
+  resolveUnsavedGuard: (choice) => {
+    const cur = get().unsavedGuardModal;
+    set({ unsavedGuardModal: null });
+    cur?.resolve(choice);
   },
 
   setDiagnosticsOpen: (open) => set({ diagnosticsOpen: open }),

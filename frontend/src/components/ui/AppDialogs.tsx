@@ -19,6 +19,8 @@ export function AppDialogs() {
   const resolveConfirm = useUiStore((s) => s.resolveConfirm);
   const promptModal = useUiStore((s) => s.promptModal);
   const resolvePrompt = useUiStore((s) => s.resolvePrompt);
+  const unsavedGuardModal = useUiStore((s) => s.unsavedGuardModal);
+  const resolveUnsavedGuard = useUiStore((s) => s.resolveUnsavedGuard);
   const shortcutsHelpOpen = useUiStore((s) => s.shortcutsHelpOpen);
   const setShortcutsHelpOpen = useUiStore((s) => s.setShortcutsHelpOpen);
 
@@ -67,6 +69,55 @@ export function AppDialogs() {
                   onClick={() => resolveConfirm(true)}
                 >
                   {confirmModal?.confirmLabel ?? '确认'}
+                </button>
+              </AlertDialog.Action>
+            </div>
+          </AlertDialog.Content>
+        </AlertDialog.Portal>
+      </AlertDialog.Root>
+
+      {/* 未保存修改三选一守卫弹窗 */}
+      <AlertDialog.Root
+        open={Boolean(unsavedGuardModal)}
+        onOpenChange={(open) => {
+          if (!open && unsavedGuardModal) resolveUnsavedGuard('cancel');
+        }}
+      >
+        <AlertDialog.Portal>
+          <AlertDialog.Overlay className="rdx-overlay" />
+          <AlertDialog.Content className="rdx-dialog">
+            <div className="rdx-dialog-head">
+              <AlertDialog.Title className="rdx-dialog-title">
+                当前方案有未保存的修改
+              </AlertDialog.Title>
+            </div>
+            <AlertDialog.Description className="rdx-dialog-body">
+              即将执行「{unsavedGuardModal?.actionLabel}」。请选择是否先保存画布上的未保存修改：
+            </AlertDialog.Description>
+            <div className="rdx-dialog-foot">
+              <AlertDialog.Cancel asChild>
+                <button
+                  type="button"
+                  className="rdx-btn-secondary"
+                  onClick={() => resolveUnsavedGuard('cancel')}
+                >
+                  取消
+                </button>
+              </AlertDialog.Cancel>
+              <button
+                type="button"
+                className="rdx-btn-secondary"
+                onClick={() => resolveUnsavedGuard('discard')}
+              >
+                {unsavedGuardModal?.discardLabel ?? '放弃修改并继续'}
+              </button>
+              <AlertDialog.Action asChild>
+                <button
+                  type="button"
+                  className="rdx-btn-primary"
+                  onClick={() => resolveUnsavedGuard('save')}
+                >
+                  保存并继续
                 </button>
               </AlertDialog.Action>
             </div>

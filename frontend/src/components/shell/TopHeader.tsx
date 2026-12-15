@@ -63,8 +63,22 @@ export function TopHeader({
 
   const openConfirm = useUiStore((s) => s.openConfirm);
   const openPrompt = useUiStore((s) => s.openPrompt);
+  const openUnsavedGuard = useUiStore((s) => s.openUnsavedGuard);
 
   const currentProject = projects.find((p) => p.id === currentProjectId);
+
+  const handleSelectAlt = async (altId: string) => {
+    if (!currentAlternative || altId === currentAlternative.id) return;
+    if (dirty) {
+      const choice = await openUnsavedGuard({ actionLabel: '切换方案' });
+      if (choice === 'cancel') return;
+      if (choice === 'save') {
+        await saveCurrentAlternative();
+        if (useVsmStore.getState().dirty) return;
+      }
+    }
+    await selectAlternative(altId);
+  };
 
   const handleCloneAlt = async () => {
     if (!currentAlternative) return;
@@ -128,7 +142,7 @@ export function TopHeader({
                     <DropdownMenu.Item
                       key={alt.id}
                       className="rdx-menu-item"
-                      onSelect={() => void selectAlternative(alt.id)}
+                      onSelect={() => void handleSelectAlt(alt.id)}
                     >
                       {alt.is_main ? (
                         <Star size={14} color="#2563eb" fill="#2563eb" />

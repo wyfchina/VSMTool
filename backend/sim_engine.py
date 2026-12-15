@@ -1230,7 +1230,7 @@ def _run_single_replication(
         m.current_item = item
         m.is_foreign_work = item.is_foreign
         if item.is_foreign:
-            co_dur = item.foreign_co_sec if (m.last_product_idx is not None and m.last_product_idx != -1) else 0.0
+            co_dur = item.foreign_co_sec if (not m.last_was_foreign) else 0.0
             need_co = co_dur > 0
         else:
             co_dur = _lookup_changeover_sec(p, m.last_product_idx, item.product_idx, p_keys)
@@ -1254,8 +1254,9 @@ def _run_single_replication(
         m.epoch += 1
         if m.current_item is not None:
             m.is_foreign_work = m.current_item.is_foreign
-            m.last_product_idx = -1 if m.current_item.is_foreign else m.current_item.product_idx
-        m.units_since_co += 1
+            if not m.current_item.is_foreign:
+                m.last_product_idx = m.current_item.product_idx
+                m.units_since_co += 1
         if m.current_item is not None and m.current_item.is_foreign:
             base_ct = max(0.5, m.current_item.foreign_ct_sec)
         else:

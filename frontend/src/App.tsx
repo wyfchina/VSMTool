@@ -29,11 +29,13 @@ export function App() {
   const projects = useVsmStore((s) => s.projects);
   const loading = useVsmStore((s) => s.loading);
   const currentAlternative = useVsmStore((s) => s.currentAlternative);
+  const dirty = useVsmStore((s) => s.dirty);
   const saveCurrentAlternative = useVsmStore((s) => s.saveCurrentAlternative);
   const importGraphJson = useVsmStore((s) => s.importGraphJson);
   const importExcelFile = useVsmStore((s) => s.importExcelFile);
 
   const pushToast = useUiStore((s) => s.pushToast);
+  const openUnsavedGuard = useUiStore((s) => s.openUnsavedGuard);
   const toggleDiagnostics = useUiStore((s) => s.toggleDiagnostics);
   const setDiagnosticsOpen = useUiStore((s) => s.setDiagnosticsOpen);
   const setShortcutsHelpOpen = useUiStore((s) => s.setShortcutsHelpOpen);
@@ -85,19 +87,39 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [currentAlternative, saveCurrentAlternative, toggleDiagnostics, setDiagnosticsOpen, setShortcutsHelpOpen]);
 
+  useEffect(() => {
+    if (!dirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
+
   const handleJsonUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
       try {
         const parsed = JSON.parse(String(reader.result));
+        if (!(parsed.graph && Array.isArray(parsed.graph.nodes)) && !Array.isArray(parsed.nodes)) {
+          pushToast('JSON 格式不正确：需要包含 graph.nodes 或 nodes 字段。', 'error');
+          return;
+        }
+        if (useVsmStore.getState().dirty) {
+          const choice = await openUnsavedGuard({ actionLabel: '导入方案 JSON' });
+          if (choice === 'cancel') return;
+          if (choice === 'save') {
+            await saveCurrentAlternative();
+            if (useVsmStore.getState().dirty) return;
+          }
+        }
         if (parsed.graph && Array.isArray(parsed.graph.nodes)) {
           importGraphJson(parsed);
-        } else if (Array.isArray(parsed.nodes)) {
-          importGraphJson({ graph: parsed });
         } else {
-          pushToast('JSON 格式不正确：需要包含 graph.nodes 或 nodes 字段。', 'error');
+          importGraphJson({ graph: parsed });
         }
       } catch {
         pushToast('无法解析 JSON 文件。', 'error');

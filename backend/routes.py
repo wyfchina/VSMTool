@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Response, UploadFile
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -87,16 +89,24 @@ def _to_alt_out(alt: Alternative) -> AlternativeOut:
 
 
 def _parse_shift_calendar(cal: ShiftCalendar) -> ShiftCalendarOut:
-    raw = json.loads(cal.shifts_json or "{}")
-    if isinstance(raw, list):
+    try:
+        raw = json.loads(cal.shifts_json or "{}")
+        if isinstance(raw, list):
+            workdays = 5
+            active_days = [1, 2, 3, 4, 5]
+            shifts_raw = raw
+        elif isinstance(raw, dict):
+            workdays = int(raw.get("workdays_per_week", 5))
+            active_days = raw.get("active_days") or list(range(1, min(7, max(1, workdays)) + 1))
+            shifts_raw = raw.get("shifts", [])
+        else:
+            raise ValueError("班次日历格式无效")
+        windows = [ShiftWindow.model_validate(s) for s in shifts_raw]
+    except Exception:
         workdays = 5
         active_days = [1, 2, 3, 4, 5]
-        shifts_raw = raw
-    else:
-        workdays = int(raw.get("workdays_per_week", 5))
-        active_days = raw.get("active_days") or list(range(1, min(7, max(1, workdays)) + 1))
-        shifts_raw = raw.get("shifts", [])
-    windows = [ShiftWindow.model_validate(s) for s in shifts_raw]
+        windows = [ShiftWindow(start_hour=8.0, end_hour=16.0, pause_minutes=0.0)]
+
     daily_sec = sum(
         max(0.0, (w.end_hour - w.start_hour) * 3600.0 - float(w.pause_minutes) * 60.0)
         for w in windows
@@ -402,113 +412,215 @@ def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
     )
 
 
+def _parse_positive_float(raw: Any, default: float, label: str) -> float:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"{label} 必须为有效数值") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise HTTPException(status_code=400, detail=f"{label} 必须大于 0")
+    return val
+
+
+def _validate_shift_json(raw_str: Any, cal_name: str) -> str:
+    text = "{}" if raw_str is None else str(raw_str)
+    try:
+        raw = json.loads(text)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」不是合法 JSON") from exc
+
+    if isinstance(raw, list):
+        shifts_raw = raw
+    elif isinstance(raw, dict):
+        shifts_raw = raw.get("shifts", [])
+    else:
+        raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」格式不正确")
+
+    if not isinstance(shifts_raw, list):
+        raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」缺少 shifts 列表")
+    for s in shifts_raw:
+        try:
+            win = ShiftWindow.model_validate(s)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」时段校验失败：{exc}") from exc
+        if win.end_hour <= win.start_hour:
+            raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」结束时间必须大于开始时间")
+    return text
+
+
 @router.post("/projects/import", response_model=ProjectOut, status_code=201)
 def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(get_db)) -> ProjectOut:
     # 支持完整 .vsmproj.json 打包格式，也兼容单方案 .vsm.json 格式
     if isinstance(payload.get("project"), dict) and isinstance(payload.get("alternatives"), list):
         p_meta = payload["project"]
-        alts_raw = payload["alternatives"]
+        alts_raw = [a for a in payload["alternatives"] if isinstance(a, dict)]
         if not alts_raw:
             raise HTTPException(status_code=400, detail="导入的项目文件缺少方案数据")
 
-        new_proj = Project(
-            name=str(p_meta.get("name") or "导入项目").strip()[:200] or "导入项目",
-            description=str(p_meta.get("description") or ""),
-            customer_demand_per_day=float(p_meta.get("customer_demand_per_day") or 400.0),
-            available_time_sec_per_day=float(p_meta.get("available_time_sec_per_day") or 28800.0),
+        proj_demand = _parse_positive_float(
+            p_meta.get("customer_demand_per_day"), 400.0, "项目日客户需求"
         )
-        db.add(new_proj)
-        db.flush()
+        proj_avail = _parse_positive_float(
+            p_meta.get("available_time_sec_per_day"), 28800.0, "项目日有效工时"
+        )
 
-        cal_id_map: dict[str, str] = {}
+        validated_cals: list[tuple[str | None, str, str]] = []
         for cal in payload.get("shift_calendars") or []:
             if not isinstance(cal, dict):
                 continue
-            new_cal = ShiftCalendar(
-                project_id=new_proj.id,
-                name=str(cal.get("name") or "默认班次"),
-                shifts_json=str(cal.get("shifts_json") or "{}"),
-            )
-            db.add(new_cal)
-            db.flush()
-            if cal.get("id"):
-                cal_id_map[str(cal["id"])] = new_cal.id
+            cname = str(cal.get("name") or "默认班次").strip() or "默认班次"
+            shifts_text = _validate_shift_json(cal.get("shifts_json"), cname)
+            old_id = str(cal["id"]) if cal.get("id") else None
+            validated_cals.append((old_id, cname, shifts_text))
 
+        validated_prods: list[tuple[str, str, float, float]] = []
         for prod in payload.get("products") or []:
             if not isinstance(prod, dict) or not prod.get("name"):
                 continue
-            db.add(
-                Product(
-                    project_id=new_proj.id,
-                    name=str(prod["name"]),
-                    sku_code=str(prod.get("sku_code") or ""),
-                    daily_demand=float(prod.get("daily_demand") or 100.0),
-                    mix_ratio=float(prod.get("mix_ratio") or 1.0),
-                )
+            p_dem = _parse_positive_float(prod.get("daily_demand"), 100.0, f"产品「{prod['name']}」日需求")
+            p_mix = _parse_positive_float(prod.get("mix_ratio"), 1.0, f"产品「{prod['name']}」占比")
+            if p_mix > 1.0:
+                raise HTTPException(status_code=400, detail=f"产品「{prod['name']}」占比不能超过 1.0")
+            validated_prods.append(
+                (str(prod["name"]), str(prod.get("sku_code") or ""), p_dem, p_mix)
             )
 
+        # 确保仅有一个主基线方案
+        raw_mains = [bool(a.get("is_main", False)) for a in alts_raw]
+        main_idx = raw_mains.index(True) if any(raw_mains) else 0
+
+        validated_alts: list[dict[str, Any]] = []
         for idx, alt_raw in enumerate(alts_raw):
-            if not isinstance(alt_raw, dict):
-                continue
             graph_obj = alt_raw.get("graph") if isinstance(alt_raw.get("graph"), dict) else {"nodes": [], "edges": []}
-            validated_graph = VsmGraph.model_validate(graph_obj).model_dump()
-            new_alt = Alternative(
-                project_id=new_proj.id,
-                name=str(alt_raw.get("name") or f"方案 {idx + 1}"),
-                description=str(alt_raw.get("description") or ""),
-                is_main=bool(alt_raw.get("is_main", idx == 0)),
-                sort_index=int(alt_raw.get("sort_index", idx)),
-                customer_demand_per_day=float(
-                    alt_raw.get("customer_demand_per_day") or new_proj.customer_demand_per_day
-                ),
-                available_time_sec_per_day=float(
-                    alt_raw.get("available_time_sec_per_day") or new_proj.available_time_sec_per_day
-                ),
-                graph_json=_remap_graph_cal_ids(validated_graph, cal_id_map),
+            try:
+                validated_graph = VsmGraph.model_validate(graph_obj).model_dump()
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail=f"方案 {idx + 1} 图谱数据无效：{exc}") from exc
+            alt_demand = _parse_positive_float(
+                alt_raw.get("customer_demand_per_day"), proj_demand, f"方案 {idx + 1} 日客户需求"
             )
-            db.add(new_alt)
+            alt_avail = _parse_positive_float(
+                alt_raw.get("available_time_sec_per_day"), proj_avail, f"方案 {idx + 1} 日有效工时"
+            )
+            try:
+                sort_idx = int(alt_raw.get("sort_index", idx))
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail=f"方案 {idx + 1} sort_index 无效") from exc
+
+            validated_alts.append(
+                {
+                    "name": str(alt_raw.get("name") or f"方案 {idx + 1}"),
+                    "description": str(alt_raw.get("description") or ""),
+                    "is_main": idx == main_idx,
+                    "sort_index": sort_idx,
+                    "customer_demand_per_day": alt_demand,
+                    "available_time_sec_per_day": alt_avail,
+                    "graph": validated_graph,
+                    "vsm4_model": alt_raw.get("vsm4_model"),
+                    "vsm4_digital_score": alt_raw.get("vsm4_digital_score"),
+                }
+            )
+
+        try:
+            new_proj = Project(
+                name=str(p_meta.get("name") or "导入项目").strip()[:200] or "导入项目",
+                description=str(p_meta.get("description") or ""),
+                customer_demand_per_day=proj_demand,
+                available_time_sec_per_day=proj_avail,
+            )
+            db.add(new_proj)
             db.flush()
 
-            if isinstance(alt_raw.get("vsm4_model"), dict):
+            cal_id_map: dict[str, str] = {}
+            for old_id, cname, shifts_text in validated_cals:
+                new_cal = ShiftCalendar(
+                    project_id=new_proj.id,
+                    name=cname,
+                    shifts_json=shifts_text,
+                )
+                db.add(new_cal)
+                db.flush()
+                if old_id:
+                    cal_id_map[old_id] = new_cal.id
+
+            for pname, sku, pdem, pmix in validated_prods:
                 db.add(
-                    InformationFlowModel(
-                        alternative_id=new_alt.id,
-                        model_json=json.dumps(alt_raw["vsm4_model"], ensure_ascii=False),
-                        digital_score=float(alt_raw.get("vsm4_digital_score") or 0.0),
+                    Product(
+                        project_id=new_proj.id,
+                        name=pname,
+                        sku_code=sku,
+                        daily_demand=pdem,
+                        mix_ratio=pmix,
                     )
                 )
 
-        db.commit()
-        if not payload.get("shift_calendars"):
+            for alt_item in validated_alts:
+                new_alt = Alternative(
+                    project_id=new_proj.id,
+                    name=alt_item["name"],
+                    description=alt_item["description"],
+                    is_main=alt_item["is_main"],
+                    sort_index=alt_item["sort_index"],
+                    customer_demand_per_day=alt_item["customer_demand_per_day"],
+                    available_time_sec_per_day=alt_item["available_time_sec_per_day"],
+                    graph_json=_remap_graph_cal_ids(alt_item["graph"], cal_id_map),
+                )
+                db.add(new_alt)
+                db.flush()
+
+                if isinstance(alt_item["vsm4_model"], dict):
+                    db.add(
+                        InformationFlowModel(
+                            alternative_id=new_alt.id,
+                            model_json=json.dumps(alt_item["vsm4_model"], ensure_ascii=False),
+                            digital_score=float(alt_item["vsm4_digital_score"] or 0.0),
+                        )
+                    )
+
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        if not validated_cals:
             ensure_default_shift_calendars(db, new_proj.id)
         return _to_project_out(_get_project_or_404(db, new_proj.id))
 
     if isinstance(payload.get("graph"), dict) or isinstance(payload.get("nodes"), list):
         graph_obj = payload["graph"] if isinstance(payload.get("graph"), dict) else payload
-        validated_graph = VsmGraph.model_validate(graph_obj)
-        demand = float(payload.get("customer_demand_per_day") or 400.0)
-        avail = float(payload.get("available_time_sec_per_day") or 28800.0)
-        new_proj = Project(
-            name=str(payload.get("name") or "导入单方案项目").strip()[:200] or "导入单方案项目",
-            description=str(payload.get("description") or "由单方案 JSON 导入"),
-            customer_demand_per_day=demand,
-            available_time_sec_per_day=avail,
-        )
-        db.add(new_proj)
-        db.flush()
-        db.add(
-            Alternative(
-                project_id=new_proj.id,
-                name=str(payload.get("name") or "现状图（As-Is）"),
-                description=str(payload.get("description") or ""),
-                is_main=True,
-                sort_index=0,
+        try:
+            validated_graph = VsmGraph.model_validate(graph_obj)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"图谱数据无效：{exc}") from exc
+        demand = _parse_positive_float(payload.get("customer_demand_per_day"), 400.0, "日客户需求")
+        avail = _parse_positive_float(payload.get("available_time_sec_per_day"), 28800.0, "日有效工时")
+        try:
+            new_proj = Project(
+                name=str(payload.get("name") or "导入单方案项目").strip()[:200] or "导入单方案项目",
+                description=str(payload.get("description") or "由单方案 JSON 导入"),
                 customer_demand_per_day=demand,
                 available_time_sec_per_day=avail,
-                graph_json=validated_graph.model_dump_json(),
             )
-        )
-        db.commit()
+            db.add(new_proj)
+            db.flush()
+            db.add(
+                Alternative(
+                    project_id=new_proj.id,
+                    name=str(payload.get("name") or "现状图（As-Is）"),
+                    description=str(payload.get("description") or ""),
+                    is_main=True,
+                    sort_index=0,
+                    customer_demand_per_day=demand,
+                    available_time_sec_per_day=avail,
+                    graph_json=validated_graph.model_dump_json(),
+                )
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
         ensure_default_shift_calendars(db, new_proj.id)
         return _to_project_out(_get_project_or_404(db, new_proj.id))
 

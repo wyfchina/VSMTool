@@ -138,8 +138,12 @@ def _order_material_nodes(graph: VsmGraph) -> list[VsmNode]:
     return [node_map[nid] for nid in ordered_ids]
 
 
-def _compute_bom_multipliers(graph: VsmGraph, ordered_nodes: list[VsmNode]) -> dict[str, float]:
-    """沿物料流逆向传播工序 BOM 消耗配比（连线显式 bomMultiplier 优先于下游节点默认倍率）。"""
+def _compute_bom_multipliers(
+    graph: VsmGraph,
+    ordered_nodes: list[VsmNode],
+    products: list[ProductOut] | None = None,
+) -> dict[str, float]:
+    """沿物料流逆向传播工序 BOM 消耗配比与下游良率放大系数（连线显式 bomMultiplier 优先于下游节点默认倍率）。"""
     ordered_ids = [n.id for n in ordered_nodes]
     id_set = set(ordered_ids)
     out_edges: dict[str, list[tuple[str, float | None]]] = defaultdict(list)
@@ -170,18 +174,23 @@ def _compute_bom_multipliers(graph: VsmGraph, ordered_nodes: list[VsmNode]) -> d
             continue
         total_req = 0.0
         for target_id, edge_bom in succs:
+            t_node = node_map[target_id]
             if edge_bom is not None:
                 bom = edge_bom
             else:
-                t_node = node_map[target_id]
                 if t_node.type == "assembly_process":
                     bom = max(0.1, _to_float((t_node.data or {}).get("bomMultiplier"), 2.0))
                 elif t_node.type == "process":
                     bom = max(0.1, _to_float((t_node.data or {}).get("bomMultiplier"), 1.0))
                 else:
                     bom = 1.0
+            # 下游良率损失向上游传导：下游产出 1 件合格品需要上游供应 1 / yield 件
+            t_yld = 1.0
+            if t_node.type in {"process", "assembly_process"}:
+                _, t_yld_pct, _ = _resolve_process_product_entries(t_node.data or {}, products)
+                t_yld = max(0.01, min(1.0, t_yld_pct / 100.0))
             # 分叉后继代表按产品或按策略分流（并非同一成品同时消耗多条支路），取下游消耗倍率最大值
-            total_req = max(total_req, mult[target_id] * bom)
+            total_req = max(total_req, (mult[target_id] * bom) / t_yld)
         mult[nid] = max(0.1, total_req)
     return mult
 
@@ -712,7 +721,7 @@ def calculate_vsm_kpis(
 
     ordered_nodes = _order_material_nodes(graph)
     node_map = {n.id: n for n in graph.nodes}
-    bom_mults = _compute_bom_multipliers(graph, ordered_nodes)
+    bom_mults = _compute_bom_multipliers(graph, ordered_nodes, products=products)
     catalog = _build_product_catalog(ordered_nodes, demand, products)
     node_prod_demands, accepted_by_node, explicit_by_node = _propagate_product_demands(
         graph=graph,
@@ -857,14 +866,15 @@ def calculate_vsm_kpis(
                 pool_allocations[assigned_pool_id].append((label, portion))
             else:
                 total_operators += operators
-            node_raw_sec_map[node.id] = net_process_sec
+            va_sec = ct
+            node_raw_sec_map[node.id] = va_sec
             node_segment_map[node.id] = TimelineSegmentOut(
                 id=node.id,
                 label=label,
                 kind="va" if is_va else "nva",
                 node_type=node.type,
-                duration_sec=round(net_process_sec, 2),
-                duration_days=round(net_process_sec / avail_sec, 5),
+                duration_sec=round(va_sec, 2),
+                duration_days=round(va_sec / avail_sec, 5),
                 quantity=None,
             )
 
@@ -890,7 +900,7 @@ def calculate_vsm_kpis(
                     epei_days=round(epei_days, 3),
                     is_value_adding=is_va,
                     node_takt_time_sec=round(node_takt, 2),
-                    bom_multiplier=round(node_mult, 2),
+                    bom_multiplier=round(node_mult, 3),
                     process_kind=node.type,
                     product_ct_breakdown=prod_ct_breakdown,
                     data_source=node_ds,
@@ -900,6 +910,7 @@ def calculate_vsm_kpis(
                     foreign_load_pct=round(foreign_load_pct, 2),
                     foreign_equiv_sec_per_unit=round(foreign_equiv_sec, 2),
                     foreign_occupied_min_per_day=round(foreign_sec / 60.0, 1),
+                    va_time_sec=round(va_sec, 2),
                 )
             )
 
@@ -1426,21 +1437,20 @@ def _build_product_timelines(
                         if matched_row is not None
                         else base_ct
                     )
-                    machines = max(1, _to_int(data.get("machines"), 1))
-                    net_sec = ct / machines
+                    va_sec = ct
                     is_va = bool(data.get("isValueAdding", True))
                     if is_va:
-                        p_va += net_sec
+                        p_va += va_sec
                     else:
-                        p_nva += net_sec
+                        p_nva += va_sec
                     segs.append(
                         TimelineSegmentOut(
                             id=node.id,
                             label=label,
                             kind="va" if is_va else "nva",
                             node_type=node.type,
-                            duration_sec=round(net_sec, 2),
-                            duration_days=round(net_sec / avail_sec, 5),
+                            duration_sec=round(va_sec, 2),
+                            duration_days=round(va_sec / avail_sec, 5),
                             quantity=None,
                         )
                     )

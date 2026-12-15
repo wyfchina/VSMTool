@@ -889,3 +889,29 @@
   background: var(--color-canvas);
   color: var(--color-text);
 }
+
+/* 参数透明度：暂不参与计算的字段弱化与徽章 (#21) */
+.field-record-only > span:first-child,
+.field-check.field-record-only > span {
+  color: var(--color-text-subtle);
+}
+
+.field-record-only input:not([type='checkbox']),
+.field-record-only select {
+  background: var(--color-surface-subtle);
+  color: var(--color-text-muted);
+}
+
+.record-only-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: var(--radius-full);
+  background: var(--color-canvas);
+  border: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+  vertical-align: middle;
+}

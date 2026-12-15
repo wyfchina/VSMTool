@@ -21,18 +21,30 @@ import type {
 import { FLOW_STYLE_META } from './edges/VsmEdge';
 import { SetupMatrixModal } from './SetupMatrixModal';
 
+const RECORD_ONLY_TITLE = '该字段仅作台账记录保存，暂不参与静态 KPI、离散仿真或韧性计算';
+
+function RecordOnlyTag() {
+  return (
+    <span className="record-only-tag" title={RECORD_ONLY_TITLE}>
+      仅记录
+    </span>
+  );
+}
+
 function NumField({
   label,
   value,
   onChange,
   step = 'any',
   min = 0,
+  recordOnly = false,
 }: {
   label: string;
   value: number | undefined;
   onChange: (v: number) => void;
   step?: number | 'any';
   min?: number;
+  recordOnly?: boolean;
 }) {
   const [draft, setDraft] = useState<string>(String(value ?? 0));
   const [focused, setFocused] = useState(false);
@@ -47,8 +59,14 @@ function NumField({
     typeof step === 'number' && min > 0 && step > 1 && min % step !== 0 ? 'any' : step;
 
   return (
-    <label className="field-row">
-      <span>{label}</span>
+    <label
+      className={`field-row ${recordOnly ? 'field-record-only' : ''}`}
+      title={recordOnly ? RECORD_ONLY_TITLE : undefined}
+    >
+      <span>
+        {label}
+        {recordOnly && <RecordOnlyTag />}
+      </span>
       <input
         type="number"
         className="text-input"
@@ -116,8 +134,16 @@ export function InspectorPanel() {
     onChange: (v: number) => void,
     step: number | 'any' = 1,
     min = 0,
+    recordOnly = false,
   ) => (
-    <NumField label={label} value={value} onChange={onChange} step={step} min={min} />
+    <NumField
+      label={label}
+      value={value}
+      onChange={onChange}
+      step={step}
+      min={min}
+      recordOnly={recordOnly}
+    />
   );
 
   const project = projects.find((p) => p.id === currentProjectId);
@@ -525,6 +551,7 @@ export function InspectorPanel() {
                 (v) => updateNodeData(selectedNode.id, { transferQuantity: Math.max(1, v) }),
                 1,
                 1,
+                true,
               )}
               {numInput(
                 'BOM 上游消耗倍率 (如 2:1)',
@@ -550,8 +577,11 @@ export function InspectorPanel() {
                 1,
                 1,
               )}
-              <label className="field-row">
-                <span>可用率基准</span>
+              <label className="field-row field-record-only" title={RECORD_ONLY_TITLE}>
+                <span>
+                  可用率基准
+                  <RecordOnlyTag />
+                </span>
                 <select
                   className="select-input"
                   value={d.availabilityBasis ?? 'processing_time'}
@@ -788,14 +818,23 @@ export function InspectorPanel() {
                   onChange={(e) => updateNodeData(selectedNode.id, { productName: e.target.value })}
                 />
               </label>
-              {numInput('包装批量 (件)', d.packagingSize ?? d.batchSize ?? 500, (v) =>
-                updateNodeData(selectedNode.id, { packagingSize: Math.max(1, v) }),
+              {numInput(
+                '包装批量 (件)',
+                d.packagingSize ?? d.batchSize ?? 500,
+                (v) => updateNodeData(selectedNode.id, { packagingSize: Math.max(1, v) }),
+                1,
+                0,
+                true,
               )}
-              {numInput('补货时间 (秒)', d.restockingTimeSec ?? 3600, (v) =>
-                updateNodeData(selectedNode.id, { restockingTimeSec: Math.max(0, v) }),
+              {numInput(
+                '补货时间 (秒)',
+                d.restockingTimeSec ?? 3600,
+                (v) => updateNodeData(selectedNode.id, { restockingTimeSec: Math.max(0, v) }),
                 60,
+                0,
+                true,
               )}
-              <label className="field-check">
+              <label className="field-check field-record-only" title={RECORD_ONLY_TITLE}>
                 <input
                   type="checkbox"
                   checked={Boolean(d.restockingTimePerOrder)}
@@ -803,7 +842,10 @@ export function InspectorPanel() {
                     updateNodeData(selectedNode.id, { restockingTimePerOrder: e.target.checked })
                   }
                 />
-                <span>按订单计算的补货时间</span>
+                <span>
+                  按订单计算的补货时间
+                  <RecordOnlyTag />
+                </span>
               </label>
               {numInput('送货频次 (天/次)', d.deliveryFrequencyDays, (v) =>
                 updateNodeData(selectedNode.id, { deliveryFrequencyDays: Math.max(0.1, v) }),
@@ -812,8 +854,13 @@ export function InspectorPanel() {
               {numInput('送货批量 (件)', d.batchSize, (v) =>
                 updateNodeData(selectedNode.id, { batchSize: Math.max(1, v) }),
               )}
-              {numInput('准交率 (%)', d.reliabilityPct, (v) =>
-                updateNodeData(selectedNode.id, { reliabilityPct: Math.min(100, Math.max(0, v)) }),
+              {numInput(
+                '准交率 (%)',
+                d.reliabilityPct,
+                (v) => updateNodeData(selectedNode.id, { reliabilityPct: Math.min(100, Math.max(0, v)) }),
+                1,
+                0,
+                true,
               )}
               {shiftCalendarSelect(selectedNode.id, d.shiftCalendarId)}
             </>
@@ -848,11 +895,21 @@ export function InspectorPanel() {
                   当前画布有多个客户节点，方案总日需求将自动汇总全部客户节点。
                 </div>
               )}
-              {numInput('客户包装批量 (件)', d.packSize, (v) =>
-                updateNodeData(selectedNode.id, { packSize: Math.max(1, v) }),
+              {numInput(
+                '客户包装批量 (件)',
+                d.packSize,
+                (v) => updateNodeData(selectedNode.id, { packSize: Math.max(1, v) }),
+                1,
+                0,
+                true,
               )}
-              {numInput('客户班次数', d.shiftCount, (v) =>
-                updateNodeData(selectedNode.id, { shiftCount: Math.max(1, Math.round(v)) }),
+              {numInput(
+                '客户班次数',
+                d.shiftCount,
+                (v) => updateNodeData(selectedNode.id, { shiftCount: Math.max(1, Math.round(v)) }),
+                1,
+                0,
+                true,
               )}
               {numInput('订单交付超时阈值 (小时, 0=不启用)', d.leadTimeThresholdHours ?? 0, (v) =>
                 updateNodeData(selectedNode.id, { leadTimeThresholdHours: Math.max(0, v) }),
@@ -907,9 +964,13 @@ export function InspectorPanel() {
                 }),
                 5,
               )}
-              {numInput('回程时间 (分钟)', d.wayBackTimeMin ?? 30, (v) =>
-                updateNodeData(selectedNode.id, { wayBackTimeMin: Math.max(0, v) }),
+              {numInput(
+                '回程时间 (分钟)',
+                d.wayBackTimeMin ?? 30,
+                (v) => updateNodeData(selectedNode.id, { wayBackTimeMin: Math.max(0, v) }),
                 5,
+                0,
+                true,
               )}
               {numInput(
                 '运输设备数量 (辆)',
@@ -920,6 +981,7 @@ export function InspectorPanel() {
                   }),
                 1,
                 1,
+                true,
               )}
               {numInput(
                 '每次运输载具容量 (个)',
@@ -927,8 +989,9 @@ export function InspectorPanel() {
                 (v) => updateNodeData(selectedNode.id, { vehicleCapacity: Math.max(1, v) }),
                 1,
                 1,
+                true,
               )}
-              <label className="field-check">
+              <label className="field-check field-record-only" title={RECORD_ONLY_TITLE}>
                 <input
                   type="checkbox"
                   checked={d.useLoadingTimeout !== false}
@@ -936,11 +999,19 @@ export function InspectorPanel() {
                     updateNodeData(selectedNode.id, { useLoadingTimeout: e.target.checked })
                   }
                 />
-                <span>使用装载超时</span>
+                <span>
+                  使用装载超时
+                  <RecordOnlyTag />
+                </span>
               </label>
               {d.useLoadingTimeout !== false &&
-                numInput('首次装载后超时 (分钟)', d.loadingTimeoutMin ?? 0, (v) =>
-                  updateNodeData(selectedNode.id, { loadingTimeoutMin: Math.max(0, v) }),
+                numInput(
+                  '首次装载后超时 (分钟)',
+                  d.loadingTimeoutMin ?? 0,
+                  (v) => updateNodeData(selectedNode.id, { loadingTimeoutMin: Math.max(0, v) }),
+                  1,
+                  0,
+                  true,
                 )}
               {numInput(
                 '出发所需最少载具数 (-1 不起作用)',
@@ -948,6 +1019,7 @@ export function InspectorPanel() {
                 (v) => updateNodeData(selectedNode.id, { minCarriersForDeparture: Math.round(v) }),
                 1,
                 -1,
+                true,
               )}
               {exitStrategySelect(selectedNode.id, d.exitStrategy)}
               {shiftCalendarSelect(selectedNode.id, d.shiftCalendarId)}

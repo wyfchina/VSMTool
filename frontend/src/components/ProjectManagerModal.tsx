@@ -71,7 +71,9 @@ export function ProjectManagerModal({ open, onClose }: Props) {
   const importProjectJson = useVsmStore((s) => s.importProjectJson);
   const createSimvsmExampleProject = useVsmStore((s) => s.createSimvsmExampleProject);
   const createMultiproductBranchProject = useVsmStore((s) => s.createMultiproductBranchProject);
+  const saveCurrentAlternative = useVsmStore((s) => s.saveCurrentAlternative);
   const openConfirm = useUiStore((s) => s.openConfirm);
+  const openUnsavedGuard = useUiStore((s) => s.openUnsavedGuard);
   const pushToast = useUiStore((s) => s.pushToast);
 
   const [sortField, setSortField] = useState<SortField>('updated_at');
@@ -179,13 +181,12 @@ export function ProjectManagerModal({ open, onClose }: Props) {
       return;
     }
     if (dirty) {
-      const ok = await openConfirm({
-        title: '切换项目',
-        description: '当前画布有未保存的改动，切换项目将丢失未保存改动，是否继续？',
-        confirmLabel: '放弃改动并切换',
-        destructive: true,
-      });
-      if (!ok) return;
+      const choice = await openUnsavedGuard({ actionLabel: '切换项目' });
+      if (choice === 'cancel') return;
+      if (choice === 'save') {
+        await saveCurrentAlternative();
+        if (useVsmStore.getState().dirty) return;
+      }
     }
     await selectProject(proj.id);
     onClose();
@@ -248,13 +249,12 @@ export function ProjectManagerModal({ open, onClose }: Props) {
 
   const handleCreateExample = async () => {
     if (dirty && currentProjectId) {
-      const ok = await openConfirm({
-        title: '导入示例项目',
-        description: '当前画布有未保存改动，导入示例项目并切换会丢失未保存改动，继续？',
-        confirmLabel: '继续导入',
-        destructive: true,
-      });
-      if (!ok) return;
+      const choice = await openUnsavedGuard({ actionLabel: '导入示例项目并切换' });
+      if (choice === 'cancel') return;
+      if (choice === 'save') {
+        await saveCurrentAlternative();
+        if (useVsmStore.getState().dirty) return;
+      }
     }
     await createSimvsmExampleProject();
     onClose();
@@ -262,13 +262,12 @@ export function ProjectManagerModal({ open, onClose }: Props) {
 
   const handleCreateMultiproductExample = async () => {
     if (dirty && currentProjectId) {
-      const ok = await openConfirm({
-        title: '导入多产品分流模板',
-        description: '当前画布有未保存改动，导入多产品分流模板并切换会丢失未保存改动，继续？',
-        confirmLabel: '继续导入',
-        destructive: true,
-      });
-      if (!ok) return;
+      const choice = await openUnsavedGuard({ actionLabel: '导入多产品分流模板并切换' });
+      if (choice === 'cancel') return;
+      if (choice === 'save') {
+        await saveCurrentAlternative();
+        if (useVsmStore.getState().dirty) return;
+      }
     }
     await createMultiproductBranchProject();
     onClose();

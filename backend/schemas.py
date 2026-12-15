@@ -251,6 +251,7 @@ class ProcessMetricOut(BaseModel):
     foreign_load_pct: float = 0.0
     foreign_equiv_sec_per_unit: float = 0.0
     foreign_occupied_min_per_day: float = 0.0
+    va_time_sec: float = 0.0
 
 
 class ValidationWarningOut(BaseModel):

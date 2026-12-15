@@ -11,6 +11,7 @@ import {
   type NodeChange,
 } from '@xyflow/react';
 import { api } from '../api/client';
+import { useUiStore } from './useUiStore';
 import type {
   AlternativeDetail,
   CompareResponse,
@@ -389,6 +390,23 @@ export const useVsmStore = create<VsmState>((set, get) => {
     });
   };
 
+  const guardUnsaved = async (
+    actionLabel: string,
+    mode: 'discard' | 'saved_snapshot',
+  ): Promise<boolean> => {
+    if (!get().dirty) return true;
+    const choice = await useUiStore.getState().openUnsavedGuard({
+      actionLabel,
+      discardLabel: mode === 'saved_snapshot' ? '按已保存版本继续' : '放弃修改并继续',
+    });
+    if (choice === 'cancel') return false;
+    if (choice === 'save') {
+      await get().saveCurrentAlternative();
+      return !get().dirty;
+    }
+    return true;
+  };
+
   return {
     projects: [],
     currentProjectId: null,
@@ -607,9 +625,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     cloneCurrentAlternative: async (name, description) => {
       const cur = get().currentAlternative;
       if (!cur) return;
-      if (get().dirty) {
-        await get().saveCurrentAlternative();
-      }
+      if (!(await guardUnsaved('派生新方案', 'saved_snapshot'))) return;
       set({ loading: true, error: null });
       try {
         const cloned = await api.cloneAlternative(cur.id, { name, description });
@@ -1194,9 +1210,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     loadComparison: async (baselineId) => {
       const projId = get().currentProjectId;
       if (!projId) return;
-      if (get().dirty) {
-        await get().saveCurrentAlternative();
-      }
+      if (!(await guardUnsaved('加载多方案静态对比', 'saved_snapshot'))) return;
       try {
         const cmp = await api.compareAlternatives(projId, baselineId);
         set({ compareData: cmp });
@@ -1208,9 +1222,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     loadSimComparison: async (opts) => {
       const projId = get().currentProjectId;
       if (!projId) return;
-      if (get().dirty) {
-        await get().saveCurrentAlternative();
-      }
+      if (!(await guardUnsaved('运行多方案仿真对比', 'saved_snapshot'))) return;
       set({ simComparing: true, error: null });
       try {
         const simDays = opts?.simDays ?? 10;
@@ -1259,6 +1271,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     importExcelFile: async (file) => {
       const cur = get().currentAlternative;
       if (!cur) return;
+      if (!(await guardUnsaved('从 Excel 更新参数', 'discard'))) return;
       set({ loading: true, error: null });
       try {
         const updated = await api.importExcel(cur.id, file);
@@ -1281,9 +1294,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     runSimulation: async (config) => {
       const cur = get().currentAlternative;
       if (!cur) return;
-      if (get().dirty) {
-        await get().saveCurrentAlternative();
-      }
+      if (!(await guardUnsaved('运行离散仿真', 'saved_snapshot'))) return;
       set({ simRunning: true, error: null });
       try {
         const run = await api.simulateAlternative(cur.id, config);
@@ -1490,9 +1501,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     runResilience: async (payload) => {
       const cur = get().currentAlternative;
       if (!cur) return;
-      if (get().dirty) {
-        await get().saveCurrentAlternative();
-      }
+      if (!(await guardUnsaved('运行韧性情景分析', 'saved_snapshot'))) return;
       set({ resilienceRunning: true, error: null });
       try {
         const created = await api.runResilience(cur.id, payload);
@@ -1511,9 +1520,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     compareResilienceStrategies: async (payload) => {
       const cur = get().currentAlternative;
       if (!cur) return;
-      if (get().dirty) {
-        await get().saveCurrentAlternative();
-      }
+      if (!(await guardUnsaved('对比韧性应对策略', 'saved_snapshot'))) return;
       set({ resilienceComparing: true, error: null });
       try {
         const res = await api.compareResilienceStrategies(cur.id, payload);

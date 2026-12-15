@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -31,27 +32,35 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    cors_raw = os.environ.get("VSMTOOL_CORS_ORIGINS", "").strip()
+    if cors_raw:
+        origins = [o.strip() for o in cors_raw.split(",") if o.strip()]
+        if origins:
+            app.add_middleware(
+                CORSMiddleware,
+                allow_origins=origins,
+                allow_credentials=False,
+                allow_methods=["*"],
+                allow_headers=["*"],
+            )
 
     app.include_router(router)
 
     if FRONTEND_DIST_DIR.exists():
-        assets_dir = FRONTEND_DIST_DIR / "assets"
+        root = FRONTEND_DIST_DIR.resolve()
+        assets_dir = root / "assets"
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=assets_dir), name="frontend-assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str):
-            candidate = FRONTEND_DIST_DIR / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(candidate)
-            return FileResponse(FRONTEND_DIST_DIR / "index.html")
+            if full_path:
+                candidate = (root / full_path).resolve()
+                if not candidate.is_relative_to(root):
+                    raise HTTPException(status_code=404, detail="Not Found")
+                if candidate.is_file():
+                    return FileResponse(candidate)
+            return FileResponse(root / "index.html")
 
     return app
 
