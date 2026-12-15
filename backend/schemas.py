@@ -115,7 +115,7 @@ class AlternativeSummaryOut(BaseModel):
 
 class ShiftWindow(BaseModel):
     start_hour: float = Field(ge=0.0, lt=24.0)
-    end_hour: float = Field(gt=0.0, le=24.0)
+    end_hour: float = Field(ge=0.0, le=24.0)
     pause_minutes: float = Field(default=0.0, ge=0.0, lt=720.0)
 
 
@@ -523,6 +523,17 @@ class SimulationRunOut(BaseModel):
     created_at: datetime
 
 
+class SimJobOut(BaseModel):
+    job_id: str
+    alternative_id: str
+    status: Literal["pending", "running", "completed", "cancelled", "failed"]
+    completed_reps: int = 0
+    total_reps: int = 1
+    progress_pct: float = 0.0
+    run: SimulationRunOut | None = None
+    error: str | None = None
+
+
 # ---------- Phase 3: VSM 4.0 Information Flow Diagram ----------
 
 
@@ -639,6 +650,15 @@ class ResilienceDayPointOut(BaseModel):
     disrupted_stockouts: float
 
 
+class ResilienceScoreFactorOut(BaseModel):
+    name: str
+    weight_pct: float
+    raw_metric: str
+    sub_score: float
+    weighted_score: float
+    formula_note: str
+
+
 class ResilienceResultOut(BaseModel):
     baseline_daily_throughput: float
     disrupted_daily_throughput: float
@@ -652,6 +672,7 @@ class ResilienceResultOut(BaseModel):
     risk_level: Literal["低风险", "中风险", "高风险"]
     target_node_label: str
     recovery_series: list[ResilienceDayPointOut]
+    score_breakdown: list[ResilienceScoreFactorOut] = Field(default_factory=list)
 
 
 class ResilienceScenarioOut(BaseModel):

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
-import { AlertTriangle, CalendarClock, PackagePlus, Play, Trash2 } from 'lucide-react';
+import { AlertTriangle, CalendarClock, PackagePlus, Play, Square, Trash2 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import type { SimulationConfig } from '../types/vsm';
 
@@ -16,7 +16,9 @@ export function SimulationPanel() {
   const simulationRuns = useVsmStore((s) => s.simulationRuns);
   const currentSimulation = useVsmStore((s) => s.currentSimulation);
   const simRunning = useVsmStore((s) => s.simRunning);
+  const simProgress = useVsmStore((s) => s.simProgress);
   const runSimulation = useVsmStore((s) => s.runSimulation);
+  const cancelSimulation = useVsmStore((s) => s.cancelSimulation);
   const selectSimulationRun = useVsmStore((s) => s.selectSimulationRun);
   const deleteSimulationRun = useVsmStore((s) => s.deleteSimulationRun);
   const createShiftCalendar = useVsmStore((s) => s.createShiftCalendar);
@@ -365,6 +367,31 @@ export function SimulationPanel() {
           >
             <Play size={14} /> {simRunning ? '正在仿真计算...' : '运行离散仿真'}
           </button>
+
+          {simRunning && simProgress && (
+            <div className="sim-progress-wrap">
+              <div className="sim-progress-meta">
+                <span>
+                  进度：{simProgress.completed} / {simProgress.total} 次蒙特卡洛 ·{' '}
+                  {simProgress.pct.toFixed(0)}%
+                </span>
+              </div>
+              <div className="sim-progress-track">
+                <div
+                  className="sim-progress-fill"
+                  style={{ width: `${Math.max(4, simProgress.pct)}%` }}
+                />
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => void cancelSimulation()}
+                title="中止当前仿真计算"
+              >
+                <Square size={12} /> 取消仿真
+              </button>
+            </div>
+          )}
 
           <button
             type="button"

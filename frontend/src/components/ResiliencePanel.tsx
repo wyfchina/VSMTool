@@ -591,7 +591,7 @@ export function ResiliencePanel() {
                   <div className="res-kpi-card">
                     <span>恢复时间 (TTR)</span>
                     <strong>{activeRes.time_to_recover_days} 天</strong>
-                    <small>产出重新稳定回基线 95% 水平所需天数</small>
+                    <small>产出重新稳定回基线 94% 水平所需天数</small>
                   </div>
                   <div className="res-kpi-card">
                     <span>累计损失产量</span>
@@ -612,6 +612,42 @@ export function ResiliencePanel() {
                     </small>
                   </div>
                 </div>
+
+                {activeRes.score_breakdown && activeRes.score_breakdown.length > 0 && (
+                  <div className="resilience-breakdown-card">
+                    <div className="resilience-chart-title">
+                      韧性评分构成（总分 {activeRes.resilience_score.toFixed(1)} 分 = 各因子加权求和）
+                    </div>
+                    <table className="data-table resilience-breakdown-table">
+                      <thead>
+                        <tr>
+                          <th>评估维度</th>
+                          <th>权重</th>
+                          <th>观测指标</th>
+                          <th>子项得分</th>
+                          <th>加权贡献</th>
+                          <th>计算口径</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {activeRes.score_breakdown.map((f) => (
+                          <tr key={f.name}>
+                            <td>
+                              <strong>{f.name}</strong>
+                            </td>
+                            <td>{f.weight_pct.toFixed(0)}%</td>
+                            <td>{f.raw_metric}</td>
+                            <td>{f.sub_score.toFixed(1)}</td>
+                            <td>
+                              <strong>+{f.weighted_score.toFixed(1)}</strong>
+                            </td>
+                            <td className="muted-note">{f.formula_note}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
 
                 <div className="resilience-chart-card">
                   <div className="resilience-chart-title">

@@ -42,12 +42,12 @@
 | `daily_demand` | `REAL` | 日需求量（件/天） |
 | `mix_ratio` | `REAL` | 需求占比（0–1） |
 
-### 1.4 后续阶段预留扩展表（已在 ORM 中建表）
-- `shift_calendars`（Phase 2）：`id`, `project_id`, `name`, `shifts_json`（班次起止与休息规则）。
-- `simulation_runs`（Phase 2）：`id`, `alternative_id`, `status`, `config_json`, `result_json`, `created_at`。
-- `information_flows`（Phase 3 · 边级元数据）：`id`, `alternative_id`, `edge_id`, `medium`（`paper`/`manual`/`excel`/`kanban`/`mes`/`erp`）, `frequency`, `usage_type`, `digital_score`。
-- `information_flow_models`（Phase 3 · VSM 4.0 泳道矩阵持久化）：`id`, `alternative_id`（唯一外键）, `model_json`（序列化的 `Vsm4DiagramModel`）, `updated_at`。
+### 1.4 扩展与机制表（已在 ORM 中建表）
+- `shift_calendars`（Phase 2）：`id`, `project_id`, `name`, `shifts_json`（支持跨零点夜班 `end_hour < start_hour`，提交时强制校验重叠与休息时长合法性）。
+- `simulation_runs`（Phase 2）：`id`, `alternative_id`, `status`, `config_json`, `result_json`, `created_at`（单方案自动裁剪保留最近 20 条记录）。
+- `information_flow_models`（Phase 3 · VSM 4.0 泳道矩阵持久化）：`id`, `alternative_id`（唯一外键）, `model_json`（序列化的 `Vsm4DiagramModel`）, `digital_score`, `updated_at`（注：早期预留表 `information_flows` 已清理，`GET` 接口严格只读，持久化仅在 `PUT`、`seed`、`clone`、`import` 时发生）。
 - `resilience_scenarios`（Phase 3 · 韧性扰动）：`id`, `alternative_id`, `name`, `disruption_type`, `target_node_id`, `duration_hours`, `severity`, `result_json`。
+- 轻量增量列迁移：在 `backend/db.py` 初始化阶段通过 `_ensure_schema_migrations` 核查 `PRAGMA table_info`，幂等补齐新增列。
 
 ---
 
@@ -71,7 +71,15 @@
 | `comment` | 现场注释便签 | `label`, `text`（批注内容） |
 
 ### 2.2 连线类型（`edges[]`）
-每条连线包含 `{ id, source, target, type, data: { flowKind, label, transitDays, medium } }`：
+每条连线包含 `{ id, source, target, type, data: { flowKind, label, transitDays, medium, bomMultiplier } }`：
+- **`bomMultiplier` 优先级规则**：若某物料流连线（`push`/`pull`/`fifo`/`transport`）明确填写了 `> 0` 的连线级 `bomMultiplier`，逆向需求传播时**优先使用连线级倍率**覆盖下游节点自身的 `data.bomMultiplier`；未填写时取下游节点默认值（普通工序 `1`，组装工序默认 `2`）。
+
+### 2.3 节点与连线参数计算参与范围（「仅记录」字段清单）
+属性检查器内下列 **14 项字段**已在 UI 明确标注「仅记录」，目前只持久化与导出、**不参与静态 KPI / DES / 韧性自动计算**：
+- **供应商（3 项）**：`packagingSize`（包装规格）、`restockingTimeSec`（补货准备时间）、`restockingTimePerOrder`（按订单计算补货时间）；
+- **生产 / 组装工序（7 项）**：`transferQuantity`（转移批量）、`availabilityBasis`（可用率基准）、`minReworkSec` / `maxReworkSec`（返工最小/最大耗时）、`allBaseProdInStorageNecessary`（全前序材料备齐约束）、`setupMode`（换型模式 UI 标识；实际 `setupMatrix` 由 DES 读取）、`productName`（仅多产品匹配时路由使用，不独立影响单产品周期）；
+- **库存 / 超市（2 项）**：`delayTimeSec`（入库延时）、`stockCheckIntervalSec`（盘点/补货检查周期）；
+- **外部 / 内部物流（2 项）**：`useLoadingTimeout`（启用装载超时）、`loadingTimeoutMin`（装载超时等待分钟数）。
 
 | `flowKind` | 所属大类 | 中文业务名称 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -89,7 +97,7 @@
 | 字段 | 说明 |
 | :--- | :--- |
 | `takt_time_sec` | 客户节拍时间（秒/件） |
-| `total_va_sec` | 总增值时间（秒） |
+| `total_va_sec` | 总增值时间（秒）：并行机台时单件 VA 取单件周期 `ct`（不除以 `machines`），反映单个工件实际经历的净加工接触时间 |
 | `total_nva_sec` | 总非增值等待时间（秒） |
 | `total_lead_time_sec` | 总生产前置期 PLT（秒） |
 | `total_lead_time_days` | 总前置期（折算工作天数） |
@@ -98,11 +106,11 @@
 | `total_operators` | 总操作人数 |
 | `bottleneck_node_id` / `bottleneck_label` | 瓶颈工序 ID 与名称 |
 | `bottleneck_effective_ct_sec` | 瓶颈有效周期时间（秒/件） |
-| `line_balance_efficiency_pct` | 线平衡率（%） |
+| `line_balance_efficiency_pct` | 产线平衡率（%）：按**各工序节点负荷率 `load_ratio_pct`** 与最大负荷率的比值均值计算（`Σ load_i / (N × max load_i) × 100`），避免因 `BOM` 或班次工时不同产生虚假失衡 |
 | `theoretical_daily_capacity` | 瓶颈决定的理论最大日产能（件/天） |
 | `static_flow_grade` | 静态流动等级（`PLT / VA` 比值，保留 2 位小数，越低流动越顺畅） |
 | `measurement_range_label` | 若设置成对度量起终点，返回 `"起点 → 终点"` 区间标签；否则为 `null` |
-| `process_metrics[]` | 每道工序的详细拆分（净加工、换型分摊、损失时间、有效周期、节拍负荷率、是否超节拍、`epei_days`、`is_value_adding`、`node_takt_time_sec`、`bom_multiplier`、`process_kind`、`product_ct_breakdown`、`accepted_products`、`routed_daily_demand`、`foreign_load_pct`、`foreign_equiv_sec_per_unit`、`foreign_occupied_min_per_day`） |
+| `process_metrics[]` | 每道工序的详细拆分（净加工产能口径 `net_process_sec = ct / machines`、单件增值时长 `va_time_sec = ct`、换型分摊、损失时间、有效周期、节拍负荷率、上游逆向传递倍率 `mult[上游] = mult[下游] × BOM ÷ 下游良率`、是否超节点节拍、`epei_days`、`is_value_adding`、`node_takt_time_sec`、`bom_multiplier`、`process_kind`、`product_ct_breakdown`、`accepted_products`、`routed_daily_demand`、`foreign_load_pct`、`foreign_equiv_sec_per_unit`、`foreign_occupied_min_per_day`） |
 | `timeline_segments[]` | 底部 VSM 关键路径时间阶梯线序列（单路径为全线，多供应商并行或汇合时取最长关键路径的 `va` 与 `nva` 阶段） |
 | `stream_timelines[]` | 按物料流向拆分的多组独立时序列表（含 `stream_id`、`label`、`is_critical`、独立 PLT/VA/流动等级与 `segments[]`；多分支时前端默认展开多组对比，总览指标按关键路径取值而不叠加并行分支） |
 | `warnings[]` | 静态模型校验告警列表（每项包含 `severity`: `warning`/`error`, `node_id`, `code`, `message`） |
@@ -166,10 +174,11 @@
 | :--- | :--- |
 | `baseline_daily_throughput` / `disrupted_daily_throughput` | 基线与扰动场景下的平均日产出（件/天） |
 | `baseline_service_level_pct` / `disrupted_service_level_pct` / `service_level_drop_pct` | 基线服务水平、扰动后服务水平及降幅（%） |
-| `total_lost_units` | 扰动导致的总累计产量/交付缺口（件） |
-| `time_to_survive_days` | 生存时间（TTS，天）：扰动发生后系统维持正常产出（>= 基线日产出 90%）的持续天数 |
-| `time_to_recover_days` | 恢复时间（TTR，天）：扰动结束后产出恢复至基线 95% 以上所需天数 |
-| `resilience_score` / `risk_level` | 综合韧性评分（`0–100`）与风险分级（`低风险` / `中风险` / `高风险`） |
+| `total_lost_units` | 扰动导致的总累计损失件数（件）：自扰动起始日起，每日按统一无重复口径 `max(0, baseline_output - disrupted_output, disrupted_stockouts - baseline_stockouts)` 累加 |
+| `time_to_survive_days` | 生存时间（TTS，天）：扰动发生后系统尚未出现明显交付受阻（产出维持 `>= 94%` 基线且缺货不超过 `max(5, 2% × 日需求)`）的持续天数；若全程未被击穿则等于扰动持续期 |
+| `time_to_recover_days` | 恢复时间（TTR，天）：从扰动开始到最后一天交付受阻为止所需恢复天数（至少 `0.5` 天，未受击穿则为 `0` 天） |
+| `resilience_score` / `risk_level` | 综合韧性评分（`0–100`）与风险分级（`>= 80` 且服务降幅 `<= 5%` 为 `低风险`，`>= 55` 为 `中风险`，其余 `高风险`）；计算公式：`0.50 × max(0, 100 - 服务降幅 × 2.2) + 0.35 × min(100, 受扰产出/基线产出 × 100) + 0.15 × max(0, 100 - TTR × 6.0)` |
+| `score_breakdown[]` | 韧性评分透明化三因子构成明细（含因子名称、权重、原始观测指标、子项得分、加权贡献与计算公式） |
 | `target_node_label` | 冲击目标节点显示名称 |
 | `recovery_series[]` | 按天记录 `day`, `baseline_output`, `disrupted_output`, `baseline_wip`, `disrupted_wip`, `disrupted_stockouts` 的恢复曲线 |
 

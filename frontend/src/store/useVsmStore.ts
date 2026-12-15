@@ -66,6 +66,8 @@ export interface VsmState {
   simulationRuns: SimulationRun[];
   currentSimulation: SimulationRun | null;
   simRunning: boolean;
+  simJobId: string | null;
+  simProgress: { completed: number; total: number; pct: number } | null;
   showSimOverlay: boolean;
   vsm4Data: Vsm4DiagramOut | null;
   vsm4Dirty: boolean;
@@ -168,6 +170,7 @@ export interface VsmState {
   }) => void;
   importExcelFile: (file: File) => Promise<void>;
   runSimulation: (config: SimulationConfig) => Promise<void>;
+  cancelSimulation: () => Promise<void>;
   loadSimulations: (altId: string) => Promise<void>;
   selectSimulationRun: (runId: string) => void;
   deleteSimulationRun: (runId: string) => Promise<void>;
@@ -440,6 +443,8 @@ export const useVsmStore = create<VsmState>((set, get) => {
     simulationRuns: [],
     currentSimulation: null,
     simRunning: false,
+    simJobId: null,
+    simProgress: null,
     showSimOverlay: true,
     vsm4Data: null,
     vsm4Dirty: false,
@@ -1331,19 +1336,70 @@ export const useVsmStore = create<VsmState>((set, get) => {
       const cur = get().currentAlternative;
       if (!cur) return;
       if (!(await guardUnsaved('运行离散仿真', 'saved_snapshot'))) return;
-      set({ simRunning: true, error: null });
+      set({
+        simRunning: true,
+        simJobId: null,
+        simProgress: { completed: 0, total: config.replications, pct: 0 },
+        error: null,
+      });
+      let activeJobId: string | null = null;
       try {
-        const run = await api.simulateAlternative(cur.id, config);
-        set((state) => ({
-          simulationRuns: [run, ...state.simulationRuns],
-          currentSimulation: run,
-          showSimOverlay: true,
-          toast: `离散仿真完成（${config.sim_days}天 × ${config.replications}次蒙特卡洛）`,
-        }));
+        const started = await api.startAsyncSimulation(cur.id, config);
+        activeJobId = started.job_id;
+        set({
+          simJobId: started.job_id,
+          simProgress: {
+            completed: started.completed_reps,
+            total: started.total_reps,
+            pct: started.progress_pct,
+          },
+        });
+
+        let job = started;
+        while (job.status === 'pending' || job.status === 'running') {
+          await new Promise<void>((resolve) => {
+            window.setTimeout(resolve, 350);
+          });
+          if (get().simJobId !== activeJobId) return;
+          job = await api.getSimulationJob(activeJobId);
+          set({
+            simProgress: {
+              completed: job.completed_reps,
+              total: job.total_reps,
+              pct: job.progress_pct,
+            },
+          });
+        }
+
+        if (job.status === 'completed' && job.run) {
+          const run = job.run;
+          set((state) => ({
+            simulationRuns: [run, ...state.simulationRuns].slice(0, 20),
+            currentSimulation: run,
+            showSimOverlay: true,
+            toast: `离散仿真完成（${config.sim_days}天 × ${config.replications}次蒙特卡洛）`,
+          }));
+        } else if (job.status === 'cancelled') {
+          set({ toast: '已取消离散仿真任务' });
+        } else {
+          set({ error: job.error || '离散仿真执行失败' });
+        }
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
       } finally {
-        set({ simRunning: false });
+        if (!activeJobId || get().simJobId === activeJobId) {
+          set({ simRunning: false, simJobId: null, simProgress: null });
+        }
+      }
+    },
+
+    cancelSimulation: async () => {
+      const jobId = get().simJobId;
+      if (!jobId) return;
+      try {
+        await api.cancelSimulationJob(jobId);
+      } catch (e) {
+        set({ error: e instanceof Error ? e.message : String(e) });
       }
     },
 

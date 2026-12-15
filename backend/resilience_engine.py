@@ -16,12 +16,23 @@ from backend.schemas import (
     ResilienceDayPointOut,
     ResilienceRequest,
     ResilienceResultOut,
+    ResilienceScoreFactorOut,
     ResilienceStrategyItemOut,
     SimulationConfigIn,
     SimulationResultOut,
     VsmGraph,
 )
 from backend.sim_engine import run_discrete_simulation
+
+# 韧性综合评分权重与惩罚系数（与前端透明化明细共源）
+WEIGHT_SERVICE = 0.50
+WEIGHT_THROUGHPUT = 0.35
+WEIGHT_RECOVERY = 0.15
+SERVICE_DROP_PENALTY = 2.2
+RECOVERY_DAY_PENALTY = 6.0
+IMPACT_OUTPUT_DROP_RATIO = 0.94
+IMPACT_MIN_STOCKOUT_UNITS = 5.0
+IMPACT_STOCKOUT_DEMAND_RATIO = 0.02
 
 
 def _evaluate_disruption_against_baseline(
@@ -51,6 +62,7 @@ def _evaluate_disruption_against_baseline(
         d_out = dp.output_units if dp else 0.0
         b_wip = bp.avg_wip if bp else 0.0
         d_wip = dp.avg_wip if dp else 0.0
+        b_so = bp.stockout_units if bp else 0.0
         d_so = dp.stockout_units if dp else 0.0
 
         recovery_series.append(
@@ -65,17 +77,19 @@ def _evaluate_disruption_against_baseline(
         )
 
         if d >= start_day_idx:
-            loss = max(0.0, b_out - d_out) + d_so
+            # 统一失产口径：每日取「产出净缺口」与「新增缺货量」较大者，避免减产与缺货重复计数
+            day_loss = max(0.0, b_out - d_out, d_so - b_so)
+            total_lost_units += day_loss
             # 若日产出比基线下降超过 6% 或发生明显缺货，认为冲击已传导至客户交付端
-            impacted = (b_out > 0 and d_out < b_out * 0.94) or (d_so > max(5.0, customer_demand_per_day * 0.02))
+            impacted = (
+                b_out > 0 and d_out < b_out * IMPACT_OUTPUT_DROP_RATIO
+            ) or (
+                d_so > max(IMPACT_MIN_STOCKOUT_UNITS, customer_demand_per_day * IMPACT_STOCKOUT_DEMAND_RATIO)
+            )
             if impacted:
                 if first_impact_day is None:
                     first_impact_day = d
                 last_impact_day = d
-            if d >= start_day_idx and b_out > d_out:
-                total_lost_units += max(0.0, b_out - d_out)
-            elif d >= start_day_idx and d_so > 0:
-                total_lost_units += loss * 0.25
 
     # TTS：从扰动开始到首次影响客户端交付的时间；若全程未被击穿，TTS 至少覆盖整个扰动持续期
     if first_impact_day is None:
@@ -94,13 +108,43 @@ def _evaluate_disruption_against_baseline(
         else 1.0
     )
 
-    # 综合韧性分（0-100）：服务水平保留度 + 产出保持率 - 失能惩罚
-    raw_score = (
-        0.50 * max(0.0, 100.0 - service_drop * 2.2)
-        + 0.35 * min(100.0, tp_ratio * 100.0)
-        + 0.15 * max(0.0, 100.0 - ttr_days * 6.0)
-    )
+    # 综合韧性分（0-100）：服务水平保留度 + 产出保持率 + 恢复速度
+    s_sub = max(0.0, min(100.0, 100.0 - service_drop * SERVICE_DROP_PENALTY))
+    tp_sub = max(0.0, min(100.0, tp_ratio * 100.0))
+    rec_sub = max(0.0, min(100.0, 100.0 - ttr_days * RECOVERY_DAY_PENALTY))
+
+    s_weighted = round(WEIGHT_SERVICE * s_sub, 1)
+    tp_weighted = round(WEIGHT_THROUGHPUT * tp_sub, 1)
+    rec_weighted = round(WEIGHT_RECOVERY * rec_sub, 1)
+    raw_score = WEIGHT_SERVICE * s_sub + WEIGHT_THROUGHPUT * tp_sub + WEIGHT_RECOVERY * rec_sub
     resilience_score = round(max(0.0, min(100.0, raw_score)), 1)
+
+    score_breakdown = [
+        ResilienceScoreFactorOut(
+            name="服务水平保持度",
+            weight_pct=round(WEIGHT_SERVICE * 100.0, 1),
+            raw_metric=f"降幅 {service_drop:.1f}%",
+            sub_score=round(s_sub, 1),
+            weighted_score=s_weighted,
+            formula_note=f"max(0, 100 - 降幅 × {SERVICE_DROP_PENALTY})",
+        ),
+        ResilienceScoreFactorOut(
+            name="日均产出保持率",
+            weight_pct=round(WEIGHT_THROUGHPUT * 100.0, 1),
+            raw_metric=f"保持率 {tp_ratio * 100.0:.1f}%",
+            sub_score=round(tp_sub, 1),
+            weighted_score=tp_weighted,
+            formula_note="min(100, 受扰日均产出 / 基线日均产出 × 100)",
+        ),
+        ResilienceScoreFactorOut(
+            name="冲击恢复速度",
+            weight_pct=round(WEIGHT_RECOVERY * 100.0, 1),
+            raw_metric=f"TTR {ttr_days:.1f} 天",
+            sub_score=round(rec_sub, 1),
+            weighted_score=rec_weighted,
+            formula_note=f"max(0, 100 - TTR × {RECOVERY_DAY_PENALTY})",
+        ),
+    ]
 
     if resilience_score >= 80.0 and service_drop <= 5.0:
         risk_level = "低风险"
@@ -136,6 +180,7 @@ def _evaluate_disruption_against_baseline(
         risk_level=risk_level,
         target_node_label=target_label,
         recovery_series=recovery_series,
+        score_breakdown=score_breakdown,
     )
 
 

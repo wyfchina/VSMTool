@@ -1,8 +1,15 @@
-import ELK from 'elkjs/lib/elk.bundled.js';
 import type { Edge, Node } from '@xyflow/react';
 import type { VsmEdgeData, VsmNodeData } from '../types/vsm';
 
-const elk = new ELK();
+type ElkInstance = InstanceType<(typeof import('elkjs/lib/elk.bundled.js'))['default']>;
+let elkPromise: Promise<ElkInstance> | null = null;
+
+async function getElk(): Promise<ElkInstance> {
+  if (!elkPromise) {
+    elkPromise = import('elkjs/lib/elk.bundled.js').then((mod) => new mod.default());
+  }
+  return elkPromise;
+}
 
 const NODE_DIMENSIONS: Record<string, { width: number; height: number }> = {
   process: { width: 210, height: 158 },
@@ -84,6 +91,7 @@ export async function autoLayoutVsm(
       })),
     };
 
+    const elk = await getElk();
     const laid = await elk.layout(elkGraph);
     const mainById = new Map(mainNodes.map((n) => [n.id, n]));
     for (const child of laid.children ?? []) {

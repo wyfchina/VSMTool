@@ -54,10 +54,14 @@ export function ResourceSettingsModal({ onClose }: Props) {
     arr.includes(d) ? arr.filter((x) => x !== d) : [...arr, d].sort((a, b) => a - b);
 
   const calcHours = (list: ShiftWindow[]) =>
-    list.reduce(
-      (acc, w) => acc + Math.max(0, w.end_hour - w.start_hour - (w.pause_minutes ?? 0) / 60),
-      0,
-    );
+    list.reduce((acc, w) => {
+      if (Math.abs(w.end_hour - w.start_hour) < 1e-6) return acc;
+      const span =
+        w.end_hour > w.start_hour
+          ? w.end_hour - w.start_hour
+          : 24 - w.start_hour + w.end_hour;
+      return acc + Math.max(0, span - (w.pause_minutes ?? 0) / 60);
+    }, 0);
 
   const startEdit = (cal: ShiftCalendarDTO) => {
     setEditingCal(cal);
@@ -165,7 +169,7 @@ export function ResourceSettingsModal({ onClose }: Props) {
                         {cal.shifts
                           .map(
                             (w) =>
-                              `${w.start_hour}:00-${w.end_hour}:00${
+                              `${w.start_hour}:00-${w.end_hour}:00${w.end_hour < w.start_hour ? '(跨夜)' : ''}${
                                 (w.pause_minutes ?? 0) > 0 ? `(休${w.pause_minutes}分)` : ''
                               }`,
                           )
@@ -176,8 +180,9 @@ export function ResourceSettingsModal({ onClose }: Props) {
                 ))}
 
                 {editingCal && (
-                  <div className="res-mgr-edit-card">
-                    <h5>正在编辑：{editingCal.name}</h5>
+                    <div className="res-mgr-edit-card">
+                      <h5>正在编辑：{editingCal.name}</h5>
+                      <div className="hint-text">支持跨零点夜班（如 22:00 – 06:00），班次之间不可重叠</div>
                     <label className="field-row">
                       <span>日历名称</span>
                       <input
@@ -220,13 +225,13 @@ export function ResourceSettingsModal({ onClose }: Props) {
                         <input
                           type="number"
                           step={0.5}
-                          min={0.5}
+                          min={0}
                           max={24}
                           value={sw.end_hour}
                           onChange={(e) =>
                             setEditShifts((prev) =>
                               prev.map((x, i) =>
-                                i === idx ? { ...x, end_hour: Number(e.target.value) || 8 } : x,
+                                i === idx ? { ...x, end_hour: Number(e.target.value) } : x,
                               ),
                             )
                           }
@@ -293,6 +298,7 @@ export function ResourceSettingsModal({ onClose }: Props) {
 
               <div className="res-mgr-create">
                 <h4>新建班次日历</h4>
+                <div className="hint-text">支持跨零点夜班（如 22:00 – 06:00），班次之间不可重叠</div>
                 <label className="field-row">
                   <span>名称</span>
                   <input
@@ -334,13 +340,13 @@ export function ResourceSettingsModal({ onClose }: Props) {
                     <input
                       type="number"
                       step={0.5}
-                      min={0.5}
+                      min={0}
                       max={24}
                       value={sw.end_hour}
                       onChange={(e) =>
                         setShifts((prev) =>
                           prev.map((x, i) =>
-                            i === idx ? { ...x, end_hour: Number(e.target.value) || 8 } : x,
+                            i === idx ? { ...x, end_hour: Number(e.target.value) } : x,
                           ),
                         )
                       }

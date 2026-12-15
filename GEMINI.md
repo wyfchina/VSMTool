@@ -6,8 +6,9 @@
 - 项目名称：VSMTool
 - 项目背景：价值流图（VSM）分析、多方案对比与离散仿真本地 Web 平台（净室对标 SimVSM 核心能力，全开源离线运行）。
 - 主要技术栈：
-  - 后端：Python 3.12（`C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe`）+ FastAPI + SQLAlchemy + SQLite + openpyxl（零新增 Python 依赖）
-  - 前端：React + TypeScript + Vite + `@xyflow/react`（React Flow）+ `elkjs` + ECharts + Zustand
+  - 后端：Python 3.12（`C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe`）+ FastAPI + SQLAlchemy + SQLite + openpyxl（纯 Python 标准库与零新增依赖，不依赖 numpy）
+  - 前端：React + TypeScript + Vite（含按路由与大库拆包）+ `@xyflow/react`（React Flow）+ `elkjs`（按需懒加载）+ ECharts + Radix UI + Zustand
+- 版本管理：使用 Git 维护工作区，完成阶段性整改与功能验证后提交清晰 commit。
 
 ## 2. 目录结构约定
 ```text

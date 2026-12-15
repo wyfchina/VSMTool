@@ -524,6 +524,17 @@ export interface SimulationRun {
   created_at: string;
 }
 
+export interface SimJob {
+  job_id: string;
+  alternative_id: string;
+  status: 'pending' | 'running' | 'completed' | 'cancelled' | 'failed';
+  completed_reps: number;
+  total_reps: number;
+  progress_pct: number;
+  run?: SimulationRun | null;
+  error?: string | null;
+}
+
 // Phase 3: VSM 4.0 信息流图
 export type Vsm4Frequency = 'n' | 'b' | '-' | 'a' | 'h' | 'd' | 'w';
 export type Vsm4RecordingType = 'n' | 'm' | 's' | 'a' | 'd';
@@ -633,6 +644,15 @@ export interface ResilienceDayPoint {
   disrupted_stockouts: number;
 }
 
+export interface ResilienceScoreFactor {
+  name: string;
+  weight_pct: number;
+  raw_metric: string;
+  sub_score: number;
+  weighted_score: number;
+  formula_note: string;
+}
+
 export interface ResilienceResult {
   baseline_daily_throughput: number;
   disrupted_daily_throughput: number;
@@ -646,6 +666,7 @@ export interface ResilienceResult {
   risk_level: '低风险' | '中风险' | '高风险';
   target_node_label: string;
   recovery_series: ResilienceDayPoint[];
+  score_breakdown?: ResilienceScoreFactor[];
 }
 
 export interface ResilienceScenarioOut {

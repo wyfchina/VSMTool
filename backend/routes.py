@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import quote
 
@@ -13,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.comparison import compare_alternatives, compare_simulations
-from backend.db import get_db
+from backend.db import get_db, get_session_factory
 from backend.excel_io import export_alternative_to_xlsx, import_xlsx_into_graph
 from backend.kpi_engine import _split_product_tokens, calculate_vsm_kpis
 from backend.models import (
@@ -54,6 +58,7 @@ from backend.schemas import (
     ShiftWindow,
     SimCompareRequest,
     SimCompareResponse,
+    SimJobOut,
     SimulationConfigIn,
     SimulationResultOut,
     SimulationRunOut,
@@ -67,7 +72,7 @@ from backend.seed import (
     create_simvsm_example_project,
     ensure_default_shift_calendars,
 )
-from backend.sim_engine import run_discrete_simulation
+from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
 from backend.vsm4_engine import sync_and_score_vsm4
 
 router = APIRouter(prefix="/api", tags=["vsmtool"])
@@ -86,6 +91,50 @@ def _to_alt_out(alt: Alternative) -> AlternativeOut:
         graph=VsmGraph.model_validate(json.loads(alt.graph_json)),
         updated_at=alt.updated_at,
     )
+
+
+def _shift_duration_sec(start_hour: float, end_hour: float) -> float:
+    """计算单班次跨度（秒），支持 end_hour < start_hour 的跨零点夜班。"""
+    if end_hour > start_hour:
+        return (end_hour - start_hour) * 3600.0
+    if end_hour < start_hour:
+        return (24.0 - start_hour + end_hour) * 3600.0
+    return 0.0
+
+
+def _validate_shift_windows(windows: list[ShiftWindow], label: str = "班次日历") -> None:
+    """校验班次列表：禁止零时长、时段重叠（含跨零点拆分）与休息时长超限。"""
+    if not windows:
+        raise HTTPException(status_code=400, detail=f"{label}至少需要包含一个班次时段")
+    intervals: list[tuple[float, float]] = []
+    for idx, w in enumerate(windows, start=1):
+        if abs(w.end_hour - w.start_hour) < 1e-9:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label}第 {idx} 个班次开始时间不能等于结束时间",
+            )
+        dur_sec = _shift_duration_sec(w.start_hour, w.end_hour)
+        if float(w.pause_minutes) * 60.0 >= dur_sec - 1e-6:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label}第 {idx} 个班次工间休息时间不能大于或等于班次总时长",
+            )
+        if w.end_hour > w.start_hour:
+            intervals.append((float(w.start_hour), float(w.end_hour)))
+        else:
+            intervals.append((float(w.start_hour), 24.0))
+            if w.end_hour > 1e-9:
+                intervals.append((0.0, float(w.end_hour)))
+
+    intervals.sort(key=lambda pair: (pair[0], pair[1]))
+    for i in range(1, len(intervals)):
+        prev_s, prev_e = intervals[i - 1]
+        cur_s, _ = intervals[i]
+        if prev_e > cur_s + 1e-9:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{label}存在重叠班次时段（{prev_s:g}-{prev_e:g} 与 {cur_s:g} 起时段冲突）",
+            )
 
 
 def _parse_shift_calendar(cal: ShiftCalendar) -> ShiftCalendarOut:
@@ -108,7 +157,7 @@ def _parse_shift_calendar(cal: ShiftCalendar) -> ShiftCalendarOut:
         windows = [ShiftWindow(start_hour=8.0, end_hour=16.0, pause_minutes=0.0)]
 
     daily_sec = sum(
-        max(0.0, (w.end_hour - w.start_hour) * 3600.0 - float(w.pause_minutes) * 60.0)
+        max(0.0, _shift_duration_sec(w.start_hour, w.end_hour) - float(w.pause_minutes) * 60.0)
         for w in windows
     )
     if daily_sec <= 0:
@@ -128,7 +177,24 @@ def _project_cal_map(proj: Project) -> dict[str, float]:
     return {c.id: _parse_shift_calendar(c).daily_working_sec for c in proj.shift_calendars}
 
 
+def _default_readonly_calendar_out(project_id: str) -> ShiftCalendarOut:
+    return ShiftCalendarOut(
+        id=f"readonly-default-{project_id[:8]}",
+        project_id=project_id,
+        name="标准单班 8h",
+        workdays_per_week=5,
+        active_days=[1, 2, 3, 4, 5],
+        shifts=[ShiftWindow(start_hour=8.0, end_hour=16.0, pause_minutes=0.0)],
+        daily_working_sec=28800.0,
+    )
+
+
 def _to_project_out(proj: Project) -> ProjectOut:
+    cals = (
+        [_parse_shift_calendar(c) for c in proj.shift_calendars]
+        if proj.shift_calendars
+        else [_default_readonly_calendar_out(proj.id)]
+    )
     return ProjectOut(
         id=proj.id,
         name=proj.name,
@@ -139,7 +205,7 @@ def _to_project_out(proj: Project) -> ProjectOut:
         updated_at=proj.updated_at,
         alternatives=[AlternativeSummaryOut.model_validate(a) for a in proj.alternatives],
         products=[ProductOut.model_validate(p) for p in proj.products],
-        shift_calendars=[_parse_shift_calendar(c) for c in proj.shift_calendars],
+        shift_calendars=cals,
     )
 
 
@@ -179,7 +245,7 @@ def _get_alt_or_404(db: Session, alt_id: str) -> Alternative:
 
 @router.get("/health")
 def health_check() -> dict[str, str]:
-    return {"status": "ok", "service": "VSMTool", "phase": "3"}
+    return {"status": "ok", "service": "VSMTool", "phase": "3", "version": "0.3.0"}
 
 
 # ---------- Projects ----------
@@ -197,10 +263,6 @@ def list_projects(db: Session = Depends(get_db)) -> list[ProjectOut]:
         .order_by(Project.updated_at.desc())
     )
     projs = list(db.scalars(stmt).all())
-    for p in projs:
-        if not p.shift_calendars:
-            ensure_default_shift_calendars(db, p.id)
-            db.refresh(p)
     return [_to_project_out(p) for p in projs]
 
 
@@ -247,9 +309,6 @@ def create_multiproduct_template_project(db: Session = Depends(get_db)) -> Proje
 @router.get("/projects/{project_id}", response_model=ProjectOut)
 def get_project(project_id: str, db: Session = Depends(get_db)) -> ProjectOut:
     proj = _get_project_or_404(db, project_id)
-    if not proj.shift_calendars:
-        ensure_default_shift_calendars(db, proj.id)
-        proj = _get_project_or_404(db, project_id)
     return _to_project_out(proj)
 
 
@@ -440,13 +499,13 @@ def _validate_shift_json(raw_str: Any, cal_name: str) -> str:
 
     if not isinstance(shifts_raw, list):
         raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」缺少 shifts 列表")
+    windows: list[ShiftWindow] = []
     for s in shifts_raw:
         try:
-            win = ShiftWindow.model_validate(s)
+            windows.append(ShiftWindow.model_validate(s))
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」时段校验失败：{exc}") from exc
-        if win.end_hour <= win.start_hour:
-            raise HTTPException(status_code=400, detail=f"班次日历「{cal_name}」结束时间必须大于开始时间")
+    _validate_shift_windows(windows, label=f"班次日历「{cal_name}」")
     return text
 
 
@@ -721,8 +780,7 @@ def delete_product(
 def list_shift_calendars(project_id: str, db: Session = Depends(get_db)) -> list[ShiftCalendarOut]:
     proj = _get_project_or_404(db, project_id)
     if not proj.shift_calendars:
-        cals = ensure_default_shift_calendars(db, proj.id)
-        return [_parse_shift_calendar(c) for c in cals]
+        return [_default_readonly_calendar_out(proj.id)]
     return [_parse_shift_calendar(c) for c in proj.shift_calendars]
 
 
@@ -731,9 +789,7 @@ def create_shift_calendar(
     project_id: str, payload: ShiftCalendarCreate, db: Session = Depends(get_db)
 ) -> ShiftCalendarOut:
     _get_project_or_404(db, project_id)
-    for w in payload.shifts:
-        if w.end_hour <= w.start_hour:
-            raise HTTPException(status_code=400, detail="班次结束时间必须大于开始时间")
+    _validate_shift_windows(payload.shifts, label=f"班次日历「{payload.name}」")
     cal = ShiftCalendar(
         project_id=project_id,
         name=payload.name,
@@ -761,9 +817,7 @@ def update_shift_calendar(
         raise HTTPException(status_code=404, detail="班次日历不存在")
     parsed = _parse_shift_calendar(cal)
     next_shifts = payload.shifts if payload.shifts is not None else parsed.shifts
-    for w in next_shifts:
-        if w.end_hour <= w.start_hour:
-            raise HTTPException(status_code=400, detail="班次结束时间必须大于开始时间")
+    _validate_shift_windows(next_shifts, label=f"班次日历「{payload.name or cal.name}」")
     next_days = payload.active_days if payload.active_days is not None else parsed.active_days
     next_wd = len(next_days) if next_days else (payload.workdays_per_week or parsed.workdays_per_week)
     if payload.name is not None:
@@ -1042,6 +1096,8 @@ def compare_project_simulations(
             result_json=res.model_dump_json(),
         )
         db.add(run)
+        db.flush()
+        _prune_old_simulation_runs(db, alt.id, keep=20)
         sim_map[alt.id] = (res, False)
 
     db.commit()
@@ -1117,6 +1173,132 @@ async def import_alternative_excel(
 
 # ---------- Phase 2: Discrete Event Simulation ----------
 
+_SIM_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="vsm-sim")
+_SIM_JOBS_LOCK = threading.Lock()
+_SIM_JOBS: dict[str, dict[str, Any]] = {}
+_SIM_HISTORY_LIMIT = 20
+
+
+def _prune_old_simulation_runs(db: Session, alt_id: str, keep: int = _SIM_HISTORY_LIMIT) -> None:
+    """保留指定方案最近 keep 条仿真历史，避免 SQLite 无限膨胀。"""
+    stmt = (
+        select(SimulationRun)
+        .where(SimulationRun.alternative_id == alt_id)
+        .order_by(SimulationRun.created_at.desc(), SimulationRun.id.desc())
+        .offset(keep)
+    )
+    for old_run in db.scalars(stmt).all():
+        db.delete(old_run)
+
+
+def _prune_sim_jobs_cache() -> None:
+    """限制内存中的历史异步任务数不超过 50 个，清理最旧的已完结任务。"""
+    if len(_SIM_JOBS) <= 50:
+        return
+    finished = [
+        (j["created_at"], jid)
+        for jid, j in _SIM_JOBS.items()
+        if j["status"] in {"completed", "cancelled", "failed"}
+    ]
+    finished.sort()
+    for _, jid in finished[: max(0, len(_SIM_JOBS) - 40)]:
+        _SIM_JOBS.pop(jid, None)
+
+
+def _job_to_out(job: dict[str, Any]) -> SimJobOut:
+    total = max(1, int(job["total_reps"]))
+    comp = int(job["completed_reps"])
+    pct = 100.0 if job["status"] == "completed" else round(min(99.0, comp / total * 100.0), 1)
+    return SimJobOut(
+        job_id=job["job_id"],
+        alternative_id=job["alternative_id"],
+        status=job["status"],
+        completed_reps=comp,
+        total_reps=total,
+        progress_pct=pct,
+        run=job.get("run"),
+        error=job.get("error"),
+    )
+
+
+def _run_async_sim_worker(
+    job_id: str,
+    alt_id: str,
+    graph: VsmGraph,
+    demand: float,
+    avail_sec: float,
+    config: SimulationConfigIn,
+    products: list[ProductOut],
+    daily_sec_override: float | None,
+    cal_map: dict[str, float],
+) -> None:
+    with _SIM_JOBS_LOCK:
+        job = _SIM_JOBS.get(job_id)
+        if not job:
+            return
+        cancel_event: threading.Event = job["cancel_event"]
+        if cancel_event.is_set() or job["status"] == "cancelled":
+            job["status"] = "cancelled"
+            return
+        job["status"] = "running"
+
+    def _on_progress(done: int, total: int) -> None:
+        with _SIM_JOBS_LOCK:
+            j = _SIM_JOBS.get(job_id)
+            if j:
+                j["completed_reps"] = done
+                j["total_reps"] = total
+
+    try:
+        result = run_discrete_simulation(
+            graph=graph,
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail_sec,
+            config=config,
+            products=products,
+            daily_working_sec_override=daily_sec_override,
+            shift_calendars=cal_map,
+            progress_cb=_on_progress,
+            cancel_check=cancel_event.is_set,
+        )
+        if cancel_event.is_set():
+            raise SimulationCancelledError("仿真已取消")
+
+        with get_session_factory()() as db:
+            run = SimulationRun(
+                alternative_id=alt_id,
+                status="completed",
+                config_json=config.model_dump_json(),
+                result_json=result.model_dump_json(),
+            )
+            db.add(run)
+            db.flush()
+            _prune_old_simulation_runs(db, alt_id, keep=_SIM_HISTORY_LIMIT)
+            db.commit()
+            db.refresh(run)
+            run_out = _to_sim_run_out(run)
+
+        with _SIM_JOBS_LOCK:
+            j = _SIM_JOBS.get(job_id)
+            if j:
+                j["completed_reps"] = config.replications
+                j["status"] = "completed"
+                j["run"] = run_out
+                _prune_sim_jobs_cache()
+    except SimulationCancelledError:
+        with _SIM_JOBS_LOCK:
+            j = _SIM_JOBS.get(job_id)
+            if j:
+                j["status"] = "cancelled"
+                _prune_sim_jobs_cache()
+    except Exception as exc:
+        with _SIM_JOBS_LOCK:
+            j = _SIM_JOBS.get(job_id)
+            if j:
+                j["status"] = "failed"
+                j["error"] = f"仿真执行失败：{exc}"
+                _prune_sim_jobs_cache()
+
 
 @router.post("/alternatives/{alt_id}/simulate", response_model=SimulationRunOut, status_code=201)
 def simulate_alternative(
@@ -1154,9 +1336,85 @@ def simulate_alternative(
         result_json=result.model_dump_json(),
     )
     db.add(run)
+    db.flush()
+    _prune_old_simulation_runs(db, alt.id, keep=_SIM_HISTORY_LIMIT)
     db.commit()
     db.refresh(run)
     return _to_sim_run_out(run)
+
+
+@router.post("/alternatives/{alt_id}/simulate/async", response_model=SimJobOut, status_code=202)
+def simulate_alternative_async(
+    alt_id: str, config: SimulationConfigIn, db: Session = Depends(get_db)
+) -> SimJobOut:
+    """异步提交离散仿真任务，立即返回 job_id 供前端轮询进度或取消。"""
+    alt = _get_alt_or_404(db, alt_id)
+    if config.warmup_days >= config.sim_days:
+        raise HTTPException(status_code=400, detail="预热天数必须小于总仿真天数")
+
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    daily_sec_override: float | None = None
+    if config.shift_calendar_id:
+        cal = db.get(ShiftCalendar, config.shift_calendar_id)
+        if cal is None or cal.project_id != proj.id:
+            raise HTTPException(status_code=404, detail="指定的班次日历不存在")
+        daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
+
+    products = [ProductOut.model_validate(p) for p in proj.products]
+    cal_map = _project_cal_map(proj)
+    job_id = str(uuid.uuid4())
+    cancel_event = threading.Event()
+    job_rec: dict[str, Any] = {
+        "job_id": job_id,
+        "alternative_id": alt.id,
+        "status": "pending",
+        "completed_reps": 0,
+        "total_reps": config.replications,
+        "cancel_event": cancel_event,
+        "run": None,
+        "error": None,
+        "created_at": time.monotonic(),
+    }
+    with _SIM_JOBS_LOCK:
+        _SIM_JOBS[job_id] = job_rec
+        out = _job_to_out(job_rec)
+
+    _SIM_EXECUTOR.submit(
+        _run_async_sim_worker,
+        job_id,
+        alt.id,
+        graph,
+        alt.customer_demand_per_day,
+        alt.available_time_sec_per_day,
+        config,
+        products,
+        daily_sec_override,
+        cal_map,
+    )
+    return out
+
+
+@router.get("/simulations/jobs/{job_id}", response_model=SimJobOut)
+def get_simulation_job(job_id: str) -> SimJobOut:
+    with _SIM_JOBS_LOCK:
+        job = _SIM_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="仿真任务不存在或已过期")
+        return _job_to_out(job)
+
+
+@router.post("/simulations/jobs/{job_id}/cancel", response_model=SimJobOut)
+def cancel_simulation_job(job_id: str) -> SimJobOut:
+    with _SIM_JOBS_LOCK:
+        job = _SIM_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="仿真任务不存在或已过期")
+        job["cancel_event"].set()
+        if job["status"] == "pending":
+            job["status"] = "cancelled"
+        return _job_to_out(job)
 
 
 @router.get("/alternatives/{alt_id}/simulations", response_model=list[SimulationRunOut])
@@ -1165,8 +1423,8 @@ def list_alternative_simulations(alt_id: str, db: Session = Depends(get_db)) -> 
     stmt = (
         select(SimulationRun)
         .where(SimulationRun.alternative_id == alt_id)
-        .order_by(SimulationRun.created_at.desc())
-        .limit(20)
+        .order_by(SimulationRun.created_at.desc(), SimulationRun.id.desc())
+        .limit(_SIM_HISTORY_LIMIT)
     )
     runs = list(db.scalars(stmt).all())
     return [_to_sim_run_out(r) for r in runs]
@@ -1208,14 +1466,6 @@ def get_vsm4_diagram(alt_id: str, db: Session = Depends(get_db)) -> Vsm4DiagramO
         existing_model=existing,
         is_main_baseline=alt.is_main,
     )
-    if row is None:
-        row = InformationFlowModel(
-            alternative_id=alt.id,
-            model_json=out.model.model_dump_json(),
-            digital_score=out.summary.digital_maturity_pct,
-        )
-        db.add(row)
-        db.commit()
     return out
 
 

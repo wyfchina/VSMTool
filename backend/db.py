@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from pathlib import Path
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
@@ -56,11 +56,28 @@ def get_session_factory() -> sessionmaker[Session]:
     return _session_factory
 
 
+# 轻量增量列迁移注册表：(表名, 列名, ALTER TABLE ADD COLUMN 子句)
+_SCHEMA_MIGRATIONS: list[tuple[str, str, str]] = []
+
+
+def _ensure_schema_migrations(engine: Engine) -> None:
+    """检查已有 SQLite 表并在缺失新增列时执行幂等 ALTER TABLE 迁移。"""
+    if not _SCHEMA_MIGRATIONS:
+        return
+    with engine.begin() as conn:
+        for table_name, col_name, col_def in _SCHEMA_MIGRATIONS:
+            cols = {row[1] for row in conn.execute(text(f"PRAGMA table_info({table_name})")).fetchall()}
+            if cols and col_name not in cols:
+                conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_def}"))
+
+
 def init_db() -> None:
-    """初始化所有数据表（含 Phase 2-3 预留表）。"""
+    """初始化所有数据表并执行轻量增量结构迁移。"""
     import backend.models  # noqa: F401
 
-    Base.metadata.create_all(bind=get_engine())
+    engine = get_engine()
+    Base.metadata.create_all(bind=engine)
+    _ensure_schema_migrations(engine)
 
 
 def get_db() -> Generator[Session, None, None]:

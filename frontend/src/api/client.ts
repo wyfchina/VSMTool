@@ -11,6 +11,7 @@ import type {
   ShiftWindow,
   SimCompareRequest,
   SimCompareResponse,
+  SimJob,
   SimulationConfig,
   SimulationRun,
   Vsm4DiagramModel,
@@ -246,6 +247,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(config),
     }),
+
+  startAsyncSimulation: (altId: string, config: SimulationConfig) =>
+    request<SimJob>(`/alternatives/${altId}/simulate/async`, {
+      method: 'POST',
+      body: JSON.stringify(config),
+    }),
+
+  getSimulationJob: (jobId: string) => request<SimJob>(`/simulations/jobs/${jobId}`),
+
+  cancelSimulationJob: (jobId: string) =>
+    request<SimJob>(`/simulations/jobs/${jobId}/cancel`, { method: 'POST' }),
 
   listSimulations: (altId: string) =>
     request<SimulationRun[]>(`/alternatives/${altId}/simulations`),

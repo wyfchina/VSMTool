@@ -12,6 +12,7 @@ import heapq
 import math
 import random
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from backend.kpi_engine import (
@@ -41,6 +42,10 @@ from backend.schemas import (
 
 def _mean(vals: list[float]) -> float:
     return sum(vals) / len(vals) if vals else 0.0
+
+
+class SimulationCancelledError(Exception):
+    """后台仿真任务被用户取消时抛出。"""
 
 
 def _percentile(vals: list[float], pct: float) -> float:
@@ -877,6 +882,7 @@ def _run_single_replication(
     disruption: DisruptionSpec | None = None,
     shift_calendars: dict[str, float] | None = None,
     product_keys: list[list[str]] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[
     ReplicationSummaryOut,
     list[ProcessSimMetricOut],
@@ -1753,6 +1759,8 @@ def _run_single_replication(
             push_ev(now + next_takt, "CUSTOMER_DEMAND", 0, 0)
 
         elif kind == "SAMPLE_WIP":
+            if cancel_check and cancel_check():
+                raise SimulationCancelledError("仿真已取消")
             explicit_bufs = {b.node_id: float(len(b.queue)) for b in buffers if b.explicit}
             total_wip = sum(float(len(b.queue)) for b in buffers)
             d_idx = day_index(now)
@@ -1884,6 +1892,8 @@ def run_discrete_simulation(
     daily_working_sec_override: float | None = None,
     disruption: DisruptionSpec | None = None,
     shift_calendars: dict[str, float] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> SimulationResultOut:
     """运行多随机种子蒙特卡洛离散事件仿真并聚合统计。"""
     avail_sec = daily_working_sec_override or available_time_sec_per_day
@@ -1954,6 +1964,8 @@ def run_discrete_simulation(
     agg_prod_ful: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
 
     for r in range(config.replications):
+        if cancel_check and cancel_check():
+            raise SimulationCancelledError("仿真已取消")
         seed = config.base_seed + r
         (
             rep_sum,
@@ -1979,7 +1991,10 @@ def run_discrete_simulation(
             disruption=disruption,
             shift_calendars=shift_calendars,
             product_keys=product_keys,
+            cancel_check=cancel_check,
         )
+        if progress_cb:
+            progress_cb(r + 1, config.replications)
         rep_summaries.append(rep_sum)
         all_proc.append(procs)
         all_buf.append(bufs)

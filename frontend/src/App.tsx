@@ -1,12 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
-import { ComparePanel } from './components/ComparePanel';
-import { InfoFlowPanel } from './components/InfoFlowPanel';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ProjectManagerModal } from './components/ProjectManagerModal';
-import { ResiliencePanel } from './components/ResiliencePanel';
 import { ResourceSettingsModal } from './components/ResourceSettingsModal';
-import { SimulationPanel } from './components/SimulationPanel';
 import { DiagnosticsDrawer } from './components/shell/DiagnosticsDrawer';
 import { NavRail, type ActiveTab } from './components/shell/NavRail';
 import { TopHeader } from './components/shell/TopHeader';
@@ -14,9 +10,24 @@ import { TimelineBar } from './components/TimelineBar';
 import { AppDialogs } from './components/ui/AppDialogs';
 import { Toaster } from './components/ui/Toaster';
 import { VsmCanvas } from './components/VsmCanvas';
-import { YamazumiChart } from './components/YamazumiChart';
 import { useUiStore } from './store/useUiStore';
 import { useVsmStore } from './store/useVsmStore';
+
+const InfoFlowPanel = lazy(() =>
+  import('./components/InfoFlowPanel').then((m) => ({ default: m.InfoFlowPanel })),
+);
+const YamazumiChart = lazy(() =>
+  import('./components/YamazumiChart').then((m) => ({ default: m.YamazumiChart })),
+);
+const ComparePanel = lazy(() =>
+  import('./components/ComparePanel').then((m) => ({ default: m.ComparePanel })),
+);
+const SimulationPanel = lazy(() =>
+  import('./components/SimulationPanel').then((m) => ({ default: m.SimulationPanel })),
+);
+const ResiliencePanel = lazy(() =>
+  import('./components/ResiliencePanel').then((m) => ({ default: m.ResiliencePanel })),
+);
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('canvas');
@@ -164,11 +175,15 @@ export function App() {
                 <TimelineBar />
               </div>
             )}
-            {activeTab === 'infoflow' && <InfoFlowPanel />}
-            {activeTab === 'yamazumi' && <YamazumiChart />}
-            {activeTab === 'compare' && <ComparePanel />}
-            {activeTab === 'simulation' && <SimulationPanel />}
-            {activeTab === 'resilience' && <ResiliencePanel />}
+            {activeTab !== 'canvas' && (
+              <Suspense fallback={<div className="panel-loading-fallback">正在加载分析面板...</div>}>
+                {activeTab === 'infoflow' && <InfoFlowPanel />}
+                {activeTab === 'yamazumi' && <YamazumiChart />}
+                {activeTab === 'compare' && <ComparePanel />}
+                {activeTab === 'simulation' && <SimulationPanel />}
+                {activeTab === 'resilience' && <ResiliencePanel />}
+              </Suspense>
+            )}
           </main>
         </div>
 

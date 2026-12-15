@@ -69,9 +69,6 @@ class Alternative(Base):
     simulation_runs: Mapped[list[SimulationRun]] = relationship(
         back_populates="alternative", cascade="all, delete-orphan"
     )
-    information_flows: Mapped[list[InformationFlow]] = relationship(
-        back_populates="alternative", cascade="all, delete-orphan"
-    )
     information_flow_model: Mapped[InformationFlowModel | None] = relationship(
         back_populates="alternative", cascade="all, delete-orphan", uselist=False
     )
@@ -127,24 +124,6 @@ class SimulationRun(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     alternative: Mapped[Alternative] = relationship(back_populates="simulation_runs")
-
-
-class InformationFlow(Base):
-    """VSM 4.0 信息流与数字化记录表（Phase 3 预留）。"""
-
-    __tablename__ = "information_flows"
-
-    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    alternative_id: Mapped[str] = mapped_column(
-        String(36), ForeignKey("alternatives.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    edge_id: Mapped[str] = mapped_column(String(100), nullable=False)
-    medium: Mapped[str] = mapped_column(String(40), default="manual", nullable=False)
-    frequency: Mapped[str] = mapped_column(String(64), default="daily", nullable=False)
-    usage_type: Mapped[str] = mapped_column(String(64), default="scheduling", nullable=False)
-    digital_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-
-    alternative: Mapped[Alternative] = relationship(back_populates="information_flows")
 
 
 class InformationFlowModel(Base):

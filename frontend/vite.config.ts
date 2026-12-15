@@ -15,5 +15,18 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('echarts') || id.includes('zrender')) return 'vendor-echarts';
+          if (id.includes('@xyflow')) return 'vendor-xyflow';
+          if (id.includes('@radix-ui')) return 'vendor-radix';
+          if (id.includes('elkjs')) return 'vendor-elk';
+          if (id.includes('react') || id.includes('zustand')) return 'vendor-react';
+          return undefined;
+        },
+      },
+    },
   },
 });
