@@ -382,13 +382,39 @@
 }
 
 /* =========================================================
-   2. 元素库悬浮面板 (.floating-palette)
+   2. 元素库悬浮面板 (.floating-palette) — 可移动、磁吸、变宽
    ========================================================= */
-.floating-palette {
+.fp-snap-preview {
   position: absolute;
+  border: 2px dashed var(--color-primary);
+  background: rgb(37 99 235 / 8%);
+  border-radius: var(--radius-lg);
+  pointer-events: none;
+  z-index: calc(var(--z-drawer) - 1);
+  transition: all 0.12s ease;
+}
+
+.fp-snap-preview.is-left {
   left: 12px;
   top: 82px;
-  width: 254px;
+  bottom: 72px;
+}
+
+.fp-snap-preview.is-right {
+  right: 12px;
+  top: 82px;
+  bottom: 72px;
+}
+
+.fp-snap-preview.is-top {
+  left: 12px;
+  right: 12px;
+  top: 80px;
+  height: 54px;
+}
+
+.floating-palette {
+  position: absolute;
   max-height: calc(100% - 154px);
   background: var(--color-surface);
   border: 1px solid var(--color-border);
@@ -398,19 +424,133 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transition: left 0.16s ease, right 0.16s ease, top 0.16s ease, width 0.12s ease;
+}
+
+.floating-palette.is-dragging {
+  transition: none;
+  user-select: none;
+  box-shadow: 0 16px 36px rgb(15 23 42 / 18%);
+}
+
+.floating-palette.is-dock-left {
+  left: 12px;
+  top: 82px;
+}
+
+.floating-palette.is-dock-right {
+  right: 12px;
+  top: 82px;
+}
+
+.floating-palette.is-float {
+  max-height: calc(100% - 96px);
+}
+
+.floating-palette.is-dock-top {
+  left: 12px;
+  right: 12px;
+  top: 80px;
+  width: auto;
+  max-height: none;
+  flex-direction: row;
+  align-items: center;
+  padding: 4px 8px;
+  gap: 8px;
+}
+
+.fp-resize-edge {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  width: 6px;
+  cursor: ew-resize;
+  z-index: 4;
+}
+
+.fp-resize-edge::after {
+  content: '';
+  position: absolute;
+  top: 20%;
+  bottom: 20%;
+  left: 2px;
+  width: 2px;
+  border-radius: 999px;
+  background: transparent;
+  transition: background 0.15s;
+}
+
+.fp-resize-edge:hover::after {
+  background: var(--color-primary);
+}
+
+.fp-resize-edge.is-right {
+  right: 0;
+}
+
+.fp-resize-edge.is-left {
+  left: 0;
 }
 
 .fp-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px 6px;
+  gap: 6px;
+  padding: 9px 10px 6px;
+  flex-shrink: 0;
+}
+
+.fp-header.is-draggable {
+  cursor: grab;
+  user-select: none;
+}
+
+.fp-header.is-draggable:active {
+  cursor: grabbing;
+}
+
+.fp-drag-grip {
+  color: var(--color-text-subtle);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .fp-title {
+  flex: 1;
   font-size: 13px;
   font-weight: 600;
   color: var(--color-text);
+  white-space: nowrap;
+}
+
+.fp-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.fp-dock-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.fp-dock-btn:hover {
+  background: var(--color-canvas);
+  color: var(--color-text);
+}
+
+.fp-dock-btn.is-on {
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
 }
 
 .fp-close-btn {
@@ -424,6 +564,7 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .fp-close-btn:hover {
@@ -444,6 +585,11 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--color-border-strong);
   background: var(--color-surface-subtle);
+}
+
+.fp-search-box.is-compact {
+  height: 28px;
+  width: 112px;
 }
 
 .fp-search-box:focus-within {
@@ -474,6 +620,12 @@
   font-size: 11px;
   font-weight: 600;
   color: var(--color-text-muted);
+}
+
+.fp-mini-divider {
+  height: 1px;
+  background: var(--color-border);
+  margin: 6px 8px;
 }
 
 .fp-grid {
@@ -530,8 +682,15 @@
   color: var(--color-text-muted);
 }
 
+.fp-footer-row.is-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
 .fp-footer-row select {
   flex: 1;
+  min-width: 0;
   height: 26px;
   padding: 0 6px;
   border-radius: var(--radius-sm);
@@ -548,6 +707,113 @@
   font-size: 11px;
   padding: 0;
   cursor: pointer;
+  align-self: flex-end;
+}
+
+/* 极窄单列图标条模式 */
+.floating-palette.is-mini .fp-header {
+  justify-content: space-between;
+  padding: 8px 8px 4px;
+}
+
+.floating-palette.is-mini .fp-item {
+  padding: 5px 2px;
+}
+
+.floating-palette.is-mini .fp-footer {
+  padding: 6px;
+}
+
+/* 顶部磁吸横条模式 */
+.floating-palette.is-dock-top .fp-header {
+  padding: 4px 4px 4px 2px;
+  border-right: 1px solid var(--color-border);
+  padding-right: 10px;
+}
+
+.floating-palette.is-dock-top .fp-header .fp-header-actions,
+.floating-palette.is-dock-top .fp-header .fp-close-btn {
+  display: none;
+}
+
+.fp-top-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fp-top-strip {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding: 2px 0;
+}
+
+.fp-top-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.fp-top-sep {
+  width: 1px;
+  height: 22px;
+  margin: 0 4px;
+  background: var(--color-border);
+}
+
+.fp-top-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: grab;
+  transition: background 0.12s, border-color 0.12s;
+}
+
+.fp-top-item:hover {
+  background: var(--color-surface-subtle);
+  border-color: var(--color-border);
+  color: var(--color-text);
+}
+
+.vsm-node-badge-v2.is-sm {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+}
+
+.fp-top-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding-left: 8px;
+  border-left: 1px solid var(--color-border);
+}
+
+.fp-top-edge-select {
+  height: 28px;
+  max-width: 112px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-surface);
+  font-size: 11px;
+  color: var(--color-text);
 }
 
 /* =========================================================
