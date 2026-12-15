@@ -51,6 +51,8 @@ export interface UiState {
   unsavedGuardModal: UnsavedGuardState | null;
   diagnosticsOpen: boolean;
   shortcutsHelpOpen: boolean;
+  paletteOpen: boolean;
+  canvasTool: 'select' | 'pan';
 
   pushToast: (message: string, variant?: ToastVariant) => void;
   dismissToast: (id: string) => void;
@@ -63,6 +65,9 @@ export interface UiState {
   setDiagnosticsOpen: (open: boolean) => void;
   toggleDiagnostics: () => void;
   setShortcutsHelpOpen: (open: boolean) => void;
+  setPaletteOpen: (open: boolean) => void;
+  togglePalette: () => void;
+  setCanvasTool: (tool: 'select' | 'pan') => void;
 }
 
 let toastSeq = 0;
@@ -74,6 +79,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   unsavedGuardModal: null,
   diagnosticsOpen: false,
   shortcutsHelpOpen: false,
+  paletteOpen: true,
+  canvasTool: 'select',
 
   pushToast: (message, variant = 'info') => {
     const id = `toast-${++toastSeq}-${Date.now()}`;
@@ -131,4 +138,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   setDiagnosticsOpen: (open) => set({ diagnosticsOpen: open }),
   toggleDiagnostics: () => set((s) => ({ diagnosticsOpen: !s.diagnosticsOpen })),
   setShortcutsHelpOpen: (open) => set({ shortcutsHelpOpen: open }),
+  setPaletteOpen: (open) => set({ paletteOpen: open }),
+  togglePalette: () => set((s) => ({ paletteOpen: !s.paletteOpen })),
+  setCanvasTool: (tool) => set({ canvasTool: tool }),
 }));

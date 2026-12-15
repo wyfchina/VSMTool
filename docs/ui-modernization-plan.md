@@ -163,11 +163,11 @@
 
 ## 6. 分期实施
 
-| 期 | 范围 | 主要文件 | 完成标准 |
-| :--- | :--- | :--- | :--- |
-| ① | 令牌层、外壳（导航栏 + 顶栏 + 导入/导出下拉）、KPI 卡、诊断抽屉、Toast | `styles/tokens.css`、`App.tsx`、新增 `AppShell` / `KpiBar` / `DiagnosticsDrawer` / `Toaster` | 所有模块可切换，原有功能入口不丢失，`window.alert` 清零 |
-| ② | 节点卡片、元素库悬浮面板、属性栏分页签、画布悬浮工具条 | `nodes/VsmNodes.tsx`、`VsmCanvas.tsx`、`InspectorPanel.tsx` | 节点字段符合 §5.2，属性栏全部原有字段可编辑 |
-| ③ | 时间梯抽屉、快捷键与帮助面板、空状态/骨架屏、其余 5 个模块页套用令牌 | `TimelineBar.tsx`、`YamazumiChart.tsx`、`InfoFlowPanel.tsx` 等 | 悬停联动生效，5 个模块页无旧色值残留 |
+| 期 | 范围 | 主要文件 | 完成标准 | 状态 |
+| :--- | :--- | :--- | :--- | :--- |
+| ① | 令牌层、外壳（导航栏 + 顶栏 + 导入/导出下拉）、KPI 卡、诊断抽屉、Toast | `styles/tokens.css`、`App.tsx`、新增 `AppShell` / `KpiBar` / `DiagnosticsDrawer` / `Toaster` | 所有模块可切换，原有功能入口不丢失，`window.alert` 清零 | **已完成** |
+| ② | 节点卡片、元素库悬浮面板、属性栏分页签、画布悬浮工具条 | `nodes/VsmNodes.tsx`、`VsmCanvas.tsx`、`canvas/`、`inspector/`、`styles/canvas-v2.css` | 节点字段符合 §5.2，属性栏全部原有字段可编辑 | **已完成** |
+| ③ | 时间梯抽屉、快捷键与帮助面板、空状态/骨架屏、其余 5 个模块页套用令牌 | `TimelineBar.tsx`、`YamazumiChart.tsx`、`InfoFlowPanel.tsx` 等 | 悬停联动生效，5 个模块页无旧色值残留 | 待实施 |
 
 **每期验证**：`npm run build` 通过；`pytest` 回归不受影响（不改后端）；用 SKU-A100 与 VALVE-X200 两个校准案例导入后截图对比，确认数值显示与接口结果一致。
 

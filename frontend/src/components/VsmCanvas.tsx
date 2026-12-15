@@ -3,43 +3,41 @@ import {
   Background,
   BackgroundVariant,
   ConnectionMode,
-  Controls,
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
   useReactFlow,
   type Edge,
   type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import {
-  LayoutGrid,
-  Maximize2,
-  PanelLeftClose,
-  PanelLeftOpen,
-  Redo2,
-  Trash2,
-  Undo2,
-} from 'lucide-react';
+import { useUiStore } from '../store/useUiStore';
 import { useVsmStore } from '../store/useVsmStore';
 import type { FlowKind, NodeType, VsmEdgeData, VsmNodeData } from '../types/vsm';
-import { PALETTE_ITEMS, vsmNodeTypes } from './nodes/VsmNodes';
-import { FLOW_STYLE_META, vsmEdgeTypes } from './edges/VsmEdge';
-import { CanvasContextMenu, type ContextMenuTarget } from './CanvasContextMenu';
-import { KpiFloatingBar } from './shell/KpiFloatingBar';
 import {
   findNearestMaterialEdge,
   getNodeFallbackSize,
   MATERIAL_FLOW_KINDS,
   MATERIAL_NODE_TYPES,
 } from '../utils/edgeGeometry';
+import { CanvasContextMenu, type ContextMenuTarget } from './CanvasContextMenu';
+import { FloatingPalette } from './canvas/FloatingPalette';
+import { FloatingToolbar } from './canvas/FloatingToolbar';
+import { FLOW_STYLE_META, vsmEdgeTypes } from './edges/VsmEdge';
+import { vsmNodeTypes } from './nodes/VsmNodes';
+import { KpiFloatingBar } from './shell/KpiFloatingBar';
 
 function CanvasInner() {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const draggingPaletteTypeRef = useRef<NodeType | null>(null);
-  const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget>(null);
+  const [showMiniMap, setShowMiniMap] = useState(true);
   const { screenToFlowPosition, fitView } = useReactFlow();
+
+  const canvasTool = useUiStore((s) => s.canvasTool);
+  const setCanvasTool = useUiStore((s) => s.setCanvasTool);
+  const togglePalette = useUiStore((s) => s.togglePalette);
 
   const nodes = useVsmStore((s) => s.nodes);
   const edges = useVsmStore((s) => s.edges);
@@ -49,20 +47,23 @@ function CanvasInner() {
   const onReconnect = useVsmStore((s) => s.onReconnect);
   const setSelectedNode = useVsmStore((s) => s.setSelectedNode);
   const setSelectedEdge = useVsmStore((s) => s.setSelectedEdge);
-  const selectedNodeId = useVsmStore((s) => s.selectedNodeId);
-  const selectedEdgeId = useVsmStore((s) => s.selectedEdgeId);
   const addNode = useVsmStore((s) => s.addNode);
   const spliceNodeOntoEdge = useVsmStore((s) => s.spliceNodeOntoEdge);
   const setHighlightedEdge = useVsmStore((s) => s.setHighlightedEdge);
   const deleteSelected = useVsmStore((s) => s.deleteSelected);
   const runAutoLayout = useVsmStore((s) => s.runAutoLayout);
-  const defaultEdgeFlowKind = useVsmStore((s) => s.defaultEdgeFlowKind);
-  const setDefaultEdgeFlowKind = useVsmStore((s) => s.setDefaultEdgeFlowKind);
   const undo = useVsmStore((s) => s.undo);
   const redo = useVsmStore((s) => s.redo);
   const recordDragHistory = useVsmStore((s) => s.recordDragHistory);
-  const past = useVsmStore((s) => s.past);
-  const future = useVsmStore((s) => s.future);
+
+  const handleAutoLayout = useCallback(async () => {
+    await runAutoLayout();
+    window.setTimeout(() => fitView({ padding: 0.14, duration: 300 }), 60);
+  }, [fitView, runAutoLayout]);
+
+  const handleFitView = useCallback(() => {
+    void fitView({ padding: 0.14, duration: 250 });
+  }, [fitView]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -76,24 +77,54 @@ function CanvasInner() {
       ) {
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === 'z') {
         e.preventDefault();
         if (e.shiftKey) {
           redo();
         } else {
           undo();
         }
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+      } else if ((e.ctrlKey || e.metaKey) && key === 'y') {
         e.preventDefault();
         redo();
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         deleteSelected();
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.shiftKey && key === 'l') {
+          e.preventDefault();
+          void handleAutoLayout();
+        } else if (e.shiftKey && (e.code === 'Digit1' || e.key === '!')) {
+          e.preventDefault();
+          handleFitView();
+        } else if (!e.shiftKey && key === 'v') {
+          e.preventDefault();
+          setCanvasTool('select');
+        } else if (!e.shiftKey && key === 'h') {
+          e.preventDefault();
+          setCanvasTool('pan');
+        } else if (!e.shiftKey && key === 'a') {
+          e.preventDefault();
+          togglePalette();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [undo, redo, deleteSelected]);
+  }, [undo, redo, deleteSelected, handleAutoLayout, handleFitView, setCanvasTool, togglePalette]);
+
+  const onDragStartNode = useCallback((type: NodeType, e: React.DragEvent) => {
+    draggingPaletteTypeRef.current = type;
+    e.dataTransfer.setData('application/vsm-node-type', type);
+    e.dataTransfer.effectAllowed = 'move';
+  }, []);
+
+  const onDragEndNode = useCallback(() => {
+    draggingPaletteTypeRef.current = null;
+    setHighlightedEdge(null);
+  }, [setHighlightedEdge]);
 
   const onDragOver = useCallback(
     (event: React.DragEvent) => {
@@ -184,146 +215,14 @@ function CanvasInner() {
     [edges, isIsolatedMaterialNode, nodes, setHighlightedEdge, spliceNodeOntoEdge],
   );
 
-  const handleAutoLayout = async () => {
-    await runAutoLayout();
-    window.setTimeout(() => fitView({ padding: 0.14, duration: 300 }), 60);
-  };
-
   return (
     <div className="canvas-shell">
-      {/* 左侧 VSM 图元工具箱（支持收拢/展开） */}
-      {leftCollapsed ? (
-        <button
-          type="button"
-          className="sidebar-collapsed-strip is-left"
-          onClick={() => setLeftCollapsed(false)}
-          title="展开左侧图元栏"
-        >
-          <PanelLeftOpen size={15} />
-          <span>图元库</span>
-        </button>
-      ) : (
-        <aside className="palette-rail">
-          <div className="rail-header-row">
-            <div className="rail-title">图元库</div>
-            <button
-              type="button"
-              className="sidebar-toggle-btn"
-              onClick={() => setLeftCollapsed(true)}
-              title="收起左侧图元栏"
-            >
-              <PanelLeftClose size={15} />
-            </button>
-          </div>
-          <div className="rail-section">
-            <div className="rail-title">拖拽或点击添加</div>
-          <div className="palette-list">
-            {PALETTE_ITEMS.map((item) => {
-              const Icon = item.icon;
-              return (
-                <button
-                  key={item.type}
-                  type="button"
-                  draggable
-                  onDragStart={(e) => {
-                    draggingPaletteTypeRef.current = (item.type ?? 'process') as NodeType;
-                    e.dataTransfer.setData('application/vsm-node-type', item.type ?? 'process');
-                    e.dataTransfer.effectAllowed = 'move';
-                  }}
-                  onDragEnd={() => {
-                    draggingPaletteTypeRef.current = null;
-                    setHighlightedEdge(null);
-                  }}
-                  onClick={() => addNode((item.type ?? 'process') as NodeType)}
-                  className="palette-btn"
-                  title={`点击或拖拽添加${item.label}`}
-                >
-                  <Icon size={16} />
-                  <div>
-                    <div className="palette-btn-title">{item.label}</div>
-                    <div className="palette-btn-hint">{item.hint}</div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="rail-section">
-          <div className="rail-title">默认连线类型</div>
-          <select
-            className="select-input"
-            value={defaultEdgeFlowKind}
-            onChange={(e) => setDefaultEdgeFlowKind(e.target.value as FlowKind)}
-          >
-            {Object.entries(FLOW_STYLE_META).map(([k, m]) => (
-              <option key={k} value={k}>
-                {m.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="rail-section">
-          <div className="rail-title">画布操作</div>
-          <div className="undo-redo-row">
-            <button
-              type="button"
-              className="action-btn"
-              onClick={undo}
-              disabled={past.length === 0}
-              title="撤销 (Ctrl+Z)"
-            >
-              <Undo2 size={14} /> 撤销
-            </button>
-            <button
-              type="button"
-              className="action-btn"
-              onClick={redo}
-              disabled={future.length === 0}
-              title="重做 (Ctrl+Y)"
-            >
-              <Redo2 size={14} /> 重做
-            </button>
-          </div>
-          <button type="button" className="action-btn" onClick={handleAutoLayout}>
-            <LayoutGrid size={14} /> elkjs 自动排版
-          </button>
-          <button
-            type="button"
-            className="action-btn"
-            onClick={() => fitView({ padding: 0.14, duration: 250 })}
-          >
-            <Maximize2 size={14} /> 适应画布视图
-          </button>
-          {(selectedNodeId || selectedEdgeId) && (
-            <button type="button" className="action-btn btn-danger-outline" onClick={deleteSelected}>
-              <Trash2 size={14} /> 删除选中元素
-            </button>
-          )}
-        </div>
-
-        <div className="rail-section legend-box">
-          <div className="rail-title">连线图例</div>
-          {Object.entries(FLOW_STYLE_META).map(([k, m]) => (
-            <div key={k} className="legend-row">
-              <span
-                className="legend-line"
-                style={{
-                  borderTopColor: m.color,
-                  borderTopStyle: m.strokeDasharray ? 'dashed' : 'solid',
-                }}
-              />
-              <span>{m.label}</span>
-            </div>
-          ))}
-        </div>
-      </aside>
-      )}
-
-      {/* React Flow 画布主体 */}
-      <div className="canvas-viewport" ref={wrapperRef} id="vsm-canvas-capture">
-        {/* 各类流向 SVG 箭头定义 */}
+      <div
+        className="canvas-viewport"
+        ref={wrapperRef}
+        id="vsm-canvas-capture"
+        style={{ cursor: canvasTool === 'pan' ? 'grab' : 'default' }}
+      >
         <svg style={{ position: 'absolute', width: 0, height: 0 }}>
           <defs>
             {Object.entries(FLOW_STYLE_META).map(([kind, meta]) => (
@@ -360,6 +259,10 @@ function CanvasInner() {
           nodeTypes={vsmNodeTypes}
           edgeTypes={vsmEdgeTypes}
           connectionMode={ConnectionMode.Loose}
+          panOnDrag={canvasTool === 'pan' ? true : [1, 2]}
+          selectionOnDrag={canvasTool === 'select'}
+          selectionMode={SelectionMode.Partial}
+          multiSelectionKeyCode="Shift"
           onNodesChange={onNodesChange}
           onEdgesChange={onEdgesChange}
           onConnect={onConnect}
@@ -403,36 +306,42 @@ function CanvasInner() {
           deleteKeyCode={null}
         >
           <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#cbd5e1" />
-          <Controls showInteractive={false} />
-          <MiniMap
-            zoomable
-            pannable
-            nodeColor={(n) => {
-              if (n.type === 'process') return '#1d4ed8';
-              if (n.type === 'assembly_process') return '#4f46e5';
-              if (n.type === 'lead_process') return '#0369a1';
-              if (n.type === 'inventory') return '#d97706';
-              if (n.type === 'fifo_lane') return '#0284c7';
-              if (n.type === 'supermarket') return '#059669';
-              if (n.type === 'control') return '#475569';
-              if (n.type === 'transport_node' || n.type === 'internal_transport') return '#0f766e';
-              if (n.type === 'heijunka') return '#6366f1';
-              if (n.type === 'kaizen') return '#eab308';
-              if (n.type === 'worker_pool') return '#0d9488';
-              if (n.type === 'comment') return '#94a3b8';
-              return '#7c3aed';
-            }}
-          />
+          {showMiniMap && (
+            <MiniMap
+              zoomable
+              pannable
+              nodeColor={(n) => {
+                if (n.type === 'process' || n.type === 'assembly_process' || n.type === 'lead_process')
+                  return '#2563eb';
+                if (n.type === 'inventory') return '#d97706';
+                if (n.type === 'fifo_lane') return '#0284c7';
+                if (n.type === 'supermarket') return '#059669';
+                if (n.type === 'control' || n.type === 'heijunka') return '#4f46e5';
+                if (n.type === 'transport_node' || n.type === 'internal_transport') return '#475569';
+                if (n.type === 'kaizen') return '#eab308';
+                if (n.type === 'customer' || n.type === 'worker_pool') return '#0d9488';
+                if (n.type === 'comment') return '#94a3b8';
+                return '#7c3aed';
+              }}
+            />
+          )}
         </ReactFlow>
 
         <CanvasContextMenu
           menu={contextMenu}
           onClose={() => setContextMenu(null)}
-          onAutoLayout={handleAutoLayout}
-          onFitView={() => fitView({ padding: 0.14, duration: 250 })}
+          onAutoLayout={() => void handleAutoLayout()}
+          onFitView={handleFitView}
         />
 
         <KpiFloatingBar />
+        <FloatingPalette onDragStartNode={onDragStartNode} onDragEndNode={onDragEndNode} />
+        <FloatingToolbar
+          onAutoLayout={() => void handleAutoLayout()}
+          onFitView={handleFitView}
+          showMiniMap={showMiniMap}
+          onToggleMiniMap={() => setShowMiniMap((v) => !v)}
+        />
       </div>
     </div>
   );

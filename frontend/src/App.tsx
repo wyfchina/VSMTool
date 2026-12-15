@@ -50,6 +50,7 @@ export function App() {
   const toggleDiagnostics = useUiStore((s) => s.toggleDiagnostics);
   const setDiagnosticsOpen = useUiStore((s) => s.setDiagnosticsOpen);
   const setShortcutsHelpOpen = useUiStore((s) => s.setShortcutsHelpOpen);
+  const setPaletteOpen = useUiStore((s) => s.setPaletteOpen);
 
   useEffect(() => {
     void init();
@@ -91,12 +92,20 @@ export function App() {
       } else if (e.key === 'Escape') {
         setDiagnosticsOpen(false);
         setShortcutsHelpOpen(false);
+        setPaletteOpen(false);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentAlternative, saveCurrentAlternative, toggleDiagnostics, setDiagnosticsOpen, setShortcutsHelpOpen]);
+  }, [
+    currentAlternative,
+    saveCurrentAlternative,
+    toggleDiagnostics,
+    setDiagnosticsOpen,
+    setShortcutsHelpOpen,
+    setPaletteOpen,
+  ]);
 
   useEffect(() => {
     if (!dirty) return;

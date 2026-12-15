@@ -151,6 +151,7 @@ export interface VsmState {
   deleteEdgeById: (edgeId: string) => void;
   deleteSelected: () => void;
   runAutoLayout: () => Promise<void>;
+  alignSelectedNodesHorizontally: () => boolean;
   recordDragHistory: () => void;
   undo: () => void;
   redo: () => void;
@@ -1168,6 +1169,29 @@ export const useVsmStore = create<VsmState>((set, get) => {
       const laid = await autoLayoutVsm(get().nodes, get().edges);
       set({ nodes: laid, dirty: true, toast: '已完成 elkjs 自动排版' });
       scheduleRecalc();
+    },
+
+    alignSelectedNodesHorizontally: () => {
+      const nodes = get().nodes;
+      const selected = nodes.filter((n) => n.selected);
+      if (selected.length < 2) return false;
+      pushHistory('水平对齐节点');
+      const getHeight = (n: Node<VsmNodeData>) =>
+        n.measured?.height ?? getNodeFallbackSize(n.type).height;
+      const avgCenterY =
+        selected.reduce((acc, n) => acc + n.position.y + getHeight(n) / 2, 0) / selected.length;
+      const selectedIds = new Set(selected.map((n) => n.id));
+      set({
+        nodes: nodes.map((n) =>
+          selectedIds.has(n.id)
+            ? { ...n, position: { ...n.position, y: Math.round(avgCenterY - getHeight(n) / 2) } }
+            : n,
+        ),
+        dirty: true,
+        toast: `已将 ${selected.length} 个节点水平对齐`,
+      });
+      scheduleRecalc();
+      return true;
     },
 
     recordDragHistory: () => {
