@@ -1,0 +1,326 @@
+"""VSMTool 本地 stdio MCP Server 端到端回归测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from backend.config import OUTPUT_DIR, ROOT_DIR
+
+EXPECTED_TOOLS = {
+    "list_projects",
+    "get_alternative",
+    "create_vsm_project",
+    "clone_alternative",
+    "patch_alternative_graph",
+    "calculate_vsm_kpis",
+    "run_discrete_simulation",
+    "compare_alternatives",
+    "run_resilience_analysis",
+    "export_alternative_artifact",
+}
+
+
+class _McpSubprocessClient:
+    def __init__(self, db_path: Path) -> None:
+        env = os.environ.copy()
+        env["VSMTOOL_DB_PATH"] = str(db_path)
+        env["PYTHONPATH"] = str(ROOT_DIR)
+        env["PYTHONUTF8"] = "1"
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "backend.mcp_server"],
+            cwd=str(ROOT_DIR),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        self._next_id = 1
+
+    def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
+        assert self.proc.stdin is not None
+        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        req_id = self._next_id
+        self._next_id += 1
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}
+        self.proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self.proc.stdin.flush()
+        raw_line = self.proc.stdout.readline()
+        assert raw_line, f"MCP 服务提前退出，stderr={self.proc.stderr.read() if self.proc.stderr else ''}"
+        resp = json.loads(raw_line)
+        assert resp["id"] == req_id
+        return resp
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> tuple[bool, Any]:
+        resp = self.request("tools/call", {"name": name, "arguments": arguments})
+        assert "result" in resp, f"MCP 返回错误：{resp}"
+        res = resp["result"]
+        text = res["content"][0]["text"]
+        is_err = bool(res.get("isError"))
+        if is_err:
+            return True, text
+        return False, json.loads(text)
+
+    def close(self) -> int:
+        if self.proc.stdin and not self.proc.stdin.closed:
+            self.proc.stdin.close()
+        rc = self.proc.wait(timeout=10)
+        return rc
+
+
+def _build_sample_graph() -> dict[str, Any]:
+    return {
+        "nodes": [
+            {
+                "id": "sup-1",
+                "type": "supplier",
+                "position": {"x": 0, "y": 0},
+                "data": {"label": "原料供应商", "deliveryFrequencyDays": 5, "batchSize": 1000, "reliabilityPct": 95},
+            },
+            {
+                "id": "inv-0",
+                "type": "inventory",
+                "position": {"x": 0, "y": 0},
+                "data": {"label": "原料仓", "quantity": 600, "maxCapacity": 1200},
+            },
+            {
+                "id": "proc-1",
+                "type": "process",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "label": "CNC 加工",
+                    "cycleTimeSec": 85,
+                    "changeoverTimeSec": 1800,
+                    "batchSize": 100,
+                    "machines": 1,
+                    "operators": 1,
+                    "uptimePct": 92,
+                    "yieldPct": 98,
+                },
+            },
+            {
+                "id": "inv-1",
+                "type": "inventory",
+                "position": {"x": 0, "y": 0},
+                "data": {"label": "半成品缓存", "quantity": 400, "maxCapacity": 1000},
+            },
+            {
+                "id": "proc-2",
+                "type": "process",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "label": "装配包装",
+                    "cycleTimeSec": 50,
+                    "changeoverTimeSec": 600,
+                    "batchSize": 100,
+                    "machines": 1,
+                    "operators": 1,
+                    "uptimePct": 96,
+                    "yieldPct": 99,
+                    "dataSource": "stopwatch",
+                },
+            },
+            {
+                "id": "cust-1",
+                "type": "customer",
+                "position": {"x": 0, "y": 0},
+                "data": {"label": "总装客户", "dailyDemand": 300},
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "sup-1", "target": "inv-0", "data": {"flowKind": "transport"}},
+            {"id": "e2", "source": "inv-0", "target": "proc-1", "data": {"flowKind": "push"}},
+            {"id": "e3", "source": "proc-1", "target": "inv-1", "data": {"flowKind": "push"}},
+            {"id": "e4", "source": "inv-1", "target": "proc-2", "data": {"flowKind": "push"}},
+            {"id": "e5", "source": "proc-2", "target": "cust-1", "data": {"flowKind": "push"}},
+        ],
+    }
+
+
+def test_mcp_server_end_to_end(tmp_path: Path) -> None:
+    db_path = tmp_path / "mcp_e2e.db"
+    client = _McpSubprocessClient(db_path)
+    exported_files: list[Path] = []
+    try:
+        init_resp = client.request("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}})
+        assert init_resp["result"]["serverInfo"]["name"] == "vsmtool"
+
+        client.notify("notifications/initialized")
+        ping_resp = client.request("ping")
+        assert ping_resp["result"] == {}
+
+        tools_resp = client.request("tools/list")
+        tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+        assert EXPECTED_TOOLS.issubset(tool_names)
+
+        # 1. 创建项目：自动布局 + 自动补标 estimate
+        is_err, created = client.call_tool(
+            "create_vsm_project",
+            {
+                "name": "MCP 测试产线",
+                "description": "自动化端到端验证",
+                "customer_demand_per_day": 300,
+                "available_time_sec_per_day": 28800,
+                "graph": _build_sample_graph(),
+            },
+        )
+        assert not is_err
+        proj_id = created["project_id"]
+        main_alt_id = created["alternative_id"]
+        assert created["annotated_estimate_nodes"] == 5  # proc-2 已有 stopwatch，其余 5 个节点补标 estimate
+        assert created["kpis"]["takt_time_sec"] == 96.0
+        assert created["kpis"]["bottleneck_label"] == "CNC 加工"
+
+        # 2. 列表与方案读取校验坐标自动排布与来源标签
+        is_err, listed = client.call_tool("list_projects", {"include_alternatives": True})
+        assert not is_err and listed["count"] == 1
+        assert listed["projects"][0]["id"] == proj_id
+
+        is_err, alt_detail = client.call_tool("get_alternative", {"alternative_id": main_alt_id})
+        assert not is_err
+        pos_by_id = {n["id"]: n["position"] for n in alt_detail["alternative"]["graph"]["nodes"]}
+        data_by_id = {n["id"]: n["data"] for n in alt_detail["alternative"]["graph"]["nodes"]}
+        assert pos_by_id["sup-1"]["x"] < pos_by_id["proc-1"]["x"] < pos_by_id["proc-2"]["x"] < pos_by_id["cust-1"]["x"]
+        assert data_by_id["proc-1"]["dataSource"] == "estimate"
+        assert data_by_id["proc-2"]["dataSource"] == "stopwatch"
+
+        # 3. 主基线保护检查
+        is_err, err_msg = client.call_tool(
+            "patch_alternative_graph",
+            {
+                "alternative_id": main_alt_id,
+                "upsert_nodes": [
+                    {
+                        "id": "proc-1",
+                        "type": "process",
+                        "position": pos_by_id["proc-1"],
+                        "data": {**data_by_id["proc-1"], "cycleTimeSec": 60},
+                    }
+                ],
+            },
+        )
+        assert is_err and "主基线" in err_msg
+
+        # 4. 克隆改善方案并增量修改瓶颈参数
+        is_err, cloned = client.call_tool(
+            "clone_alternative",
+            {"alternative_id": main_alt_id, "name": "To-Be 瓶颈改善"},
+        )
+        assert not is_err
+        tobe_id = cloned["cloned_alternative"]["id"]
+
+        is_err, patched = client.call_tool(
+            "patch_alternative_graph",
+            {
+                "alternative_id": tobe_id,
+                "upsert_nodes": [
+                    {
+                        "id": "proc-1",
+                        "type": "process",
+                        "position": pos_by_id["proc-1"],
+                        "data": {**data_by_id["proc-1"], "cycleTimeSec": 55, "changeoverTimeSec": 600},
+                    },
+                    {
+                        "id": "inv-1",
+                        "type": "inventory",
+                        "position": pos_by_id["inv-1"],
+                        "data": {**data_by_id["inv-1"], "quantity": 180},
+                    },
+                ],
+            },
+        )
+        assert not is_err
+        assert patched["kpis"]["total_lead_time_days"] < created["kpis"]["total_lead_time_days"]
+
+        # 5. 无状态 KPI 计算与单方案仿真
+        is_err, stateless_kpi = client.call_tool(
+            "calculate_vsm_kpis",
+            {
+                "graph": _build_sample_graph(),
+                "customer_demand_per_day": 300,
+                "available_time_sec_per_day": 28800,
+            },
+        )
+        assert not is_err and stateless_kpi["kpis"]["bottleneck_label"] == "CNC 加工"
+
+        for aid in (main_alt_id, tobe_id):
+            is_err, sim_out = client.call_tool(
+                "run_discrete_simulation",
+                {
+                    "alternative_id": aid,
+                    "config": {"sim_days": 8, "warmup_days": 2, "replications": 2, "base_seed": 42},
+                    "save_run": True,
+                },
+            )
+            assert not is_err
+            assert sim_out["saved"] is True
+            assert sim_out["result"]["avg_daily_throughput"] > 0
+
+        # 6. 多方案静态 + 仿真对比
+        is_err, cmp_out = client.call_tool(
+            "compare_alternatives",
+            {
+                "project_id": proj_id,
+                "include_simulation": True,
+                "use_latest_saved_sim": True,
+            },
+        )
+        assert not is_err
+        assert len(cmp_out["static_compare"]["items"]) == 2
+        assert len(cmp_out["simulation_compare"]["items"]) == 2
+
+        # 7. 韧性评估
+        is_err, res_out = client.call_tool(
+            "run_resilience_analysis",
+            {
+                "alternative_id": tobe_id,
+                "name": "CNC 故障韧性测试",
+                "disruption": {
+                    "disruption_type": "machine_breakdown",
+                    "target_node_id": "proc-1",
+                    "start_day": 3.0,
+                    "duration_days": 2.0,
+                    "severity": 1.0,
+                },
+                "sim_days": 8.0,
+                "warmup_days": 2.0,
+                "replications": 2,
+                "compare_strategies": False,
+                "save_scenario": True,
+            },
+        )
+        assert not is_err
+        assert 0.0 <= res_out["result"]["resilience_score"] <= 100.0
+        assert res_out["saved"] is True
+
+        # 8. 导出 JSON 与 Excel 报告到 output/（验证路径安全并清理临时导出文件）
+        for fmt, fname in (("json", "_mcp_test_export.vsm.json"), ("excel", "_mcp_test_export.xlsx")):
+            is_err, exp_out = client.call_tool(
+                "export_alternative_artifact",
+                {"alternative_id": tobe_id, "format": fmt, "filename": fname},
+            )
+            assert not is_err
+            exp_path = Path(exp_out["file_path"]).resolve()
+            exported_files.append(exp_path)
+            assert exp_path.is_relative_to(OUTPUT_DIR.resolve())
+            assert exp_path.exists() and exp_out["size_bytes"] > 0
+
+        rc = client.close()
+        assert rc == 0
+    finally:
+        for f in exported_files:
+            if f.exists():
+                f.unlink()
+        if client.proc.poll() is None:
+            client.proc.kill()

@@ -118,4 +118,5 @@ VSMTool/
 ### Phase 4（可选）：AI 自然语言生成与优化建议
 - **自然语言建图与修改**：通过结构化 Tool/JSON Schema，将业务描述（例如“3 道工序冲压-焊接-喷涂，客户日需求 240 件，焊接换型 30 分钟”）直接生成或增量修改标准 VSM 图谱 JSON。
 - **约束感知诊断与改善建议**：基于静态山积图、瓶颈负载与 Phase 2/3 仿真证据，输出可量化复算的精益改善方案（如 SMED 缩短换型、合并工位平衡节拍、推改拉设置超市缓冲），并遵循「分析与建议归 AI、方案采纳与业务担责归人」的门控确认机制，一键派生为新的 `Alternative` 候选方案供人审核验证。
+- **零依赖本地 MCP Server（`backend/mcp_server.py`）**：基于 Python 标准库实现 MCP `stdio` JSON-RPC 2.0 协议，直接复用 `kpi_engine`、`sim_engine`、`comparison`、`resilience_engine` 与 `excel_io`，通过 `SQLite WAL + busy_timeout=5000` 与本地 Web 服务共享 `output/vsmtool.db`。内置拓扑自动排版、缺失参数来源自动补标 `estimate`、主基线（`is_main=True`）默认防覆盖门控以及全量告警/公式偏差透传规则，详见工作区技能 [SKILL.md](file:///c:/AI/VSMTool/.agents/skills/vsmtool-modeling/SKILL.md)。
 - **分析可视化与共享资源约束（已实现）**：支持画布展开参数抽屉同步导出 SVG/PNG、单条汇总/多产品独立时间梯切换、时间构成/需求加权山积图切换、跨工序共享工人池（`worker_pool` 静态负荷超载校验 + DES 操作员槽位争用），以及韧性面板一键对比无对策、安全库存增厚、双源备援与加班恢复 4 种应对策略。
