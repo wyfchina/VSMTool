@@ -729,3 +729,99 @@ class ResilienceCompareResponse(BaseModel):
     alternative_id: str
     disruption: DisruptionSpec
     items: list[ResilienceStrategyItemOut]
+
+
+# ---------- Field Capture PWA & Verification Checklist ----------
+
+
+class FieldAttachmentIn(BaseModel):
+    id: str = Field(min_length=1, max_length=100)
+    kind: Literal["photo", "audio"]
+    name: str = Field(default="attachment", max_length=255)
+    mimeType: str = Field(default="application/octet-stream", max_length=100)
+    sizeBytes: int = Field(default=0, ge=0)
+    durationSec: float | None = Field(default=None, ge=0.0)
+    createdAt: str | None = None
+    zipPath: str | None = None
+    dataBase64: str | None = None
+
+
+class FieldCardIn(BaseModel):
+    id: str = Field(min_length=1, max_length=100)
+    kind: Literal["process", "inventory", "supermarket", "transport", "observation"]
+    name: str = Field(default="", max_length=200)
+    branch: str = Field(default="主线", max_length=100)
+    mergeIntoCardId: str | None = None
+    flowToNext: Literal["push", "pull", "fifo", "unknown"] = "unknown"
+    ctSamplesSec: list[float] = Field(default_factory=list)
+    operators: int | None = Field(default=None, ge=0)
+    machines: int | None = Field(default=None, ge=1)
+    wipQuantity: float | None = Field(default=None, ge=0.0)
+    wipFormulaNote: str = ""
+    transportNote: str = ""
+    severity: Literal["高", "中", "低"] = "中"
+    notes: str = ""
+    attachments: list[FieldAttachmentIn] = Field(default_factory=list)
+
+
+class FieldCapturePayload(BaseModel):
+    version: str = "1.0"
+    id: str | None = None
+    title: str = Field(default="现场采集调研", max_length=200)
+    factoryName: str = ""
+    productFamily: str = ""
+    confidentialMode: bool = False
+    branches: list[str] = Field(default_factory=lambda: ["主线"])
+    globalNotes: str = ""
+    cards: list[FieldCardIn] = Field(default_factory=list)
+    createdAt: str | None = None
+    updatedAt: str | None = None
+
+
+class FieldEvidenceOut(BaseModel):
+    id: str
+    alternative_id: str
+    node_id: str
+    kind: Literal["photo", "audio"]
+    filename: str
+    mime_type: str
+    size_bytes: int
+    duration_sec: float | None = None
+    note: str = ""
+    url: str
+    created_at: datetime
+
+
+class VerificationItemOut(BaseModel):
+    id: str
+    node_id: str | None = None
+    node_label: str
+    node_type: str
+    field_key: str
+    field_label: str
+    severity: Literal["high", "medium", "low"]
+    status: Literal["missing", "unverified"]
+    current_value: str
+    suggested_owner: str
+    reason: str
+
+
+class VerificationChecklistOut(BaseModel):
+    alternative_id: str
+    is_field_draft: bool
+    total_items: int
+    high_priority_count: int
+    missing_count: int
+    unverified_count: int
+    photo_count: int
+    audio_count: int
+    items: list[VerificationItemOut] = Field(default_factory=list)
+
+
+class FieldImportResponse(BaseModel):
+    project_id: str
+    alternative: AlternativeOut
+    imported_cards: int
+    imported_photos: int
+    imported_audios: int
+    checklist: VerificationChecklistOut

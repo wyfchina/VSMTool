@@ -4,6 +4,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Copy,
   Download,
   Eye,
@@ -13,6 +14,7 @@ import {
   Image as ImageIcon,
   Redo2,
   Save,
+  Smartphone,
   Star,
   Trash2,
   Undo2,
@@ -29,6 +31,7 @@ interface TopHeaderProps {
   onOpenProjects: () => void;
   onTriggerJsonImport: () => void;
   onTriggerExcelImport: () => void;
+  onTriggerFieldImport: () => void;
 }
 
 export function TopHeader({
@@ -36,6 +39,7 @@ export function TopHeader({
   onOpenProjects,
   onTriggerJsonImport,
   onTriggerExcelImport,
+  onTriggerFieldImport,
 }: TopHeaderProps) {
   const projects = useVsmStore((s) => s.projects);
   const currentProjectId = useVsmStore((s) => s.currentProjectId);
@@ -60,10 +64,13 @@ export function TopHeader({
   const currentSimulation = useVsmStore((s) => s.currentSimulation);
   const showSimOverlay = useVsmStore((s) => s.showSimOverlay);
   const setShowSimOverlay = useVsmStore((s) => s.setShowSimOverlay);
+  const verificationChecklist = useVsmStore((s) => s.verificationChecklist);
 
   const openConfirm = useUiStore((s) => s.openConfirm);
   const openPrompt = useUiStore((s) => s.openPrompt);
   const openUnsavedGuard = useUiStore((s) => s.openUnsavedGuard);
+  const fieldChecklistOpen = useUiStore((s) => s.fieldChecklistOpen);
+  const toggleFieldChecklist = useUiStore((s) => s.toggleFieldChecklist);
 
   const currentProject = projects.find((p) => p.id === currentProjectId);
 
@@ -286,9 +293,26 @@ export function TopHeader({
           </DropdownMenu.Root>
         )}
 
+        {currentAlternative && (
+          <button
+            type="button"
+            className={`hdr-btn ${fieldChecklistOpen ? 'is-active-soft' : ''}`}
+            onClick={toggleFieldChecklist}
+            title="打开现场待核实清单与补录表导出"
+          >
+            <ClipboardCheck size={14} />
+            <span>
+              待核实
+              {verificationChecklist && verificationChecklist.total_items > 0
+                ? ` (${verificationChecklist.total_items})`
+                : ''}
+            </span>
+          </button>
+        )}
+
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
-            <button type="button" className="hdr-btn" disabled={!currentAlternative}>
+            <button type="button" className="hdr-btn">
               <Download size={14} />
               <span>导入 / 导出</span>
               <ChevronDown size={13} />
@@ -303,6 +327,12 @@ export function TopHeader({
                     <a href={api.exportExcelUrl(currentAlternative.id)}>
                       <FileSpreadsheet size={14} />
                       <span>Excel 参数与 KPI</span>
+                    </a>
+                  </DropdownMenu.Item>
+                  <DropdownMenu.Item asChild className="rdx-menu-item">
+                    <a href={api.exportVerificationXlsxUrl(currentAlternative.id)}>
+                      <ClipboardCheck size={14} />
+                      <span>导出待核实补录表 (.xlsx)</span>
                     </a>
                   </DropdownMenu.Item>
                   <DropdownMenu.Item asChild className="rdx-menu-item">
@@ -353,6 +383,10 @@ export function TopHeader({
                   </DropdownMenu.Item>
                 </>
               )}
+              <DropdownMenu.Item className="rdx-menu-item" onSelect={onTriggerFieldImport}>
+                <Smartphone size={14} />
+                <span>导入现场采集包 (.vsmfield.zip)</span>
+              </DropdownMenu.Item>
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>

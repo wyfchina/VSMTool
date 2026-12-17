@@ -1,6 +1,8 @@
 import type {
   AlternativeDetail,
   CompareResponse,
+  FieldEvidenceDTO,
+  FieldImportResponseDTO,
   ProductDTO,
   ProjectDTO,
   ResilienceCompareRequest,
@@ -14,6 +16,7 @@ import type {
   SimJob,
   SimulationConfig,
   SimulationRun,
+  VerificationChecklistDTO,
   Vsm4DiagramModel,
   Vsm4DiagramOut,
   VsmGraphDTO,
@@ -291,4 +294,31 @@ export const api = {
 
   deleteResilience: (scenarioId: string) =>
     request<void>(`/resilience/${scenarioId}`, { method: 'DELETE' }),
+
+  // 现场采集 PWA 导入、证据与待核实清单
+  importFieldCapture: async (file: File, projectId?: string): Promise<FieldImportResponseDTO> => {
+    const form = new FormData();
+    form.append('file', file);
+    const qs = projectId ? `?project_id=${encodeURIComponent(projectId)}` : '';
+    const resp = await fetch(`${BASE}/field-capture/import${qs}`, {
+      method: 'POST',
+      body: form,
+    });
+    if (!resp.ok) {
+      throw new ApiError(await parseErrorMessage(resp), resp.status);
+    }
+    return (await resp.json()) as FieldImportResponseDTO;
+  },
+
+  listEvidence: (altId: string) =>
+    request<FieldEvidenceDTO[]>(`/alternatives/${altId}/evidence`),
+
+  deleteEvidence: (evidenceId: string) =>
+    request<void>(`/evidence/${evidenceId}`, { method: 'DELETE' }),
+
+  getVerificationChecklist: (altId: string) =>
+    request<VerificationChecklistDTO>(`/alternatives/${altId}/verification-checklist`),
+
+  exportVerificationXlsxUrl: (altId: string) =>
+    `${BASE}/alternatives/${altId}/verification-checklist/xlsx`,
 };

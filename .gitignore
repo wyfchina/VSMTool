@@ -38,6 +38,9 @@ Thumbs.db
 frontend/node_modules/
 frontend/dist/
 frontend/*.tsbuildinfo
+mobile-field/node_modules/
+mobile-field/dist/
+mobile-field/*.tsbuildinfo
 
 # Local third-party installers
 software/*.exe

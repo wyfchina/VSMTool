@@ -98,6 +98,7 @@ export interface UiState {
   promptModal: PromptState | null;
   unsavedGuardModal: UnsavedGuardState | null;
   diagnosticsOpen: boolean;
+  fieldChecklistOpen: boolean;
   shortcutsHelpOpen: boolean;
   paletteOpen: boolean;
   paletteDock: PaletteDock;
@@ -118,6 +119,8 @@ export interface UiState {
   resolveUnsavedGuard: (choice: UnsavedGuardChoice) => void;
   setDiagnosticsOpen: (open: boolean) => void;
   toggleDiagnostics: () => void;
+  setFieldChecklistOpen: (open: boolean) => void;
+  toggleFieldChecklist: () => void;
   setShortcutsHelpOpen: (open: boolean) => void;
   setPaletteOpen: (open: boolean) => void;
   togglePalette: () => void;
@@ -141,6 +144,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   promptModal: null,
   unsavedGuardModal: null,
   diagnosticsOpen: false,
+  fieldChecklistOpen: false,
   shortcutsHelpOpen: false,
   paletteOpen: true,
   paletteDock: initialPaletteLayout.dock,
@@ -206,6 +210,8 @@ export const useUiStore = create<UiState>((set, get) => ({
 
   setDiagnosticsOpen: (open) => set({ diagnosticsOpen: open }),
   toggleDiagnostics: () => set((s) => ({ diagnosticsOpen: !s.diagnosticsOpen })),
+  setFieldChecklistOpen: (open) => set({ fieldChecklistOpen: open }),
+  toggleFieldChecklist: () => set((s) => ({ fieldChecklistOpen: !s.fieldChecklistOpen })),
   setShortcutsHelpOpen: (open) => set({ shortcutsHelpOpen: open }),
   setPaletteOpen: (open) => set({ paletteOpen: open }),
   togglePalette: () => set((s) => ({ paletteOpen: !s.paletteOpen })),

@@ -4,24 +4,36 @@ from __future__ import annotations
 
 import json
 import math
+import mimetypes
+import shutil
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Response, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.comparison import compare_alternatives, compare_simulations
+from backend.config import get_evidence_root
 from backend.db import get_db, get_session_factory
 from backend.excel_io import export_alternative_to_xlsx, import_xlsx_into_graph
+from backend.field_capture import (
+    build_skeleton_graph,
+    build_verification_checklist,
+    export_verification_xlsx,
+    parse_field_capture_bytes,
+)
 from backend.kpi_engine import _split_product_tokens, calculate_vsm_kpis
 from backend.models import (
     Alternative,
+    FieldEvidence,
     InformationFlowModel,
     Product,
     Project,
@@ -40,6 +52,8 @@ from backend.schemas import (
     CompareRequest,
     CompareResponse,
     DisruptionSpec,
+    FieldEvidenceOut,
+    FieldImportResponse,
     KpiCalculateRequest,
     ProductCreate,
     ProductOut,
@@ -62,6 +76,7 @@ from backend.schemas import (
     SimulationConfigIn,
     SimulationResultOut,
     SimulationRunOut,
+    VerificationChecklistOut,
     Vsm4DiagramModel,
     Vsm4DiagramOut,
     VsmGraph,
@@ -324,8 +339,11 @@ def update_project(project_id: str, payload: ProjectUpdate, db: Session = Depend
 @router.delete("/projects/{project_id}", status_code=204)
 def delete_project(project_id: str, db: Session = Depends(get_db)) -> Response:
     proj = _get_project_or_404(db, project_id)
+    alt_ids = [a.id for a in proj.alternatives]
     db.delete(proj)
     db.commit()
+    for alt_id in alt_ids:
+        _cleanup_alternative_evidences_dir(alt_id)
     return Response(status_code=204)
 
 
@@ -967,6 +985,7 @@ def clone_alternative(
                 digital_score=vsm4.digital_score,
             )
         )
+    _copy_alternative_evidences(db, src.id, cloned.id)
     proj.updated_at = _utcnow()
     db.commit()
     db.refresh(cloned)
@@ -988,6 +1007,7 @@ def delete_alternative(alt_id: str, db: Session = Depends(get_db)) -> Response:
             remaining[0].is_main = True
     proj.updated_at = _utcnow()
     db.commit()
+    _cleanup_alternative_evidences_dir(alt_id)
     return Response(status_code=204)
 
 
@@ -1613,3 +1633,271 @@ def delete_resilience_scenario(scenario_id: str, db: Session = Depends(get_db)) 
     db.delete(sc)
     db.commit()
     return Response(status_code=204)
+
+
+# ---------- Field Capture PWA Import, Evidence & Verification Checklist ----------
+
+
+def _to_evidence_out(ev: FieldEvidence) -> FieldEvidenceOut:
+    return FieldEvidenceOut(
+        id=ev.id,
+        alternative_id=ev.alternative_id,
+        node_id=ev.node_id,
+        kind="audio" if ev.kind == "audio" else "photo",
+        filename=ev.filename,
+        mime_type=ev.mime_type,
+        size_bytes=ev.size_bytes,
+        duration_sec=ev.duration_sec,
+        note=ev.note,
+        url=f"/api/evidence/{ev.id}/file",
+        created_at=ev.created_at,
+    )
+
+
+def _guess_extension(filename: str, mime_type: str, kind: str) -> str:
+    ext = Path(filename or "").suffix.lower()
+    if ext and len(ext) <= 10 and ext.startswith(".") and ext[1:].isalnum():
+        return ext
+    guessed = mimetypes.guess_extension(mime_type or "")
+    if guessed:
+        return guessed
+    return ".webm" if kind == "audio" else ".jpg"
+
+
+def _cleanup_alternative_evidences_dir(alt_id: str) -> None:
+    root = get_evidence_root().resolve()
+    target = (root / alt_id).resolve()
+    if target.is_relative_to(root) and target != root and target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def _copy_alternative_evidences(db: Session, src_alt_id: str, dst_alt_id: str) -> None:
+    rows = db.scalars(
+        select(FieldEvidence).where(FieldEvidence.alternative_id == src_alt_id)
+    ).all()
+    if not rows:
+        return
+    root = get_evidence_root().resolve()
+    dst_dir = (root / dst_alt_id).resolve()
+    if not dst_dir.is_relative_to(root):
+        return
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for ev in rows:
+        new_id = str(uuid.uuid4())
+        ext = _guess_extension(ev.filename, ev.mime_type, ev.kind)
+        dst_rel = f"{dst_alt_id}/{new_id}{ext}"
+        src_path = (root / ev.storage_relpath).resolve()
+        dst_path = (root / dst_rel).resolve()
+        if src_path.is_relative_to(root) and dst_path.is_relative_to(root) and src_path.is_file():
+            shutil.copy2(src_path, dst_path)
+        db.add(
+            FieldEvidence(
+                id=new_id,
+                alternative_id=dst_alt_id,
+                node_id=ev.node_id,
+                kind=ev.kind,
+                filename=ev.filename,
+                mime_type=ev.mime_type,
+                storage_relpath=dst_rel,
+                size_bytes=ev.size_bytes,
+                duration_sec=ev.duration_sec,
+                note=ev.note,
+            )
+        )
+
+
+@router.post("/field-capture/import", response_model=FieldImportResponse, status_code=201)
+async def import_field_capture(
+    file: UploadFile = File(...),
+    project_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> FieldImportResponse:
+    """导入手机离线 PWA 现场采集包（.vsmfield.zip / .vsmfield.json），生成现状草图骨架与挂载证据。"""
+    raw = await file.read()
+    try:
+        payload, media_map = parse_field_capture_bytes(raw, file.filename or "capture.vsmfield.zip")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    graph, card_to_node = build_skeleton_graph(payload)
+    title_clean = payload.title.strip() or "现场采集调研"
+    desc_parts = ["[现场草图] 来自移动端现场采集包"]
+    if payload.factoryName.strip():
+        desc_parts.append(f"工厂：{payload.factoryName.strip()}")
+    if payload.productFamily.strip():
+        desc_parts.append(f"产品族：{payload.productFamily.strip()}")
+    if payload.globalNotes.strip():
+        desc_parts.append(payload.globalNotes.strip())
+    alt_desc = " · ".join(desc_parts)
+
+    if project_id:
+        proj = _get_project_or_404(db, project_id)
+        is_main = len(proj.alternatives) == 0
+        next_idx = max((a.sort_index for a in proj.alternatives), default=-1) + 1
+        alt_name = f"现场草图 - {title_clean}"
+    else:
+        proj = Project(
+            name=title_clean,
+            description=alt_desc,
+            customer_demand_per_day=400.0,
+            available_time_sec_per_day=28800.0,
+        )
+        db.add(proj)
+        db.flush()
+        ensure_default_shift_calendars(db, proj.id)
+        is_main = True
+        next_idx = 0
+        alt_name = "现状草图 (现场导入)"
+
+    alt = Alternative(
+        project_id=proj.id,
+        name=alt_name,
+        description=alt_desc,
+        is_main=is_main,
+        sort_index=next_idx,
+        customer_demand_per_day=proj.customer_demand_per_day,
+        available_time_sec_per_day=proj.available_time_sec_per_day,
+        graph_json=graph.model_dump_json(),
+    )
+    db.add(alt)
+    db.flush()
+
+    root = get_evidence_root().resolve()
+    alt_dir = (root / alt.id).resolve()
+    alt_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_evidences: list[FieldEvidence] = []
+    imported_photos = 0
+    imported_audios = 0
+    for card in payload.cards:
+        node_id = card_to_node.get(card.id)
+        if not node_id:
+            continue
+        for att in card.attachments:
+            blob = media_map.get(att.id)
+            if not blob:
+                continue
+            ev_id = str(uuid.uuid4())
+            ext = _guess_extension(att.name, att.mimeType, att.kind)
+            relpath = f"{alt.id}/{ev_id}{ext}"
+            target_file = (root / relpath).resolve()
+            if not target_file.is_relative_to(root):
+                continue
+            target_file.write_bytes(blob)
+            ev = FieldEvidence(
+                id=ev_id,
+                alternative_id=alt.id,
+                node_id=node_id,
+                kind=att.kind,
+                filename=att.name or f"{att.kind}{ext}",
+                mime_type=att.mimeType or ("audio/webm" if att.kind == "audio" else "image/jpeg"),
+                storage_relpath=relpath,
+                size_bytes=len(blob),
+                duration_sec=att.durationSec,
+                note=card.notes.strip(),
+            )
+            db.add(ev)
+            saved_evidences.append(ev)
+            if att.kind == "photo":
+                imported_photos += 1
+            else:
+                imported_audios += 1
+
+    proj.updated_at = _utcnow()
+    db.commit()
+    db.refresh(alt)
+    checklist = build_verification_checklist(alt, graph, saved_evidences)
+    return FieldImportResponse(
+        project_id=proj.id,
+        alternative=_to_alt_out(alt),
+        imported_cards=len(payload.cards),
+        imported_photos=imported_photos,
+        imported_audios=imported_audios,
+        checklist=checklist,
+    )
+
+
+@router.get("/alternatives/{alt_id}/evidence", response_model=list[FieldEvidenceOut])
+def list_alternative_evidence(
+    alt_id: str,
+    node_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> list[FieldEvidenceOut]:
+    _get_alt_or_404(db, alt_id)
+    stmt = select(FieldEvidence).where(FieldEvidence.alternative_id == alt_id)
+    if node_id:
+        stmt = stmt.where(FieldEvidence.node_id == node_id)
+    stmt = stmt.order_by(FieldEvidence.created_at.asc(), FieldEvidence.id.asc())
+    return [_to_evidence_out(ev) for ev in db.scalars(stmt).all()]
+
+
+@router.get("/evidence/{evidence_id}/file")
+def download_evidence_file(evidence_id: str, db: Session = Depends(get_db)) -> FileResponse:
+    ev = db.get(FieldEvidence, evidence_id)
+    if ev is None:
+        raise HTTPException(status_code=404, detail="现场证据不存在")
+    root = get_evidence_root().resolve()
+    file_path = (root / ev.storage_relpath).resolve()
+    if not file_path.is_relative_to(root) or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="证据文件不存在或已被清理")
+    return FileResponse(
+        path=file_path,
+        media_type=ev.mime_type or "application/octet-stream",
+        filename=ev.filename,
+    )
+
+
+@router.delete("/evidence/{evidence_id}", status_code=204)
+def delete_evidence(evidence_id: str, db: Session = Depends(get_db)) -> Response:
+    ev = db.get(FieldEvidence, evidence_id)
+    if ev is None:
+        raise HTTPException(status_code=404, detail="现场证据不存在")
+    root = get_evidence_root().resolve()
+    file_path = (root / ev.storage_relpath).resolve()
+    db.delete(ev)
+    db.commit()
+    if file_path.is_relative_to(root) and file_path.is_file():
+        file_path.unlink(missing_ok=True)
+    return Response(status_code=204)
+
+
+@router.get(
+    "/alternatives/{alt_id}/verification-checklist",
+    response_model=VerificationChecklistOut,
+)
+def get_alternative_verification_checklist(
+    alt_id: str, db: Session = Depends(get_db)
+) -> VerificationChecklistOut:
+    alt = _get_alt_or_404(db, alt_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    evidences = list(
+        db.scalars(select(FieldEvidence).where(FieldEvidence.alternative_id == alt_id)).all()
+    )
+    return build_verification_checklist(alt, graph, evidences)
+
+
+@router.get("/alternatives/{alt_id}/verification-checklist/xlsx")
+def export_alternative_verification_xlsx(
+    alt_id: str, db: Session = Depends(get_db)
+) -> Response:
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+    evidences = list(
+        db.scalars(select(FieldEvidence).where(FieldEvidence.alternative_id == alt_id)).all()
+    )
+    checklist = build_verification_checklist(alt, graph, evidences)
+    kpis = calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        shift_calendars=_project_cal_map(proj),
+        products=[ProductOut.model_validate(p) for p in proj.products],
+    )
+    content = export_verification_xlsx(alt, graph, checklist, kpis)
+    filename = quote(f"{alt.name}-工厂待核实补录表.xlsx")
+    return Response(
+        content=content,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )

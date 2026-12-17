@@ -713,3 +713,52 @@ export interface ResilienceCompareResponse {
   disruption: DisruptionSpec;
   items: ResilienceStrategyItem[];
 }
+
+export interface FieldEvidenceDTO {
+  id: string;
+  alternative_id: string;
+  node_id: string;
+  kind: 'photo' | 'audio';
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  duration_sec?: number | null;
+  note: string;
+  url: string;
+  created_at: string;
+}
+
+export interface VerificationItemDTO {
+  id: string;
+  node_id?: string | null;
+  node_label: string;
+  node_type: string;
+  field_key: string;
+  field_label: string;
+  severity: 'high' | 'medium' | 'low';
+  status: 'missing' | 'unverified';
+  current_value: string;
+  suggested_owner: string;
+  reason: string;
+}
+
+export interface VerificationChecklistDTO {
+  alternative_id: string;
+  is_field_draft: boolean;
+  total_items: number;
+  high_priority_count: number;
+  missing_count: number;
+  unverified_count: number;
+  photo_count: number;
+  audio_count: number;
+  items: VerificationItemDTO[];
+}
+
+export interface FieldImportResponseDTO {
+  project_id: string;
+  alternative: AlternativeDetail;
+  imported_cards: number;
+  imported_photos: number;
+  imported_audios: number;
+  checklist: VerificationChecklistDTO;
+}

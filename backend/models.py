@@ -75,6 +75,9 @@ class Alternative(Base):
     resilience_scenarios: Mapped[list[ResilienceScenario]] = relationship(
         back_populates="alternative", cascade="all, delete-orphan"
     )
+    field_evidences: Mapped[list[FieldEvidence]] = relationship(
+        back_populates="alternative", cascade="all, delete-orphan"
+    )
 
 
 class Product(Base):
@@ -161,3 +164,25 @@ class ResilienceScenario(Base):
     result_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
 
     alternative: Mapped[Alternative] = relationship(back_populates="resilience_scenarios")
+
+
+class FieldEvidence(Base):
+    """现场采集挂载的照片/语音证据附件。"""
+
+    __tablename__ = "field_evidences"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    alternative_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("alternatives.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    node_id: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), default="application/octet-stream", nullable=False)
+    storage_relpath: Mapped[str] = mapped_column(String(500), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
+    note: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    alternative: Mapped[Alternative] = relationship(back_populates="field_evidences")

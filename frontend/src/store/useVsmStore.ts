@@ -15,6 +15,7 @@ import { useUiStore } from './useUiStore';
 import type {
   AlternativeDetail,
   CompareResponse,
+  FieldEvidenceDTO,
   FlowKind,
   NodeType,
   ProjectDTO,
@@ -26,6 +27,7 @@ import type {
   SimCompareResponse,
   SimulationConfig,
   SimulationRun,
+  VerificationChecklistDTO,
   Vsm4DiagramModel,
   Vsm4DiagramOut,
   VsmEdgeData,
@@ -77,6 +79,8 @@ export interface VsmState {
   resilienceRunning: boolean;
   resilienceCompare: ResilienceCompareResponse | null;
   resilienceComparing: boolean;
+  fieldEvidences: FieldEvidenceDTO[];
+  verificationChecklist: VerificationChecklistDTO | null;
   highlightedEdgeId: string | null;
   showNodeParamTable: boolean;
   showParamDiff: boolean;
@@ -199,6 +203,9 @@ export interface VsmState {
   compareResilienceStrategies: (payload: ResilienceCompareRequest) => Promise<void>;
   selectResilienceScenario: (id: string) => void;
   deleteResilienceScenario: (id: string) => Promise<void>;
+  loadFieldData: (altId?: string) => Promise<void>;
+  importFieldCaptureFile: (file: File, intoCurrentProject?: boolean) => Promise<void>;
+  deleteFieldEvidence: (evidenceId: string) => Promise<void>;
   clearToast: () => void;
 }
 
@@ -455,6 +462,8 @@ export const useVsmStore = create<VsmState>((set, get) => {
     resilienceRunning: false,
     resilienceCompare: null,
     resilienceComparing: false,
+    fieldEvidences: [],
+    verificationChecklist: null,
     highlightedEdgeId: null,
     showNodeParamTable: false,
     showParamDiff: false,
@@ -530,6 +539,8 @@ export const useVsmStore = create<VsmState>((set, get) => {
           resilienceScenarios: [],
           currentResilience: null,
           resilienceCompare: null,
+          fieldEvidences: [],
+          verificationChecklist: null,
           past: [],
           future: [],
           dirty: false,
@@ -539,6 +550,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
           get().loadSimulations(alt.id),
           get().loadVsm4(alt.id),
           get().loadResilience(alt.id),
+          get().loadFieldData(alt.id),
         ]);
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
@@ -618,6 +630,8 @@ export const useVsmStore = create<VsmState>((set, get) => {
               resilienceScenarios: [],
               currentResilience: null,
               resilienceCompare: null,
+              fieldEvidences: [],
+              verificationChecklist: null,
               dirty: false,
               toast: '已删除项目',
             });
@@ -699,6 +713,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
           dirty: false,
           toast: `方案「${updated.name}」已保存`,
         });
+        void get().loadFieldData(updated.id);
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
       } finally {
@@ -1348,7 +1363,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
           dirty: false,
           toast: '已从 Excel 更新工序与库存参数',
         });
-        await get().recalcKpis();
+        await Promise.all([get().recalcKpis(), get().loadFieldData(updated.id)]);
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
       } finally {
@@ -1727,6 +1742,62 @@ export const useVsmStore = create<VsmState>((set, get) => {
             toast: '已删除韧性情景记录',
           };
         });
+      } catch (e) {
+        set({ error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+
+    loadFieldData: async (altId) => {
+      const targetId = altId ?? get().currentAlternative?.id;
+      if (!targetId) return;
+      try {
+        const [evidences, checklist] = await Promise.all([
+          api.listEvidence(targetId),
+          api.getVerificationChecklist(targetId),
+        ]);
+        if (get().currentAlternative?.id === targetId) {
+          set({ fieldEvidences: evidences, verificationChecklist: checklist });
+        }
+      } catch {
+        // 静默忽略，不阻塞主画布流程
+      }
+    },
+
+    importFieldCaptureFile: async (file, intoCurrentProject = false) => {
+      const curProjId = get().currentProjectId;
+      if (get().dirty && !(await guardUnsaved('导入现场采集包', 'discard'))) return;
+      set({ loading: true, error: null });
+      try {
+        const targetProjId = intoCurrentProject && curProjId ? curProjId : undefined;
+        const res = await api.importFieldCapture(file, targetProjId);
+        const projects = await api.listProjects();
+        set({
+          projects,
+          currentProjectId: res.project_id,
+          compareData: null,
+          simCompareData: null,
+          toast: `已导入现场采集包（${res.imported_cards} 张卡，${res.imported_photos} 张照片，${res.imported_audios} 段语音；待核实 ${res.checklist.total_items} 项）`,
+        });
+        await get().selectAlternative(res.alternative.id);
+        useUiStore.getState().setFieldChecklistOpen(true);
+      } catch (e) {
+        set({ error: e instanceof Error ? e.message : String(e) });
+      } finally {
+        set({ loading: false });
+      }
+    },
+
+    deleteFieldEvidence: async (evidenceId) => {
+      const cur = get().currentAlternative;
+      try {
+        await api.deleteEvidence(evidenceId);
+        set((state) => ({
+          fieldEvidences: state.fieldEvidences.filter((ev) => ev.id !== evidenceId),
+          toast: '已删除现场证据附件',
+        }));
+        if (cur) {
+          void get().loadFieldData(cur.id);
+        }
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
       }

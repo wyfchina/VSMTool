@@ -21,3 +21,10 @@ def get_db_path() -> Path:
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
     return DEFAULT_DB_PATH
+
+
+def get_evidence_root() -> Path:
+    """返回现场采证附件存储根目录（随数据库目录隔离，便于测试清理）。"""
+    root = get_db_path().parent / "field_evidence"
+    root.mkdir(parents=True, exist_ok=True)
+    return root

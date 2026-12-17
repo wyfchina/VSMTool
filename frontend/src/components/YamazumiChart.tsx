@@ -10,10 +10,30 @@ const DS_BADGE: Record<string, { text: string; cls: string }> = {
   estimate: { text: '经验估算', cls: 'is-estimate' },
 };
 
+const SPLIT_STORAGE_KEY = 'vsmtool:yamazumi-split-pct';
+const DEFAULT_LEFT_PCT = 48;
+
+function loadSplitPct(): number {
+  try {
+    const raw = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+    if (!raw) return DEFAULT_LEFT_PCT;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.min(75, Math.max(25, parsed));
+    }
+  } catch {
+    // 忽略存储受限异常
+  }
+  return DEFAULT_LEFT_PCT;
+}
+
 export function YamazumiChart() {
   const chartRef = useRef<HTMLDivElement>(null);
+  const splitRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
   const [chartMode, setChartMode] = useState<'component' | 'load_pct' | 'product_weighted'>('component');
+  const [leftPct, setLeftPct] = useState<number>(() => loadSplitPct());
+  const [draggingSplit, setDraggingSplit] = useState(false);
   const kpis = useVsmStore((s) => s.kpis);
   const projects = useVsmStore((s) => s.projects);
   const currentProjectId = useVsmStore((s) => s.currentProjectId);
@@ -133,10 +153,21 @@ export function YamazumiChart() {
             axisPointer: { type: 'shadow' },
             valueFormatter: (v: unknown) => `${Number(v).toFixed(1)}%`,
           },
-          legend: { top: 6, data: legendItems },
-          grid: { left: 56, right: 28, top: 44, bottom: 40 },
-          xAxis: { type: 'category', data: labels, axisLabel: { interval: 0, fontSize: 12 } },
-          yAxis: { type: 'value', name: '负荷率(%)', max: Math.ceil(maxPct) },
+          legend: { top: 4, left: 0, right: 0, type: 'scroll', data: legendItems },
+          grid: { left: 56, right: 24, top: 56, bottom: 68 },
+          xAxis: {
+            type: 'category',
+            data: labels,
+            axisLabel: {
+              interval: 0,
+              fontSize: 11,
+              rotate: labels.length >= 4 ? 22 : 0,
+              width: 92,
+              overflow: 'truncate',
+              ellipsis: '…',
+            },
+          },
+          yAxis: { type: 'value', name: '负荷率(%)', nameGap: 14, max: Math.ceil(maxPct) },
           series,
         },
         true,
@@ -197,10 +228,21 @@ export function YamazumiChart() {
             axisPointer: { type: 'shadow' },
             valueFormatter: (v: unknown) => `${Number(v).toFixed(2)} 秒(加权)`,
           },
-          legend: { top: 6 },
-          grid: { left: 56, right: 28, top: 44, bottom: 40 },
-          xAxis: { type: 'category', data: labels, axisLabel: { interval: 0, fontSize: 12 } },
-          yAxis: { type: 'value', name: '加权周期(s)', max: Math.ceil(maxVal) },
+          legend: { top: 4, left: 0, right: 0, type: 'scroll' },
+          grid: { left: 56, right: 24, top: 56, bottom: 68 },
+          xAxis: {
+            type: 'category',
+            data: labels,
+            axisLabel: {
+              interval: 0,
+              fontSize: 11,
+              rotate: labels.length >= 4 ? 22 : 0,
+              width: 92,
+              overflow: 'truncate',
+              ellipsis: '…',
+            },
+          },
+          yAxis: { type: 'value', name: '加权周期(s)', nameGap: 14, max: Math.ceil(maxVal) },
           series,
         },
         true,
@@ -302,18 +344,29 @@ export function YamazumiChart() {
             valueFormatter: (v: unknown) => `${Number(v).toFixed(2)} 秒/件`,
           },
           legend: {
-            top: 6,
+            top: 4,
+            left: 0,
+            right: 0,
+            type: 'scroll',
             data: legendData,
           },
-          grid: { left: 56, right: 28, top: 44, bottom: 40 },
+          grid: { left: 56, right: 24, top: 56, bottom: 68 },
           xAxis: {
             type: 'category',
             data: labels,
-            axisLabel: { interval: 0, fontSize: 12 },
+            axisLabel: {
+              interval: 0,
+              fontSize: 11,
+              rotate: labels.length >= 4 ? 22 : 0,
+              width: 92,
+              overflow: 'truncate',
+              ellipsis: '…',
+            },
           },
           yAxis: {
             type: 'value',
             name: '秒/件',
+            nameGap: 14,
             max: Math.ceil(maxVal),
           },
           series,
@@ -324,8 +377,64 @@ export function YamazumiChart() {
 
     const handleResize = () => chart.resize();
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && chartRef.current) {
+      observer = new ResizeObserver(() => chart.resize());
+      observer.observe(chartRef.current);
+    }
+    return () => {
+      window.removeEventListener('resize', handleResize);
+      observer?.disconnect();
+    };
   }, [kpis, activeMode, hasMultiProductBreakdown, productKeys, projectProducts]);
+
+  const handleSplitterPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const container = splitRef.current;
+    if (!container) return;
+    e.preventDefault();
+    const prevSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+    setDraggingSplit(true);
+
+    let latestPct = leftPct;
+    const updateFromClientX = (clientX: number) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const pct = Math.min(75, Math.max(25, ((clientX - rect.left) / rect.width) * 100));
+      latestPct = Number(pct.toFixed(1));
+      setLeftPct(latestPct);
+    };
+
+    const onMove = (ev: PointerEvent) => updateFromClientX(ev.clientX);
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      document.body.style.userSelect = prevSelect;
+      document.body.style.cursor = prevCursor;
+      setDraggingSplit(false);
+      try {
+        window.localStorage.setItem(SPLIT_STORAGE_KEY, String(latestPct));
+      } catch {
+        // 忽略存储受限异常
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleSplitterDoubleClick = () => {
+    setLeftPct(DEFAULT_LEFT_PCT);
+    try {
+      window.localStorage.setItem(SPLIT_STORAGE_KEY, String(DEFAULT_LEFT_PCT));
+    } catch {
+      // 忽略存储受限异常
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -368,8 +477,8 @@ export function YamazumiChart() {
           ))}
         </div>
       )}
-      <div className="analytics-grid">
-        <div className="card-block">
+      <div ref={splitRef} className="yamazumi-split">
+        <div className="card-block yamazumi-pane-left" style={{ flexBasis: `${leftPct}%` }}>
           <div className="card-header yamazumi-header-row">
             <div>
               <h3>节拍山积图（Yamazumi）</h3>
@@ -407,7 +516,17 @@ export function YamazumiChart() {
           <div ref={chartRef} className="chart-box" />
         </div>
 
-        <div className="card-block">
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="左右分栏拖动条（双击重置比例）"
+          title="左右拖动调整宽度，双击恢复默认比例"
+          className={`yamazumi-splitter ${draggingSplit ? 'is-dragging' : ''}`}
+          onPointerDown={handleSplitterPointerDown}
+          onDoubleClick={handleSplitterDoubleClick}
+        />
+
+        <div className="card-block yamazumi-pane-right">
           <div className="card-header">
             <h3>工序负荷与产能明细</h3>
             <span className="card-sub">

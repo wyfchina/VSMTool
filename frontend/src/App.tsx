@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useRef, useState } from 'react';
 import * as Tooltip from '@radix-ui/react-tooltip';
-import { FolderOpen, Layers, Sparkles, Upload } from 'lucide-react';
+import { FolderOpen, Layers, Smartphone, Sparkles, Upload } from 'lucide-react';
+import { FieldChecklistDrawer } from './components/FieldChecklistDrawer';
 import { InspectorPanel } from './components/InspectorPanel';
 import { ProjectManagerModal } from './components/ProjectManagerModal';
 import { ResourceSettingsModal } from './components/ResourceSettingsModal';
@@ -36,6 +37,7 @@ export function App() {
   const [showProjectManager, setShowProjectManager] = useState(false);
   const jsonInputRef = useRef<HTMLInputElement>(null);
   const excelInputRef = useRef<HTMLInputElement>(null);
+  const fieldInputRef = useRef<HTMLInputElement>(null);
 
   const init = useVsmStore((s) => s.init);
   const projects = useVsmStore((s) => s.projects);
@@ -47,11 +49,13 @@ export function App() {
   const importProjectJson = useVsmStore((s) => s.importProjectJson);
   const createSimvsmExampleProject = useVsmStore((s) => s.createSimvsmExampleProject);
   const importExcelFile = useVsmStore((s) => s.importExcelFile);
+  const importFieldCaptureFile = useVsmStore((s) => s.importFieldCaptureFile);
 
   const pushToast = useUiStore((s) => s.pushToast);
   const openUnsavedGuard = useUiStore((s) => s.openUnsavedGuard);
   const toggleDiagnostics = useUiStore((s) => s.toggleDiagnostics);
   const setDiagnosticsOpen = useUiStore((s) => s.setDiagnosticsOpen);
+  const setFieldChecklistOpen = useUiStore((s) => s.setFieldChecklistOpen);
   const setShortcutsHelpOpen = useUiStore((s) => s.setShortcutsHelpOpen);
   const setPaletteOpen = useUiStore((s) => s.setPaletteOpen);
   const toggleTimeline = useUiStore((s) => s.toggleTimeline);
@@ -92,6 +96,7 @@ export function App() {
         toggleTimeline();
       } else if (e.key === 'Escape') {
         setDiagnosticsOpen(false);
+        setFieldChecklistOpen(false);
         setShortcutsHelpOpen(false);
         setPaletteOpen(false);
       }
@@ -105,6 +110,7 @@ export function App() {
     toggleDiagnostics,
     toggleTimeline,
     setDiagnosticsOpen,
+    setFieldChecklistOpen,
     setShortcutsHelpOpen,
     setPaletteOpen,
   ]);
@@ -162,6 +168,13 @@ export function App() {
     e.target.value = '';
   };
 
+  const handleFieldCaptureUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await importFieldCaptureFile(file, false);
+    e.target.value = '';
+  };
+
   return (
     <Tooltip.Provider delayDuration={180}>
       <div className="app-shell-v2">
@@ -178,6 +191,7 @@ export function App() {
             onOpenProjects={() => setShowProjectManager(true)}
             onTriggerJsonImport={() => jsonInputRef.current?.click()}
             onTriggerExcelImport={() => excelInputRef.current?.click()}
+            onTriggerFieldImport={() => fieldInputRef.current?.click()}
           />
 
           <main className="workspace-main">
@@ -205,6 +219,13 @@ export function App() {
                       onClick={() => jsonInputRef.current?.click()}
                     >
                       <Upload size={15} /> 导入项目文件
+                    </button>
+                    <button
+                      type="button"
+                      className="hdr-btn"
+                      onClick={() => fieldInputRef.current?.click()}
+                    >
+                      <Smartphone size={15} /> 导入现场采集包
                     </button>
                     <button
                       type="button"
@@ -250,6 +271,7 @@ export function App() {
         </div>
 
         <DiagnosticsDrawer />
+        <FieldChecklistDrawer />
         <Toaster />
         <AppDialogs />
 
@@ -266,6 +288,13 @@ export function App() {
           accept=".xlsx"
           style={{ display: 'none' }}
           onChange={(e) => void handleExcelUpload(e)}
+        />
+        <input
+          ref={fieldInputRef}
+          type="file"
+          accept=".zip,.json,.vsmfield.zip,.vsmfield.json"
+          style={{ display: 'none' }}
+          onChange={(e) => void handleFieldCaptureUpload(e)}
         />
 
         {showResourceModal && <ResourceSettingsModal onClose={() => setShowResourceModal(false)} />}

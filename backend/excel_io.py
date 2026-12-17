@@ -41,6 +41,102 @@ def _style_sheet(ws) -> None:
         ws.column_dimensions[get_column_letter(col_idx)].width = min(max(max_len + 4, 12), 42)
 
 
+def write_process_sheet(ws, graph: VsmGraph, kpis: VsmKpiOut | None = None) -> None:
+    """写入标准 18 列「工序参数」工作表（与 import_xlsx_into_graph 严格对齐）。"""
+    ws.append(
+        [
+            "节点ID",
+            "工序名称",
+            "周期时间CT(秒)",
+            "换型时间CO(秒)",
+            "生产批量",
+            "并行机台数",
+            "操作人数",
+            "可用率(%)",
+            "良率(%)",
+            "有效周期(秒)",
+            "节拍负荷率(%)",
+            "是否超节拍",
+            "节点类型",
+            "BOM倍率",
+            "外部占用(%)",
+            "通过时间(分)",
+            "数据来源",
+            "来源备注",
+        ]
+    )
+    metric_by_id = {m.node_id: m for m in kpis.process_metrics} if kpis else {}
+    for node in graph.nodes:
+        if node.type not in PROCESS_NODE_TYPES:
+            continue
+        m = metric_by_id.get(node.id)
+        d = node.data
+        raw_foreign = d.get("foreignOrders")
+        time_share_pct = 0.0
+        if isinstance(raw_foreign, list):
+            for r in raw_foreign:
+                if isinstance(r, dict) and r.get("mode") == "time_share":
+                    time_share_pct += max(0.0, _opt_float(r.get("occupiedPct"), 0.0))
+        if time_share_pct <= 0 and m:
+            time_share_pct = m.foreign_load_pct
+
+        lead_min: object = ""
+        if node.type == "lead_process":
+            raw_lt_min = d.get("leadTimeMin")
+            if raw_lt_min is not None:
+                lead_min = _opt_float(raw_lt_min, 0.0)
+            else:
+                lead_min = round(_opt_float(d.get("leadTimeSec"), 0.0) / 60.0, 2)
+
+        default_bom = 2 if node.type == "assembly_process" else 1
+        ws.append(
+            [
+                node.id,
+                d.get("label", node.id),
+                d.get("cycleTimeSec", 0) if node.type != "lead_process" else 0,
+                d.get("changeoverTimeSec", 0) if node.type != "lead_process" else 0,
+                d.get("batchSize", 1) if node.type != "lead_process" else 1,
+                d.get("machines", 1) if node.type != "lead_process" else d.get("maxConcurrency", 20),
+                d.get("operators", 1) if node.type != "lead_process" else 0,
+                d.get("uptimePct", 100),
+                d.get("yieldPct", 100),
+                m.effective_cycle_sec if m else 0,
+                m.load_ratio_pct if m else 0,
+                "是" if (m and m.exceeds_takt) else "否",
+                node.type,
+                d.get("bomMultiplier", default_bom),
+                round(time_share_pct, 2),
+                lead_min,
+                d.get("dataSource", ""),
+                d.get("dataSourceNote", ""),
+            ]
+        )
+    _style_sheet(ws)
+
+
+def write_buffer_sheet(ws, graph: VsmGraph) -> None:
+    """写入标准 7 列「库存与超市」工作表（与 import_xlsx_into_graph 严格对齐）。"""
+    ws.append(["节点ID", "类型", "名称", "当前数量(件)", "容量上限", "安全库存", "看板张数"])
+    for node in graph.nodes:
+        if node.type not in BUFFER_NODE_TYPES:
+            continue
+        d = node.data
+        raw_cap = d.get("maxCapacity")
+        cap_cell: object = "" if (raw_cap is None or _opt_float(raw_cap, -1.0) <= 0) else raw_cap
+        ws.append(
+            [
+                node.id,
+                node.type,
+                d.get("label", node.id),
+                d.get("quantity", 0),
+                cap_cell,
+                d.get("safetyStock", 0),
+                d.get("kanbanCards", 0),
+            ]
+        )
+    _style_sheet(ws)
+
+
 def export_alternative_to_xlsx(alt_name: str, graph: VsmGraph, kpis: VsmKpiOut) -> bytes:
     """将方案的 KPI 概览、工序参数、库存与超市、连线明细导出为多 Sheet Excel 文件。"""
     wb = Workbook()
@@ -69,99 +165,13 @@ def export_alternative_to_xlsx(alt_name: str, graph: VsmGraph, kpis: VsmKpiOut) 
         ws_kpi.append(list(row))
     _style_sheet(ws_kpi)
 
-    # Sheet 2: 工序参数（前 12 列兼容既有模板，末尾追加类型、BOM 倍率、外部占用、通过时间与数据来源）
+    # Sheet 2: 工序参数
     ws_proc = wb.create_sheet("工序参数")
-    ws_proc.append(
-        [
-            "节点ID",
-            "工序名称",
-            "周期时间CT(秒)",
-            "换型时间CO(秒)",
-            "生产批量",
-            "并行机台数",
-            "操作人数",
-            "可用率(%)",
-            "良率(%)",
-            "有效周期(秒)",
-            "节拍负荷率(%)",
-            "是否超节拍",
-            "节点类型",
-            "BOM倍率",
-            "外部占用(%)",
-            "通过时间(分)",
-            "数据来源",
-            "来源备注",
-        ]
-    )
-    metric_by_id = {m.node_id: m for m in kpis.process_metrics}
-    for node in graph.nodes:
-        if node.type not in PROCESS_NODE_TYPES:
-            continue
-        m = metric_by_id.get(node.id)
-        d = node.data
-        raw_foreign = d.get("foreignOrders")
-        time_share_pct = 0.0
-        if isinstance(raw_foreign, list):
-            for r in raw_foreign:
-                if isinstance(r, dict) and r.get("mode") == "time_share":
-                    time_share_pct += max(0.0, _opt_float(r.get("occupiedPct"), 0.0))
-        if time_share_pct <= 0 and m:
-            time_share_pct = m.foreign_load_pct
+    write_process_sheet(ws_proc, graph, kpis)
 
-        lead_min = ""
-        if node.type == "lead_process":
-            raw_lt_min = d.get("leadTimeMin")
-            if raw_lt_min is not None:
-                lead_min = _opt_float(raw_lt_min, 0.0)
-            else:
-                lead_min = round(_opt_float(d.get("leadTimeSec"), 0.0) / 60.0, 2)
-
-        default_bom = 2 if node.type == "assembly_process" else 1
-        ws_proc.append(
-            [
-                node.id,
-                d.get("label", node.id),
-                d.get("cycleTimeSec", 0) if node.type != "lead_process" else 0,
-                d.get("changeoverTimeSec", 0) if node.type != "lead_process" else 0,
-                d.get("batchSize", 1) if node.type != "lead_process" else 1,
-                d.get("machines", 1) if node.type != "lead_process" else d.get("maxConcurrency", 20),
-                d.get("operators", 1) if node.type != "lead_process" else 0,
-                d.get("uptimePct", 100),
-                d.get("yieldPct", 100),
-                m.effective_cycle_sec if m else 0,
-                m.load_ratio_pct if m else 0,
-                "是" if (m and m.exceeds_takt) else "否",
-                node.type,
-                d.get("bomMultiplier", default_bom),
-                round(time_share_pct, 2),
-                lead_min,
-                d.get("dataSource", ""),
-                d.get("dataSourceNote", ""),
-            ]
-        )
-    _style_sheet(ws_proc)
-
-    # Sheet 3: 库存与超市（覆盖 inventory / supermarket / fifo_lane；空容量表示不限）
+    # Sheet 3: 库存与超市
     ws_inv = wb.create_sheet("库存与超市")
-    ws_inv.append(["节点ID", "类型", "名称", "当前数量(件)", "容量上限", "安全库存", "看板张数"])
-    for node in graph.nodes:
-        if node.type not in BUFFER_NODE_TYPES:
-            continue
-        d = node.data
-        raw_cap = d.get("maxCapacity")
-        cap_cell: object = "" if (raw_cap is None or _opt_float(raw_cap, -1.0) <= 0) else raw_cap
-        ws_inv.append(
-            [
-                node.id,
-                node.type,
-                d.get("label", node.id),
-                d.get("quantity", 0),
-                cap_cell,
-                d.get("safetyStock", 0),
-                d.get("kanbanCards", 0),
-            ]
-        )
-    _style_sheet(ws_inv)
+    write_buffer_sheet(ws_inv, graph)
 
     # Sheet 4: 连线明细
     ws_edge = wb.create_sheet("连线明细")

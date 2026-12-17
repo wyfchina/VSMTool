@@ -9,6 +9,7 @@ import {
 import { useVsmStore } from '../store/useVsmStore';
 import type { FlowKind, SetupMatrix } from '../types/vsm';
 import { FLOW_STYLE_META } from './edges/VsmEdge';
+import { NodeEvidenceSection } from './inspector/NodeEvidenceSection';
 import { NODE_TYPE_META, NumField } from './inspector/InspectorFields';
 import { NodeSubInspector } from './inspector/NodeSubInspectors';
 import { ProcessInspector } from './inspector/ProcessInspector';
@@ -105,6 +106,8 @@ export function InspectorPanel() {
         ) : (
           <NodeSubInspector node={selectedNode} nodes={nodes} />
         )}
+
+        <NodeEvidenceSection node={selectedNode} />
 
         <datalist id="vsm-product-list">
           {products.map((p) => (

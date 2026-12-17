@@ -1,0 +1,46 @@
+/* 对齐 VSMTool 桌面端浅色现代工程工具设计令牌 */
+:root {
+  --color-bg: #f8fafc;
+  --color-canvas: #f1f5f9;
+  --color-surface: #ffffff;
+  --color-surface-subtle: #f8fafc;
+  --color-border: #e2e8f0;
+  --color-border-strong: #cbd5e1;
+
+  --color-text: #0f172a;
+  --color-text-secondary: #334155;
+  --color-text-muted: #64748b;
+  --color-text-subtle: #94a3b8;
+
+  --color-primary: #2563eb;
+  --color-primary-hover: #1d4ed8;
+  --color-primary-soft: #eff6ff;
+  --color-ok: #10b981;
+  --color-ok-soft: #ecfdf5;
+  --color-warn: #f59e0b;
+  --color-warn-soft: #fffbeb;
+  --color-bad: #ef4444;
+  --color-bad-soft: #fef2f2;
+
+  --badge-process-bg: #dbeafe;
+  --badge-process-fg: #2563eb;
+  --badge-inventory-bg: #fef3c7;
+  --badge-inventory-fg: #d97706;
+  --badge-supermarket-bg: #d1fae5;
+  --badge-supermarket-fg: #059669;
+  --badge-transport-bg: #f1f5f9;
+  --badge-transport-fg: #475569;
+  --badge-kaizen-bg: #fef3c7;
+  --badge-kaizen-fg: #d97706;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-full: 999px;
+
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 6%);
+  --shadow-md: 0 4px 12px rgb(15 23 42 / 8%);
+  --shadow-lg: 0 12px 32px rgb(15 23 42 / 14%);
+
+  --font-sans: 'Segoe UI Variable', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+}
