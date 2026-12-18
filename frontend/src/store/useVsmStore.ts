@@ -15,8 +15,11 @@ import { useUiStore } from './useUiStore';
 import type {
   AlternativeDetail,
   CompareResponse,
+  EdgeRoutingMode,
   FieldEvidenceDTO,
   FlowKind,
+  InfoEdgeRoutingPolicy,
+  LayoutPreset,
   NodeType,
   ProjectDTO,
   ResilienceCompareRequest,
@@ -32,12 +35,13 @@ import type {
   Vsm4DiagramOut,
   VsmEdgeData,
   VsmGraphDTO,
+  VsmGraphMeta,
   VsmKpiResult,
   VsmNodeDTO,
   VsmNodeData,
 } from '../types/vsm';
-import { autoLayoutVsm } from '../utils/layout';
-import { getNodeFallbackSize, MATERIAL_FLOW_KINDS } from '../utils/edgeGeometry';
+import { autoLayoutVsm, LAYOUT_PRESET_META } from '../utils/layout';
+import { EDGE_ROUTING_META, getNodeFallbackSize, MATERIAL_FLOW_KINDS } from '../utils/edgeGeometry';
 
 let kpiDebounceTimer: number | undefined;
 let editHistoryTimer: number | undefined;
@@ -48,6 +52,9 @@ let lastKpiErrAt = 0;
 interface GraphSnapshot {
   nodes: Node<VsmNodeData>[];
   edges: Edge<VsmEdgeData>[];
+  edgeRouting?: EdgeRoutingMode;
+  infoEdgeRouting?: InfoEdgeRoutingPolicy;
+  layoutPreset?: LayoutPreset;
   label?: string;
 }
 
@@ -63,6 +70,9 @@ export interface VsmState {
   selectedEdgeId: string | null;
   inspectorCollapsed: boolean;
   defaultEdgeFlowKind: FlowKind;
+  edgeRouting: EdgeRoutingMode;
+  infoEdgeRouting: InfoEdgeRoutingPolicy;
+  layoutPreset: LayoutPreset;
   kpis: VsmKpiResult | null;
   compareData: CompareResponse | null;
   simulationRuns: SimulationRun[];
@@ -133,6 +143,8 @@ export interface VsmState {
   setSelectedEdge: (id: string | null) => void;
   setInspectorCollapsed: (collapsed: boolean) => void;
   setDefaultEdgeFlowKind: (kind: FlowKind) => void;
+  setEdgeRouting: (mode: EdgeRoutingMode) => void;
+  setInfoEdgeRouting: (policy: InfoEdgeRoutingPolicy) => void;
 
   addNode: (type: NodeType, position?: { x: number; y: number }) => void;
   duplicateNode: (nodeId: string) => void;
@@ -154,7 +166,7 @@ export interface VsmState {
   reverseEdge: (edgeId: string) => void;
   deleteEdgeById: (edgeId: string) => void;
   deleteSelected: () => void;
-  runAutoLayout: () => Promise<void>;
+  runAutoLayout: (preset?: LayoutPreset) => Promise<void>;
   alignSelectedNodesHorizontally: () => boolean;
   recordDragHistory: () => void;
   undo: () => void;
@@ -344,8 +356,12 @@ const DEFAULT_NODE_DATA: Record<NodeType, VsmNodeData> = {
   worker_pool: { label: '共享工人池', totalWorkers: 1 },
 };
 
-function toGraphDto(nodes: Node<VsmNodeData>[], edges: Edge<VsmEdgeData>[]): VsmGraphDTO {
-  return {
+function toGraphDto(
+  nodes: Node<VsmNodeData>[],
+  edges: Edge<VsmEdgeData>[],
+  meta?: VsmGraphMeta,
+): VsmGraphDTO {
+  const dto: VsmGraphDTO = {
     nodes: nodes.map((n) => ({
       id: n.id,
       type: (n.type ?? 'process') as NodeType,
@@ -362,6 +378,36 @@ function toGraphDto(nodes: Node<VsmNodeData>[], edges: Edge<VsmEdgeData>[]): Vsm
       data: e.data ?? { flowKind: 'push' },
     })),
   };
+  if (meta) {
+    dto.meta = meta;
+  }
+  return dto;
+}
+
+function resolveGraphMeta(raw?: VsmGraphMeta): {
+  edgeRouting: EdgeRoutingMode;
+  infoEdgeRouting: InfoEdgeRoutingPolicy;
+  layoutPreset: LayoutPreset;
+} {
+  const edgeRouting: EdgeRoutingMode =
+    raw?.edgeRouting === 'straight' ||
+    raw?.edgeRouting === 'orthogonal' ||
+    raw?.edgeRouting === 'smoothstep' ||
+    raw?.edgeRouting === 'bezier'
+      ? raw.edgeRouting
+      : 'straight';
+  const infoEdgeRouting: InfoEdgeRoutingPolicy =
+    raw?.infoEdgeRouting === 'follow' || raw?.infoEdgeRouting === 'straight'
+      ? raw.infoEdgeRouting
+      : 'straight';
+  const layoutPreset: LayoutPreset =
+    raw?.layoutPreset === 'classic' ||
+    raw?.layoutPreset === 'logistics_flow' ||
+    raw?.layoutPreset === 'order_driven' ||
+    raw?.layoutPreset === 'product_swimlane'
+      ? raw.layoutPreset
+      : 'classic';
+  return { edgeRouting, infoEdgeRouting, layoutPreset };
 }
 
 function fromGraphDto(graph: VsmGraphDTO): {
@@ -396,10 +442,13 @@ export const useVsmStore = create<VsmState>((set, get) => {
   };
 
   const pushHistory = (label?: string) => {
-    const { nodes, edges, past } = get();
+    const { nodes, edges, past, edgeRouting, infoEdgeRouting, layoutPreset } = get();
     const snap: GraphSnapshot = {
       nodes: nodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
       edges: edges.map((e) => ({ ...e, data: e.data ? { ...e.data } : { flowKind: 'push' } })),
+      edgeRouting,
+      infoEdgeRouting,
+      layoutPreset,
       label,
     };
     set({
@@ -446,6 +495,9 @@ export const useVsmStore = create<VsmState>((set, get) => {
     selectedEdgeId: null,
     inspectorCollapsed: false,
     defaultEdgeFlowKind: 'push',
+    edgeRouting: 'straight',
+    infoEdgeRouting: 'straight',
+    layoutPreset: 'classic',
     kpis: null,
     compareData: null,
     simulationRuns: [],
@@ -512,6 +564,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
       try {
         const alt = await api.getAlternative(altId);
         const { nodes, edges } = fromGraphDto(alt.graph);
+        const meta = resolveGraphMeta(alt.graph.meta);
         const proj = get().projects.find((p) => p.id === alt.project_id);
         const mainAlt = proj?.alternatives.find((a) => a.is_main);
         let baseMap: Record<string, VsmNodeDTO> = {};
@@ -529,6 +582,9 @@ export const useVsmStore = create<VsmState>((set, get) => {
           currentAlternative: alt,
           nodes,
           edges,
+          edgeRouting: meta.edgeRouting,
+          infoEdgeRouting: meta.infoEdgeRouting,
+          layoutPreset: meta.layoutPreset,
           baselineNodesMap: baseMap,
           selectedNodeId: null,
           selectedEdgeId: null,
@@ -704,7 +760,11 @@ export const useVsmStore = create<VsmState>((set, get) => {
           description: cur.description,
           customer_demand_per_day: cur.customer_demand_per_day,
           available_time_sec_per_day: cur.available_time_sec_per_day,
-          graph: toGraphDto(get().nodes, get().edges),
+          graph: toGraphDto(get().nodes, get().edges, {
+            edgeRouting: get().edgeRouting,
+            infoEdgeRouting: get().infoEdgeRouting,
+            layoutPreset: get().layoutPreset,
+          }),
         });
         const projects = await api.listProjects();
         set({
@@ -802,6 +862,27 @@ export const useVsmStore = create<VsmState>((set, get) => {
     setSelectedEdge: (id) => set({ selectedEdgeId: id, selectedNodeId: null }),
     setInspectorCollapsed: (collapsed) => set({ inspectorCollapsed: collapsed }),
     setDefaultEdgeFlowKind: (kind) => set({ defaultEdgeFlowKind: kind }),
+    setEdgeRouting: (mode) => {
+      if (get().edgeRouting === mode) return;
+      pushHistory(`切换连线为${EDGE_ROUTING_META[mode].shortLabel}`);
+      set({
+        edgeRouting: mode,
+        dirty: true,
+        toast: `连线样式已切换为「${EDGE_ROUTING_META[mode].shortLabel}」`,
+      });
+    },
+    setInfoEdgeRouting: (policy) => {
+      if (get().infoEdgeRouting === policy) return;
+      pushHistory('切换信息流连线策略');
+      set({
+        infoEdgeRouting: policy,
+        dirty: true,
+        toast:
+          policy === 'straight'
+            ? '信息流已设为默认保持直线/闪电'
+            : '信息流已设为跟随画布连线样式',
+      });
+    },
     setHighlightedEdge: (id) => set({ highlightedEdgeId: id }),
     setShowNodeParamTable: (show) => set({ showNodeParamTable: show }),
     setShowParamDiff: (show) => {
@@ -1179,10 +1260,19 @@ export const useVsmStore = create<VsmState>((set, get) => {
       }
     },
 
-    runAutoLayout: async () => {
-      pushHistory('自动布局');
-      const laid = await autoLayoutVsm(get().nodes, get().edges);
-      set({ nodes: laid, dirty: true, toast: '已完成 elkjs 自动排版' });
+    runAutoLayout: async (preset) => {
+      const targetPreset = preset ?? get().layoutPreset;
+      const presetMeta = LAYOUT_PRESET_META[targetPreset];
+      const recommended = presetMeta.recommendedRouting;
+      pushHistory(presetMeta.label);
+      const laid = await autoLayoutVsm(get().nodes, get().edges, targetPreset);
+      set({
+        nodes: laid,
+        layoutPreset: targetPreset,
+        edgeRouting: recommended,
+        dirty: true,
+        toast: `已完成「${presetMeta.label}」排版，连线已联动切换为${EDGE_ROUTING_META[recommended].shortLabel}`,
+      });
       scheduleRecalc();
     },
 
@@ -1214,18 +1304,24 @@ export const useVsmStore = create<VsmState>((set, get) => {
     },
 
     undo: () => {
-      const { past, future, nodes, edges } = get();
+      const { past, future, nodes, edges, edgeRouting, infoEdgeRouting, layoutPreset } = get();
       if (past.length === 0) return;
       editHistoryKey = null;
       const prev = past[past.length - 1];
       const curSnap: GraphSnapshot = {
         nodes: nodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
         edges: edges.map((e) => ({ ...e, data: e.data ? { ...e.data } : { flowKind: 'push' } })),
+        edgeRouting,
+        infoEdgeRouting,
+        layoutPreset,
         label: prev.label,
       };
       set({
         nodes: prev.nodes,
         edges: prev.edges,
+        edgeRouting: prev.edgeRouting ?? edgeRouting,
+        infoEdgeRouting: prev.infoEdgeRouting ?? infoEdgeRouting,
+        layoutPreset: prev.layoutPreset ?? layoutPreset,
         past: past.slice(0, -1),
         future: [curSnap, ...future].slice(0, MAX_HISTORY),
         selectedNodeId: null,
@@ -1237,18 +1333,24 @@ export const useVsmStore = create<VsmState>((set, get) => {
     },
 
     redo: () => {
-      const { past, future, nodes, edges } = get();
+      const { past, future, nodes, edges, edgeRouting, infoEdgeRouting, layoutPreset } = get();
       if (future.length === 0) return;
       editHistoryKey = null;
       const next = future[0];
       const curSnap: GraphSnapshot = {
         nodes: nodes.map((n) => ({ ...n, position: { ...n.position }, data: { ...n.data } })),
         edges: edges.map((e) => ({ ...e, data: e.data ? { ...e.data } : { flowKind: 'push' } })),
+        edgeRouting,
+        infoEdgeRouting,
+        layoutPreset,
         label: next.label,
       };
       set({
         nodes: next.nodes,
         edges: next.edges,
+        edgeRouting: next.edgeRouting ?? edgeRouting,
+        infoEdgeRouting: next.infoEdgeRouting ?? infoEdgeRouting,
+        layoutPreset: next.layoutPreset ?? layoutPreset,
         past: [...past.slice(-(MAX_HISTORY - 1)), curSnap],
         future: future.slice(1),
         selectedNodeId: null,
@@ -1271,7 +1373,11 @@ export const useVsmStore = create<VsmState>((set, get) => {
         const res = await api.calculateKpis({
           customer_demand_per_day: cur.customer_demand_per_day,
           available_time_sec_per_day: cur.available_time_sec_per_day,
-          graph: toGraphDto(get().nodes, get().edges),
+          graph: toGraphDto(get().nodes, get().edges, {
+            edgeRouting: get().edgeRouting,
+            infoEdgeRouting: get().infoEdgeRouting,
+            layoutPreset: get().layoutPreset,
+          }),
           shift_calendars: shiftCalendars,
           products: proj?.products ?? [],
         });
@@ -1333,6 +1439,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
       const cur = get().currentAlternative;
       if (!cur) return;
       const { nodes, edges } = fromGraphDto(payload.graph);
+      const meta = resolveGraphMeta(payload.graph.meta);
       set({
         currentAlternative: {
           ...cur,
@@ -1342,6 +1449,9 @@ export const useVsmStore = create<VsmState>((set, get) => {
         },
         nodes,
         edges,
+        edgeRouting: meta.edgeRouting,
+        infoEdgeRouting: meta.infoEdgeRouting,
+        layoutPreset: meta.layoutPreset,
         dirty: true,
         toast: '已导入 JSON 图谱（点击保存后写入数据库）',
       });

@@ -6,6 +6,7 @@ import {
   AlignCenterHorizontal,
   Check,
   Eye,
+  GitBranch,
   Hand,
   LayoutGrid,
   Maximize2,
@@ -18,9 +19,12 @@ import {
 } from 'lucide-react';
 import { useUiStore } from '../../store/useUiStore';
 import { useVsmStore } from '../../store/useVsmStore';
+import type { EdgeRoutingMode, LayoutPreset } from '../../types/vsm';
+import { EDGE_ROUTING_META } from '../../utils/edgeGeometry';
+import { LAYOUT_PRESET_META } from '../../utils/layout';
 
 interface FloatingToolbarProps {
-  onAutoLayout: () => void;
+  onAutoLayout: (preset?: LayoutPreset) => void;
   onFitView: () => void;
   showMiniMap: boolean;
   onToggleMiniMap: () => void;
@@ -97,6 +101,11 @@ export function FloatingToolbar({
   const currentSimulation = useVsmStore((s) => s.currentSimulation);
   const showSimOverlay = useVsmStore((s) => s.showSimOverlay);
   const setShowSimOverlay = useVsmStore((s) => s.setShowSimOverlay);
+  const edgeRouting = useVsmStore((s) => s.edgeRouting);
+  const setEdgeRouting = useVsmStore((s) => s.setEdgeRouting);
+  const infoEdgeRouting = useVsmStore((s) => s.infoEdgeRouting);
+  const setInfoEdgeRouting = useVsmStore((s) => s.setInfoEdgeRouting);
+  const layoutPreset = useVsmStore((s) => s.layoutPreset);
 
   const currentProject = projects.find((p) => p.id === currentProjectId);
   const canDiff = Boolean(
@@ -139,9 +148,88 @@ export function FloatingToolbar({
 
       <div className="ft-sep" />
 
-      <ToolIconBtn tip="自动布局 (Shift+L)" onClick={onAutoLayout}>
-        <LayoutGrid size={16} />
-      </ToolIconBtn>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            className="ft-btn"
+            title={`自动排版：${LAYOUT_PRESET_META[layoutPreset].shortLabel} (Shift+L)`}
+            aria-label="自动排版方式"
+          >
+            <LayoutGrid size={16} />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content className="rdx-menu" side="top" align="center" sideOffset={8}>
+            <DropdownMenu.Label className="rdx-menu-label">自动排版方式 (Shift+L)</DropdownMenu.Label>
+            {(Object.entries(LAYOUT_PRESET_META) as Array<[LayoutPreset, (typeof LAYOUT_PRESET_META)[LayoutPreset]]>).map(
+              ([key, meta]) => (
+                <DropdownMenu.Item
+                  key={key}
+                  className="rdx-menu-item"
+                  onSelect={() => onAutoLayout(key)}
+                  title={meta.description}
+                >
+                  <span style={{ width: 14, display: 'inline-flex', alignItems: 'center' }}>
+                    {layoutPreset === key ? <Check size={13} color="#2563eb" /> : null}
+                  </span>
+                  <span style={{ flex: 1 }}>{meta.label}</span>
+                  <span style={{ fontSize: 11, color: '#64748b', marginLeft: 8 }}>
+                    {EDGE_ROUTING_META[meta.recommendedRouting].shortLabel}
+                  </span>
+                </DropdownMenu.Item>
+              ),
+            )}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            className="ft-btn"
+            title={`连线样式：${EDGE_ROUTING_META[edgeRouting].shortLabel}`}
+            aria-label="画布连线样式"
+          >
+            <GitBranch size={16} />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content className="rdx-menu" side="top" align="center" sideOffset={8}>
+            <DropdownMenu.Label className="rdx-menu-label">连线走线方式</DropdownMenu.Label>
+            {(Object.entries(EDGE_ROUTING_META) as Array<[EdgeRoutingMode, (typeof EDGE_ROUTING_META)[EdgeRoutingMode]]>).map(
+              ([mode, meta]) => (
+                <DropdownMenu.Item
+                  key={mode}
+                  className="rdx-menu-item"
+                  onSelect={() => setEdgeRouting(mode)}
+                  title={meta.hint}
+                >
+                  <span style={{ width: 14, display: 'inline-flex', alignItems: 'center' }}>
+                    {edgeRouting === mode ? <Check size={13} color="#2563eb" /> : null}
+                  </span>
+                  <span style={{ flex: 1 }}>{meta.label}</span>
+                </DropdownMenu.Item>
+              ),
+            )}
+            <DropdownMenu.Separator className="rdx-menu-sep" />
+            <DropdownMenu.CheckboxItem
+              className="rdx-menu-check"
+              checked={infoEdgeRouting === 'straight'}
+              onCheckedChange={(checked) => setInfoEdgeRouting(checked ? 'straight' : 'follow')}
+            >
+              <span className="rdx-check-box">
+                <DropdownMenu.ItemIndicator>
+                  <Check size={12} strokeWidth={2.5} />
+                </DropdownMenu.ItemIndicator>
+              </span>
+              <span>信息流保持直线/闪电</span>
+            </DropdownMenu.CheckboxItem>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+
       <ToolIconBtn tip="选中节点水平对齐" onClick={handleAlign}>
         <AlignCenterHorizontal size={16} />
       </ToolIconBtn>

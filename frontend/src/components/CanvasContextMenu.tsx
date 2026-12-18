@@ -6,6 +6,7 @@ import {
   Copy,
   Edit3,
   Flag,
+  GitBranch,
   GitBranchPlus,
   Layers,
   LayoutGrid,
@@ -18,8 +19,9 @@ import {
   Unlink,
 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
-import type { FlowKind, NodeType } from '../types/vsm';
-import { MATERIAL_FLOW_KINDS } from '../utils/edgeGeometry';
+import type { EdgeRoutingMode, EdgeRoutingOverride, FlowKind, LayoutPreset, NodeType } from '../types/vsm';
+import { EDGE_ROUTING_META, MATERIAL_FLOW_KINDS } from '../utils/edgeGeometry';
+import { LAYOUT_PRESET_META } from '../utils/layout';
 import { FLOW_STYLE_META } from './edges/VsmEdge';
 import { PALETTE_ITEMS } from './nodes/VsmNodes';
 
@@ -32,7 +34,7 @@ export type ContextMenuTarget =
 interface Props {
   menu: ContextMenuTarget;
   onClose: () => void;
-  onAutoLayout: () => void;
+  onAutoLayout: (preset?: LayoutPreset) => void;
   onFitView: () => void;
 }
 
@@ -54,7 +56,7 @@ const NODE_TYPE_ZH: Record<string, string> = {
   comment: '注释备注',
 };
 
-type SubMenuKind = 'connectTo' | 'edgeSource' | 'edgeTarget' | 'edgeInsert' | null;
+type SubMenuKind = 'connectTo' | 'edgeSource' | 'edgeTarget' | 'edgeInsert' | 'edgeRouting' | null;
 
 export function CanvasContextMenu({ menu, onClose, onAutoLayout, onFitView }: Props) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -540,6 +542,43 @@ export function CanvasContextMenu({ menu, onClose, onAutoLayout, onFitView }: Pr
           </button>
         ))}
 
+        <button
+          type="button"
+          className={`ctx-item ${openSub === 'edgeRouting' ? 'is-expanded' : ''}`}
+          onClick={() => setOpenSub((s) => (s === 'edgeRouting' ? null : 'edgeRouting'))}
+        >
+          <GitBranch size={14} /> <span>单独设置走线样式</span>
+          <ChevronRight size={13} className="ctx-chevron" />
+        </button>
+        {openSub === 'edgeRouting' && (
+          <div className="ctx-submenu">
+            {(
+              [
+                ['inherit', '跟随画布默认'],
+                ...(Object.entries(EDGE_ROUTING_META).map(([m, meta]) => [m, meta.label]) as Array<
+                  [EdgeRoutingMode, string]
+                >),
+              ] as Array<[EdgeRoutingOverride, string]>
+            ).map(([mode, lbl]) => {
+              const curRoute = (edge.data?.routing ?? 'inherit') as EdgeRoutingOverride;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  className="ctx-item ctx-subitem"
+                  onClick={() => {
+                    updateEdgeData(edge.id, { routing: mode });
+                    onClose();
+                  }}
+                >
+                  <span className="ctx-check">{curRoute === mode ? <Check size={12} /> : null}</span>
+                  <span>{lbl}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         <div className="ctx-divider" />
         <div className="ctx-section-title">危险操作</div>
         <button
@@ -588,17 +627,22 @@ export function CanvasContextMenu({ menu, onClose, onAutoLayout, onFitView }: Pr
       })}
 
       <div className="ctx-divider" />
-      <div className="ctx-section-title">画布视图</div>
-      <button
-        type="button"
-        className="ctx-item"
-        onClick={() => {
-          onAutoLayout();
-          onClose();
-        }}
-      >
-        <LayoutGrid size={14} /> elkjs 自动排版
-      </button>
+      <div className="ctx-section-title">自动排版与视图</div>
+      {(Object.entries(LAYOUT_PRESET_META) as Array<[LayoutPreset, (typeof LAYOUT_PRESET_META)[LayoutPreset]]>).map(
+        ([preset, meta]) => (
+          <button
+            key={preset}
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              onAutoLayout(preset);
+              onClose();
+            }}
+          >
+            <LayoutGrid size={14} /> {meta.label}
+          </button>
+        ),
+      )}
       <button
         type="button"
         className="ctx-item"

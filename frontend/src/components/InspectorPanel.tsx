@@ -7,7 +7,8 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
-import type { FlowKind, SetupMatrix } from '../types/vsm';
+import type { EdgeRoutingMode, EdgeRoutingOverride, FlowKind, SetupMatrix } from '../types/vsm';
+import { EDGE_ROUTING_META } from '../utils/edgeGeometry';
 import { FLOW_STYLE_META } from './edges/VsmEdge';
 import { NodeEvidenceSection } from './inspector/NodeEvidenceSection';
 import { NODE_TYPE_META, NumField } from './inspector/InspectorFields';
@@ -214,6 +215,27 @@ export function InspectorPanel() {
                   {m.label}
                 </option>
               ))}
+            </select>
+          </label>
+          <label className="field-row">
+            <span>走线方式（覆盖画布默认）</span>
+            <select
+              className="select-input"
+              value={d.routing ?? 'inherit'}
+              onChange={(e) =>
+                updateEdgeData(selectedEdge.id, {
+                  routing: e.target.value as EdgeRoutingOverride,
+                })
+              }
+            >
+              <option value="inherit">跟随画布默认</option>
+              {(Object.entries(EDGE_ROUTING_META) as Array<[EdgeRoutingMode, (typeof EDGE_ROUTING_META)[EdgeRoutingMode]]>).map(
+                ([mode, meta]) => (
+                  <option key={mode} value={mode}>
+                    {meta.label}
+                  </option>
+                ),
+              )}
             </select>
           </label>
           <label className="field-row">

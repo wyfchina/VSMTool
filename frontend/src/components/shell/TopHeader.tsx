@@ -23,6 +23,8 @@ import {
 import { api } from '../../api/client';
 import { useUiStore } from '../../store/useUiStore';
 import { useVsmStore } from '../../store/useVsmStore';
+import type { EdgeRoutingMode } from '../../types/vsm';
+import { EDGE_ROUTING_META } from '../../utils/edgeGeometry';
 import { exportVsmToPng, exportVsmToSvg } from '../../utils/exportCanvas';
 import type { ActiveTab } from './NavRail';
 
@@ -64,6 +66,10 @@ export function TopHeader({
   const currentSimulation = useVsmStore((s) => s.currentSimulation);
   const showSimOverlay = useVsmStore((s) => s.showSimOverlay);
   const setShowSimOverlay = useVsmStore((s) => s.setShowSimOverlay);
+  const edgeRouting = useVsmStore((s) => s.edgeRouting);
+  const setEdgeRouting = useVsmStore((s) => s.setEdgeRouting);
+  const infoEdgeRouting = useVsmStore((s) => s.infoEdgeRouting);
+  const setInfoEdgeRouting = useVsmStore((s) => s.setInfoEdgeRouting);
   const verificationChecklist = useVsmStore((s) => s.verificationChecklist);
 
   const openConfirm = useUiStore((s) => s.openConfirm);
@@ -288,6 +294,34 @@ export function TopHeader({
                   </span>
                   <span>仿真结果徽章</span>
                 </DropdownMenu.CheckboxItem>
+                <DropdownMenu.Separator className="rdx-menu-sep" />
+                <DropdownMenu.Label className="rdx-menu-label">连线走线方式</DropdownMenu.Label>
+                {(Object.entries(EDGE_ROUTING_META) as Array<[EdgeRoutingMode, (typeof EDGE_ROUTING_META)[EdgeRoutingMode]]>).map(
+                  ([mode, meta]) => (
+                    <DropdownMenu.Item
+                      key={mode}
+                      className="rdx-menu-item"
+                      onSelect={() => setEdgeRouting(mode)}
+                    >
+                      <span style={{ width: 14, display: 'inline-flex', alignItems: 'center' }}>
+                        {edgeRouting === mode ? <Check size={12} color="#2563eb" /> : null}
+                      </span>
+                      <span>{meta.label}</span>
+                    </DropdownMenu.Item>
+                  ),
+                )}
+                <DropdownMenu.CheckboxItem
+                  className="rdx-menu-check"
+                  checked={infoEdgeRouting === 'straight'}
+                  onCheckedChange={(checked) => setInfoEdgeRouting(checked ? 'straight' : 'follow')}
+                >
+                  <span className="rdx-check-box">
+                    <DropdownMenu.ItemIndicator>
+                      <Check size={12} strokeWidth={2.5} />
+                    </DropdownMenu.ItemIndicator>
+                  </span>
+                  <span>信息流保持直线/闪电</span>
+                </DropdownMenu.CheckboxItem>
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
@@ -350,6 +384,8 @@ export function TopHeader({
                         kpis,
                         currentAlternative.name || 'vsm',
                         showNodeParamTable,
+                        edgeRouting,
+                        infoEdgeRouting,
                       )
                     }
                   >
@@ -365,6 +401,8 @@ export function TopHeader({
                         kpis,
                         currentAlternative.name || 'vsm',
                         showNodeParamTable,
+                        edgeRouting,
+                        infoEdgeRouting,
                       )
                     }
                   >

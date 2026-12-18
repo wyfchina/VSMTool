@@ -7,7 +7,10 @@ import {
 } from '@xyflow/react';
 import { useVsmStore } from '../../store/useVsmStore';
 import type { FlowKind, VsmEdgeData } from '../../types/vsm';
-import { buildLightningPath, computeSimVsmEdgeGeometry } from '../../utils/edgeGeometry';
+import {
+  computeVsmEdgePath,
+  resolveEffectiveEdgeRouting,
+} from '../../utils/edgeGeometry';
 
 export const FLOW_STYLE_META: Record<
   FlowKind,
@@ -69,10 +72,18 @@ export function VsmEdge({
   const allEdges = useVsmStore((s) => s.edges);
   const allNodes = useVsmStore((s) => s.nodes);
   const highlightedEdgeId = useVsmStore((s) => s.highlightedEdgeId);
+  const globalEdgeRouting = useVsmStore((s) => s.edgeRouting);
+  const infoEdgeRouting = useVsmStore((s) => s.infoEdgeRouting);
   const isSpliceTarget = highlightedEdgeId === id;
 
   const kind: FlowKind = data?.flowKind ?? 'push';
   const meta = FLOW_STYLE_META[kind] ?? FLOW_STYLE_META.push;
+  const effectiveRouting = resolveEffectiveEdgeRouting(
+    globalEdgeRouting,
+    infoEdgeRouting,
+    meta.isInfo,
+    data?.routing,
+  );
 
   let sx = sourceX;
   let sy = sourceY;
@@ -81,6 +92,7 @@ export function VsmEdge({
   let angleDeg = 0;
   let labelX = (sourceX + targetX) / 2;
   let labelY = (sourceY + targetY) / 2;
+  let edgePath = `M ${sourceX.toFixed(1)} ${sourceY.toFixed(1)} L ${targetX.toFixed(1)} ${targetY.toFixed(1)}`;
 
   if (sourceNode && targetNode) {
     let fanIndex = 0;
@@ -105,7 +117,14 @@ export function VsmEdge({
       }
     }
 
-    const geom = computeSimVsmEdgeGeometry(sourceNode, targetNode, meta.isInfo, fanIndex, fanTotal);
+    const geom = computeVsmEdgePath(sourceNode, targetNode, {
+      flowKind: kind,
+      isInfoFlow: meta.isInfo,
+      routing: effectiveRouting,
+      fanIndex,
+      fanTotal,
+    });
+    edgePath = geom.path;
     sx = geom.sx;
     sy = geom.sy;
     tx = geom.tx;
@@ -115,17 +134,13 @@ export function VsmEdge({
     labelY = geom.labelY;
   }
 
-  const edgePath =
-    kind === 'info_electronic'
-      ? buildLightningPath(sx, sy, tx, ty)
-      : `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)}`;
-
   const displayLabel =
     data?.label ||
     (kind === 'transport' && data?.transitDays ? `在途 ${data.transitDays}天` : '');
 
   const len = Math.hypot(tx - sx, ty - sy);
-  const rotateLabel = meta.isInfo && Math.abs(angleDeg) > 12 && len > 110;
+  const rotateLabel =
+    effectiveRouting === 'straight' && meta.isInfo && Math.abs(angleDeg) > 12 && len > 110;
 
   return (
     <>

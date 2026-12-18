@@ -15,7 +15,7 @@ import '@xyflow/react/dist/style.css';
 import { Layers, Plus } from 'lucide-react';
 import { useUiStore } from '../store/useUiStore';
 import { useVsmStore } from '../store/useVsmStore';
-import type { FlowKind, NodeType, VsmEdgeData, VsmNodeData } from '../types/vsm';
+import type { FlowKind, LayoutPreset, NodeType, VsmEdgeData, VsmNodeData } from '../types/vsm';
 import {
   findNearestMaterialEdge,
   getNodeFallbackSize,
@@ -61,10 +61,13 @@ function CanvasInner() {
   const redo = useVsmStore((s) => s.redo);
   const recordDragHistory = useVsmStore((s) => s.recordDragHistory);
 
-  const handleAutoLayout = useCallback(async () => {
-    await runAutoLayout();
-    window.setTimeout(() => fitView({ padding: 0.14, duration: 300 }), 60);
-  }, [fitView, runAutoLayout]);
+  const handleAutoLayout = useCallback(
+    async (preset?: LayoutPreset) => {
+      await runAutoLayout(preset);
+      window.setTimeout(() => fitView({ padding: 0.14, duration: 300 }), 60);
+    },
+    [fitView, runAutoLayout],
+  );
 
   const handleFitView = useCallback(() => {
     void fitView({ padding: 0.14, duration: 250 });
@@ -335,7 +338,7 @@ function CanvasInner() {
         <CanvasContextMenu
           menu={contextMenu}
           onClose={() => setContextMenu(null)}
-          onAutoLayout={() => void handleAutoLayout()}
+          onAutoLayout={(preset) => void handleAutoLayout(preset)}
           onFitView={handleFitView}
         />
 
@@ -370,7 +373,7 @@ function CanvasInner() {
           </div>
         )}
         <FloatingToolbar
-          onAutoLayout={() => void handleAutoLayout()}
+          onAutoLayout={(preset) => void handleAutoLayout(preset)}
           onFitView={handleFitView}
           showMiniMap={showMiniMap}
           onToggleMiniMap={() => setShowMiniMap((v) => !v)}

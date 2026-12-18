@@ -1,7 +1,14 @@
 import type { Edge, Node } from '@xyflow/react';
-import type { FlowKind, VsmEdgeData, VsmKpiResult, VsmNodeData } from '../types/vsm';
+import type {
+  EdgeRoutingMode,
+  FlowKind,
+  InfoEdgeRoutingPolicy,
+  VsmEdgeData,
+  VsmKpiResult,
+  VsmNodeData,
+} from '../types/vsm';
 import { FLOW_STYLE_META } from '../components/edges/VsmEdge';
-import { buildLightningPath } from './edgeGeometry';
+import { computeEdgePathFromBoxes, resolveEffectiveEdgeRouting } from './edgeGeometry';
 
 const DIMS: Record<string, { w: number; h: number }> = {
   process: { w: 210, h: 158 },
@@ -85,11 +92,14 @@ export function buildVsmSvgString(
   kpis: VsmKpiResult | null,
   title: string,
   includeParamTable = false,
+  edgeRouting: EdgeRoutingMode = 'straight',
+  infoEdgeRouting: InfoEdgeRoutingPolicy = 'straight',
 ): string {
   if (nodes.length === 0) {
     return '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400"><text x="40" y="60">Empty VSM</text></svg>';
   }
 
+  const nodeById = new Map(nodes.map((n) => [n.id, n]));
   const boxes = new Map(nodes.map((n) => [n.id, getBox(n, includeParamTable)]));
   const minX = Math.min(...Array.from(boxes.values()).map((b) => b.x)) - 60;
   const minY = Math.min(...Array.from(boxes.values()).map((b) => b.y)) - 60;
@@ -109,38 +119,55 @@ export function buildVsmSvgString(
     .map((e) => {
       const sb = boxes.get(e.source);
       const tb = boxes.get(e.target);
-      if (!sb || !tb) return '';
+      const sn = nodeById.get(e.source);
+      const tn = nodeById.get(e.target);
+      if (!sb || !tb || !sn || !tn) return '';
       const kind: FlowKind = e.data?.flowKind ?? 'push';
       const meta = FLOW_STYLE_META[kind] ?? FLOW_STYLE_META.push;
-      const scx = sb.x + sb.w / 2;
-      const scy = sb.y + sb.h / 2;
-      const tcx = tb.x + tb.w / 2;
-      const tcy = tb.y + tb.h / 2;
-      const dx = tcx - scx;
-      const dy = tcy - scy;
-      let sx = scx;
-      let sy = scy;
-      let tx = tcx;
-      let ty = tcy;
-      if (!meta.isInfo && Math.abs(dy) < 65 && Math.abs(dx) > 40) {
-        sx = dx > 0 ? sb.x + sb.w : sb.x;
-        tx = dx > 0 ? tb.x : tb.x + tb.w;
-      } else if (Math.abs(dx) < 75 && Math.abs(dy) > 40) {
-        sy = dy > 0 ? sb.y + sb.h : sb.y;
-        ty = dy > 0 ? tb.y : tb.y + tb.h;
-      } else {
-        sy = dy > 0 ? sb.y + sb.h : sb.y;
-        ty = dy > 0 ? tb.y : tb.y + tb.h;
+      const effectiveRouting = resolveEffectiveEdgeRouting(
+        edgeRouting,
+        infoEdgeRouting,
+        meta.isInfo,
+        e.data?.routing,
+      );
+
+      let fanIndex = 0;
+      let fanTotal = 1;
+      if (meta.isInfo && sn.type === 'control') {
+        const siblings = edges
+          .filter((sib) => {
+            const sk = (sib.data?.flowKind ?? 'push') as FlowKind;
+            return sib.source === e.source && (FLOW_STYLE_META[sk]?.isInfo ?? false);
+          })
+          .filter((sib) => {
+            const sibT = nodeById.get(sib.target);
+            return sibT ? sibT.position.y > sn.position.y + 45 : true;
+          })
+          .sort((a, b) => (nodeById.get(a.target)?.position.x ?? 0) - (nodeById.get(b.target)?.position.x ?? 0));
+        const idx = siblings.findIndex((sib) => sib.id === e.id);
+        if (idx >= 0) {
+          fanIndex = idx;
+          fanTotal = siblings.length;
+        }
       }
-      const d =
-        kind === 'info_electronic'
-          ? buildLightningPath(sx, sy, tx, ty)
-          : `M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+
+      const geom = computeEdgePathFromBoxes(sb, tb, {
+        sourceType: sn.type,
+        targetType: tn.type,
+        flowKind: kind,
+        isInfoFlow: meta.isInfo,
+        routing: effectiveRouting,
+        fanIndex,
+        fanTotal,
+      });
       const dash = meta.strokeDasharray ? ` stroke-dasharray="${meta.strokeDasharray}"` : '';
-      const lbl = e.data?.label
-        ? `<text x="${((sx + tx) / 2).toFixed(1)}" y="${((sy + ty) / 2 - 6).toFixed(1)}" text-anchor="middle" font-size="11" fill="${meta.color}">${esc(e.data.label)}</text>`
+      const lblText =
+        e.data?.label ||
+        (kind === 'transport' && e.data?.transitDays ? `在途 ${e.data.transitDays}天` : '');
+      const lbl = lblText
+        ? `<text x="${geom.labelX.toFixed(1)}" y="${(geom.labelY - 6).toFixed(1)}" text-anchor="middle" font-size="11" fill="${meta.color}">${esc(lblText)}</text>`
         : '';
-      return `<path d="${d}" fill="none" stroke="${meta.color}" stroke-width="${meta.strokeWidth}"${dash} marker-end="url(#exp-arrow-${kind})" />${lbl}`;
+      return `<path d="${geom.path}" fill="none" stroke="${meta.color}" stroke-width="${meta.strokeWidth}"${dash} marker-end="url(#exp-arrow-${kind})" />${lbl}`;
     })
     .join('\n');
 
@@ -259,8 +286,18 @@ export function exportVsmToSvg(
   kpis: VsmKpiResult | null,
   title: string,
   includeParamTable = false,
+  edgeRouting: EdgeRoutingMode = 'straight',
+  infoEdgeRouting: InfoEdgeRoutingPolicy = 'straight',
 ): void {
-  const svg = buildVsmSvgString(nodes, edges, kpis, title, includeParamTable);
+  const svg = buildVsmSvgString(
+    nodes,
+    edges,
+    kpis,
+    title,
+    includeParamTable,
+    edgeRouting,
+    infoEdgeRouting,
+  );
   const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -276,8 +313,18 @@ export function exportVsmToPng(
   kpis: VsmKpiResult | null,
   title: string,
   includeParamTable = false,
+  edgeRouting: EdgeRoutingMode = 'straight',
+  infoEdgeRouting: InfoEdgeRoutingPolicy = 'straight',
 ): void {
-  const svg = buildVsmSvgString(nodes, edges, kpis, title, includeParamTable);
+  const svg = buildVsmSvgString(
+    nodes,
+    edges,
+    kpis,
+    title,
+    includeParamTable,
+    edgeRouting,
+    infoEdgeRouting,
+  );
   const img = new Image();
   const svgBlob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
   const url = URL.createObjectURL(svgBlob);

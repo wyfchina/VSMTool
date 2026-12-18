@@ -33,6 +33,16 @@ export type MeasurementPointKind = 'none' | 'start' | 'end' | 'both';
 export type AvailabilityBasis = 'processing_time' | 'operating_time';
 export type ExitStrategy = 'first_free' | 'cyclic' | 'lowest_usage' | 'start_with_1';
 export type DataSourceKind = 'system_export' | 'stopwatch' | 'estimate';
+export type EdgeRoutingMode = 'straight' | 'orthogonal' | 'smoothstep' | 'bezier';
+export type EdgeRoutingOverride = 'inherit' | EdgeRoutingMode;
+export type InfoEdgeRoutingPolicy = 'straight' | 'follow';
+export type LayoutPreset = 'classic' | 'logistics_flow' | 'order_driven' | 'product_swimlane';
+
+export interface VsmGraphMeta {
+  edgeRouting?: EdgeRoutingMode;
+  infoEdgeRouting?: InfoEdgeRoutingPolicy;
+  layoutPreset?: LayoutPreset;
+}
 
 export interface ProductEntry {
   productName: string;
@@ -150,6 +160,7 @@ export interface VsmEdgeData extends Record<string, unknown> {
   transitDays?: number;
   bomMultiplier?: number;
   medium?: string;
+  routing?: EdgeRoutingOverride;
 }
 
 export interface VsmNodeDTO {
@@ -172,6 +183,7 @@ export interface VsmEdgeDTO {
 export interface VsmGraphDTO {
   nodes: VsmNodeDTO[];
   edges: VsmEdgeDTO[];
+  meta?: VsmGraphMeta;
 }
 
 export interface AlternativeSummary {

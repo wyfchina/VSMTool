@@ -1,5 +1,12 @@
 import type { Edge, InternalNode, Node } from '@xyflow/react';
-import type { FlowKind, VsmEdgeData, VsmNodeData } from '../types/vsm';
+import type {
+  EdgeRoutingMode,
+  EdgeRoutingOverride,
+  FlowKind,
+  InfoEdgeRoutingPolicy,
+  VsmEdgeData,
+  VsmNodeData,
+} from '../types/vsm';
 
 export const MATERIAL_NODE_TYPES = new Set([
   'supplier',
@@ -29,6 +36,42 @@ export interface StraightEdgeGeometry {
   angleDeg: number;
   labelX: number;
   labelY: number;
+}
+
+export interface NodeBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface ComputedEdgePath extends StraightEdgeGeometry {
+  path: string;
+}
+
+export const EDGE_ROUTING_META: Record<
+  EdgeRoutingMode,
+  { label: string; shortLabel: string; hint: string }
+> = {
+  straight: { label: '直连（经典直线）', shortLabel: '直连', hint: '紧绷直线，电子信息流保留闪电折角' },
+  orthogonal: { label: '直角折线（90° 正交）', shortLabel: '直角折线', hint: '90° 正交走线，回流边自动下方绕行' },
+  smoothstep: { label: '圆角折线（平滑拐角）', shortLabel: '圆角折线', hint: '带圆角过渡的正交走线，回流边下方绕行' },
+  bezier: { label: '平滑曲线（贝塞尔）', shortLabel: '曲线', hint: '三次贝塞尔平滑连线，适合高密度连线' },
+};
+
+export function resolveEffectiveEdgeRouting(
+  globalRouting: EdgeRoutingMode,
+  infoPolicy: InfoEdgeRoutingPolicy,
+  isInfoFlow: boolean,
+  override?: EdgeRoutingOverride,
+): EdgeRoutingMode {
+  if (override && override !== 'inherit') {
+    return override;
+  }
+  if (isInfoFlow && infoPolicy === 'straight') {
+    return 'straight';
+  }
+  return globalRouting;
 }
 
 const FALLBACK_DIMS: Record<string, { width: number; height: number }> = {
@@ -103,8 +146,26 @@ export function computeSimVsmEdgeGeometry(
   fanIndex = 0,
   fanTotal = 1,
 ): StraightEdgeGeometry {
-  const s = getNodeBox(sourceNode);
-  const t = getNodeBox(targetNode);
+  return computeStraightGeometryFromBoxes(
+    getNodeBox(sourceNode),
+    getNodeBox(targetNode),
+    sourceNode.type,
+    targetNode.type,
+    isInfoFlow,
+    fanIndex,
+    fanTotal,
+  );
+}
+
+function computeStraightGeometryFromBoxes(
+  s: NodeBox,
+  t: NodeBox,
+  sourceType: string | undefined,
+  targetType: string | undefined,
+  isInfoFlow: boolean,
+  fanIndex = 0,
+  fanTotal = 1,
+): StraightEdgeGeometry {
   const sc = { x: s.x + s.w / 2, y: s.y + s.h / 2 };
   const tc = { x: t.x + t.w / 2, y: t.y + t.h / 2 };
 
@@ -114,13 +175,13 @@ export function computeSimVsmEdgeGeometry(
   let p1: Point;
   let p2: Point;
 
-  if (isInfoFlow && sourceNode.type === 'control' && dy > 45) {
+  if (isInfoFlow && sourceType === 'control' && dy > 45) {
     const ratio = fanTotal > 1 ? (fanIndex + 1) / (fanTotal + 1) : 0.5;
     const spreadStart = s.x + s.w * 0.18;
     const spreadWidth = s.w * 0.64;
     p1 = { x: spreadStart + spreadWidth * ratio, y: s.y + s.h + 2 };
     p2 = { x: tc.x, y: t.y - 3 };
-  } else if (isInfoFlow && targetNode.type === 'control' && dy < -45) {
+  } else if (isInfoFlow && targetType === 'control' && dy < -45) {
     p1 = { x: sc.x, y: s.y - 2 };
     const ratio = fanTotal > 1 ? (fanIndex + 1) / (fanTotal + 1) : 0.5;
     p2 = { x: t.x + t.w * (0.2 + 0.6 * ratio), y: t.y + t.h + 3 };
@@ -160,6 +221,262 @@ export function computeSimVsmEdgeGeometry(
     labelX: (p1.x + p2.x) / 2,
     labelY: (p1.y + p2.y) / 2,
   };
+}
+
+function dedupeWaypoints(pts: Point[]): Point[] {
+  const out: Point[] = [];
+  for (const pt of pts) {
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) > 0.5) {
+      out.push(pt);
+    }
+  }
+  return out;
+}
+
+function buildPolylinePath(rawPts: Point[], smooth: boolean): string {
+  const pts = dedupeWaypoints(rawPts);
+  if (pts.length === 0) return '';
+  if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  if (!smooth || pts.length === 2) {
+    return pts
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      .join(' ');
+  }
+
+  const parts: string[] = [`M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`];
+  for (let i = 1; i < pts.length - 1; i += 1) {
+    const prev = pts[i - 1];
+    const cur = pts[i];
+    const next = pts[i + 1];
+    const dx1 = prev.x - cur.x;
+    const dy1 = prev.y - cur.y;
+    const dx2 = next.x - cur.x;
+    const dy2 = next.y - cur.y;
+    const d1 = Math.hypot(dx1, dy1);
+    const d2 = Math.hypot(dx2, dy2);
+    const r = Math.min(8, d1 / 2, d2 / 2);
+    if (r < 1) {
+      parts.push(`L ${cur.x.toFixed(1)} ${cur.y.toFixed(1)}`);
+      continue;
+    }
+    const cross = Math.abs((dx1 / d1) * (dy2 / d2) - (dy1 / d1) * (dx2 / d2));
+    if (cross < 0.05) {
+      parts.push(`L ${cur.x.toFixed(1)} ${cur.y.toFixed(1)}`);
+      continue;
+    }
+    const p1x = cur.x + (dx1 / d1) * r;
+    const p1y = cur.y + (dy1 / d1) * r;
+    const p2x = cur.x + (dx2 / d2) * r;
+    const p2y = cur.y + (dy2 / d2) * r;
+    parts.push(`L ${p1x.toFixed(1)} ${p1y.toFixed(1)}`);
+    parts.push(`Q ${cur.x.toFixed(1)} ${cur.y.toFixed(1)} ${p2x.toFixed(1)} ${p2y.toFixed(1)}`);
+  }
+  const last = pts[pts.length - 1];
+  parts.push(`L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`);
+  return parts.join(' ');
+}
+
+export function computeEdgePathFromBoxes(
+  s: NodeBox,
+  t: NodeBox,
+  options: {
+    sourceType?: string;
+    targetType?: string;
+    flowKind: FlowKind;
+    isInfoFlow: boolean;
+    routing: EdgeRoutingMode;
+    fanIndex?: number;
+    fanTotal?: number;
+  },
+): ComputedEdgePath {
+  const {
+    sourceType,
+    targetType,
+    flowKind,
+    isInfoFlow,
+    routing,
+    fanIndex = 0,
+    fanTotal = 1,
+  } = options;
+
+  if (routing === 'straight') {
+    const geom = computeStraightGeometryFromBoxes(
+      s,
+      t,
+      sourceType,
+      targetType,
+      isInfoFlow,
+      fanIndex,
+      fanTotal,
+    );
+    const path =
+      flowKind === 'info_electronic'
+        ? buildLightningPath(geom.sx, geom.sy, geom.tx, geom.ty)
+        : `M ${geom.sx.toFixed(1)} ${geom.sy.toFixed(1)} L ${geom.tx.toFixed(1)} ${geom.ty.toFixed(1)}`;
+    return { ...geom, path };
+  }
+
+  const sc = { x: s.x + s.w / 2, y: s.y + s.h / 2 };
+  const tc = { x: t.x + t.w / 2, y: t.y + t.h / 2 };
+  const dx = tc.x - sc.x;
+  const dy = tc.y - sc.y;
+
+  const isControlDown = isInfoFlow && sourceType === 'control' && dy > 45;
+  const isControlUp = isInfoFlow && targetType === 'control' && dy < -45;
+  const isBackwardRework = !isInfoFlow && dx < -20 && Math.abs(dy) < 180;
+  const isVerticalMain = !isControlDown && !isControlUp && !isBackwardRework && Math.abs(dx) < 75 && Math.abs(dy) > 40;
+
+  let sx: number;
+  let sy: number;
+  let tx: number;
+  let ty: number;
+  let mode: 'hvh' | 'vhv' | 'bypass_bottom';
+
+  if (isControlDown) {
+    const ratio = fanTotal > 1 ? (fanIndex + 1) / (fanTotal + 1) : 0.5;
+    sx = s.x + s.w * (0.18 + 0.64 * ratio);
+    sy = s.y + s.h + 2;
+    tx = tc.x;
+    ty = t.y - 3;
+    mode = 'vhv';
+  } else if (isControlUp) {
+    const ratio = fanTotal > 1 ? (fanIndex + 1) / (fanTotal + 1) : 0.5;
+    sx = sc.x;
+    sy = s.y - 2;
+    tx = t.x + t.w * (0.2 + 0.6 * ratio);
+    ty = t.y + t.h + 3;
+    mode = 'vhv';
+  } else if (isBackwardRework) {
+    sx = sc.x;
+    sy = s.y + s.h + 2;
+    tx = tc.x;
+    ty = t.y + t.h + 3;
+    mode = 'bypass_bottom';
+  } else if (isVerticalMain || Math.abs(dy) > Math.abs(dx) * 1.45) {
+    sx = sc.x;
+    tx = tc.x;
+    if (dy >= 0) {
+      sy = s.y + s.h + 2;
+      ty = t.y - 3;
+    } else {
+      sy = s.y - 2;
+      ty = t.y + t.h + 3;
+    }
+    mode = 'vhv';
+  } else {
+    sy = sc.y;
+    ty = tc.y;
+    if (dx >= 0) {
+      sx = s.x + s.w + 2;
+      tx = t.x - 3;
+    } else {
+      sx = s.x - 2;
+      tx = t.x + t.w + 3;
+    }
+    mode = 'hvh';
+  }
+
+  let path: string;
+  let labelX: number;
+  let labelY: number;
+
+  if (routing === 'bezier') {
+    if (mode === 'bypass_bottom') {
+      const bypassY = Math.max(s.y + s.h, t.y + t.h) + 56;
+      const c1x = sx;
+      const c1y = bypassY;
+      const c2x = tx;
+      const c2y = bypassY;
+      path = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+      labelX = 0.125 * sx + 0.375 * c1x + 0.375 * c2x + 0.125 * tx;
+      labelY = 0.125 * sy + 0.375 * c1y + 0.375 * c2y + 0.125 * ty;
+    } else if (mode === 'vhv') {
+      const offset = Math.max(36, Math.abs(ty - sy) * 0.48);
+      const dir = ty >= sy ? 1 : -1;
+      const c1x = sx;
+      const c1y = sy + dir * offset;
+      const c2x = tx;
+      const c2y = ty - dir * offset;
+      path = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+      labelX = (sx + tx) / 2;
+      labelY = (sy + ty) / 2;
+    } else {
+      const offset = Math.max(36, Math.abs(tx - sx) * 0.48);
+      const dir = tx >= sx ? 1 : -1;
+      const c1x = sx + dir * offset;
+      const c1y = sy;
+      const c2x = tx - dir * offset;
+      const c2y = ty;
+      path = `M ${sx.toFixed(1)} ${sy.toFixed(1)} C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`;
+      labelX = (sx + tx) / 2;
+      labelY = (sy + ty) / 2;
+    }
+  } else {
+    const smooth = routing === 'smoothstep';
+    let pts: Point[];
+    if (mode === 'bypass_bottom') {
+      const bypassY = Math.max(s.y + s.h, t.y + t.h) + 42;
+      pts = [
+        { x: sx, y: sy },
+        { x: sx, y: bypassY },
+        { x: tx, y: bypassY },
+        { x: tx, y: ty },
+      ];
+      labelX = (sx + tx) / 2;
+      labelY = bypassY;
+    } else if (mode === 'vhv') {
+      const midY = (sy + ty) / 2;
+      pts = [
+        { x: sx, y: sy },
+        { x: sx, y: midY },
+        { x: tx, y: midY },
+        { x: tx, y: ty },
+      ];
+      labelX = (sx + tx) / 2;
+      labelY = midY;
+    } else {
+      const midX = (sx + tx) / 2;
+      pts = [
+        { x: sx, y: sy },
+        { x: midX, y: sy },
+        { x: midX, y: ty },
+        { x: tx, y: ty },
+      ];
+      labelX = midX;
+      labelY = (sy + ty) / 2;
+    }
+    path = buildPolylinePath(pts, smooth);
+  }
+
+  return {
+    path,
+    sx,
+    sy,
+    tx,
+    ty,
+    angleDeg: 0,
+    labelX,
+    labelY,
+  };
+}
+
+export function computeVsmEdgePath(
+  sourceNode: InternalNode,
+  targetNode: InternalNode,
+  options: {
+    flowKind: FlowKind;
+    isInfoFlow: boolean;
+    routing: EdgeRoutingMode;
+    fanIndex?: number;
+    fanTotal?: number;
+  },
+): ComputedEdgePath {
+  return computeEdgePathFromBoxes(getNodeBox(sourceNode), getNodeBox(targetNode), {
+    sourceType: sourceNode.type,
+    targetType: targetNode.type,
+    ...options,
+  });
 }
 
 /**
