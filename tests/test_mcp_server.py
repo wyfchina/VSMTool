@@ -14,11 +14,15 @@ from backend.config import OUTPUT_DIR, ROOT_DIR
 EXPECTED_TOOLS = {
     "list_projects",
     "get_alternative",
+    "list_alternative_nodes",
+    "get_node_detail",
     "create_vsm_project",
     "clone_alternative",
     "patch_alternative_graph",
     "calculate_vsm_kpis",
     "run_discrete_simulation",
+    "query_simulation_summary",
+    "diagnose_simulation_timeseries",
     "compare_alternatives",
     "run_resilience_analysis",
     "export_alternative_artifact",
@@ -233,9 +237,9 @@ def test_mcp_server_end_to_end(tmp_path: Path) -> None:
                     },
                     {
                         "id": "inv-1",
-                        "type": "inventory",
+                        "type": "supermarket",
                         "position": pos_by_id["inv-1"],
-                        "data": {**data_by_id["inv-1"], "quantity": 180},
+                        "data": {**data_by_id["inv-1"], "quantity": 180, "safetyStock": 500, "maxCapacity": 1000},
                     },
                 ],
             },
@@ -243,7 +247,31 @@ def test_mcp_server_end_to_end(tmp_path: Path) -> None:
         assert not is_err
         assert patched["kpis"]["total_lead_time_days"] < created["kpis"]["total_lead_time_days"]
 
-        # 5. 无状态 KPI 计算与单方案仿真
+        # 4.5 渐进式节点发现与单节点详情查询
+        is_err, all_nodes = client.call_tool("list_alternative_nodes", {"alternative_id": tobe_id})
+        assert not is_err and all_nodes["matched_count"] == 6
+        is_err, proc_nodes = client.call_tool(
+            "list_alternative_nodes",
+            {"alternative_id": tobe_id, "node_types": ["process"]},
+        )
+        assert not is_err and [n["id"] for n in proc_nodes["nodes"]] == ["proc-1", "proc-2"]
+        assert proc_nodes["nodes"][0]["downstream_ids"] == ["inv-1"]
+
+        is_err, node_detail = client.call_tool(
+            "get_node_detail",
+            {"alternative_id": tobe_id, "node_ids": ["proc-1", "inv-1"], "include_static_metric": True},
+        )
+        assert not is_err and node_detail["count"] == 2
+        assert node_detail["nodes"][0]["static_metric"]["node_id"] == "proc-1"
+        assert node_detail["nodes"][1]["data"]["safetyStock"] == 500
+
+        is_err, missing_err = client.call_tool(
+            "get_node_detail",
+            {"alternative_id": tobe_id, "node_ids": ["not-exist-node"]},
+        )
+        assert is_err and "节点不存在" in missing_err
+
+        # 5. 无状态 KPI 计算与单方案仿真（默认省略原始时序）
         is_err, stateless_kpi = client.call_tool(
             "calculate_vsm_kpis",
             {
@@ -266,6 +294,59 @@ def test_mcp_server_end_to_end(tmp_path: Path) -> None:
             assert not is_err
             assert sim_out["saved"] is True
             assert sim_out["result"]["avg_daily_throughput"] > 0
+            assert sim_out["result"]["timeseries_omitted"] is True
+            assert "wip_series" not in sim_out["result"]
+            assert "daily_series" not in sim_out["result"]
+
+        # 5.1 显式请求附带原始时序数组
+        is_err, sim_full = client.call_tool(
+            "run_discrete_simulation",
+            {
+                "alternative_id": tobe_id,
+                "config": {"sim_days": 8, "warmup_days": 2, "replications": 2, "base_seed": 42},
+                "save_run": True,
+                "include_timeseries": True,
+            },
+        )
+        assert not is_err
+        assert len(sim_full["result"]["wip_series"]) > 0
+        assert len(sim_full["result"]["daily_series"]) == 8
+
+        # 5.2 摘要查询（支持按阻塞/利用率等排序，不重新跑仿真）
+        is_err, sim_summary = client.call_tool(
+            "query_simulation_summary",
+            {
+                "alternative_id": tobe_id,
+                "sort_processes_by": "blocked",
+                "top_n": 1,
+            },
+        )
+        assert not is_err
+        assert len(sim_summary["process_loss_ranking"]) == 1
+        assert "scrap_units_vs_rework_units" in sim_summary["metric_definitions"]
+        assert "wip_series" not in sim_summary
+
+        # 5.3 确定性 Python 时序诊断（安全库存越限、断货与日产出异常）
+        is_err, ts_diag = client.call_tool(
+            "diagnose_simulation_timeseries",
+            {
+                "alternative_id": tobe_id,
+                "scope": "all",
+                "node_ids": ["inv-1"],
+                "output_threshold_pct": 95.0,
+                "top_worst_days": 3,
+                "exclude_warmup": True,
+            },
+        )
+        assert not is_err
+        assert len(ts_diag["buffer_alerts"]) == 1
+        inv1_alert = ts_diag["buffer_alerts"][0]
+        assert inv1_alert["node_id"] == "inv-1"
+        assert inv1_alert["safety_stock"] == 500.0
+        assert inv1_alert["below_safety_stock_count"] is not None and inv1_alert["below_safety_stock_count"] > 0
+        assert len(inv1_alert["below_safety_stock_intervals"]) >= 1
+        assert ts_diag["daily_anomalies"]["evaluated_days"] == 6
+        assert len(ts_diag["daily_anomalies"]["worst_days"]) <= 3
 
         # 6. 多方案静态 + 仿真对比
         is_err, cmp_out = client.call_tool(

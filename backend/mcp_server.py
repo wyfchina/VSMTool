@@ -48,6 +48,7 @@ from backend.routes import (
 )
 from backend.schemas import (
     DisruptionSpec,
+    NodeType,
     Position,
     ProductCreate,
     ProductOut,
@@ -234,6 +235,93 @@ def _sanitize_export_filename(raw_name: str, default_stem: str, ext: str) -> str
     return safe
 
 
+def _build_material_adjacency(graph: VsmGraph) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """仅基于物料流连线构建每个节点的上游与下游节点 ID 邻接表（去重保序）。"""
+    upstream: dict[str, list[str]] = defaultdict(list)
+    downstream: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.edges:
+        kind = str((edge.data or {}).get("flowKind") or "push")
+        if kind not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.target not in downstream[edge.source]:
+            downstream[edge.source].append(edge.target)
+        if edge.source not in upstream[edge.target]:
+            upstream[edge.target].append(edge.source)
+    return upstream, downstream
+
+
+def _load_simulation_run(db: Session, alt_id: str, run_id: str | None) -> tuple[SimulationRun, SimulationResultOut]:
+    """读取指定或最新一条已完成仿真记录。"""
+    if run_id:
+        run = db.get(SimulationRun, run_id)
+        if run is None or run.alternative_id != alt_id:
+            raise ValueError(f"仿真记录不存在或不属于方案 {alt_id}：{run_id}")
+    else:
+        run = db.scalar(
+            select(SimulationRun)
+            .where(SimulationRun.alternative_id == alt_id)
+            .order_by(SimulationRun.created_at.desc(), SimulationRun.id.desc())
+            .limit(1)
+        )
+        if run is None:
+            raise ValueError(f"方案 {alt_id} 尚无已保存的仿真记录，请先调用 run_discrete_simulation")
+    return run, SimulationResultOut.model_validate(json.loads(run.result_json))
+
+
+def _optional_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_sample_intervals(hits: list[tuple[int, float, float]]) -> list[dict[str, Any]]:
+    """将按原采样下标连续命中的 (idx, day, value) 归并为起止天数区间。"""
+    if not hits:
+        return []
+    intervals: list[dict[str, Any]] = []
+    cur_idx, start_day, first_val = hits[0]
+    end_day = start_day
+    min_v = first_val
+    max_v = first_val
+    count = 1
+    for idx, day, val in hits[1:]:
+        if idx == cur_idx + 1:
+            cur_idx = idx
+            end_day = day
+            min_v = min(min_v, val)
+            max_v = max(max_v, val)
+            count += 1
+        else:
+            intervals.append(
+                {
+                    "start_day": start_day,
+                    "end_day": end_day,
+                    "sample_points": count,
+                    "min_value": round(min_v, 2),
+                    "max_value": round(max_v, 2),
+                }
+            )
+            cur_idx = idx
+            start_day = day
+            end_day = day
+            min_v = val
+            max_v = val
+            count = 1
+    intervals.append(
+        {
+            "start_day": start_day,
+            "end_day": end_day,
+            "sample_points": count,
+            "min_value": round(min_v, 2),
+            "max_value": round(max_v, 2),
+        }
+    )
+    return intervals
+
+
 # ---------- MCP 工具入参模型 ----------
 
 
@@ -289,10 +377,69 @@ class CalculateVsmKpisIn(BaseModel):
     available_time_sec_per_day: float | None = Field(default=None, gt=0, description="日净可用工时（秒/天，未传 alternative_id 时必填）")
 
 
+class ListAlternativeNodesIn(BaseModel):
+    alternative_id: str = Field(min_length=1, description="目标方案 ID")
+    node_types: list[NodeType] | None = Field(
+        default=None,
+        description="可选：按节点类型过滤（如 ['process', 'supermarket']）；不传则返回全部节点轻量索引",
+    )
+
+
+class GetNodeDetailIn(BaseModel):
+    alternative_id: str = Field(min_length=1, description="目标方案 ID")
+    node_ids: list[str] = Field(min_length=1, max_length=10, description="待查询节点 ID 列表（1–10 个）")
+    include_static_metric: bool = Field(
+        default=True,
+        description="是否附带后端静态 KPI 引擎计算的节点有效周期、负荷率、EPEI、BOM 倍率及关联告警",
+    )
+
+
 class RunDiscreteSimulationIn(BaseModel):
     alternative_id: str = Field(min_length=1, description="目标方案 ID")
     config: SimulationConfigIn = Field(default_factory=SimulationConfigIn, description="离散仿真参数配置")
     save_run: bool = Field(default=True, description="是否将仿真结果持久化到项目历史（供 Web 端与后续对比复用）")
+    include_timeseries: bool = Field(
+        default=False,
+        description="是否在返回体中附带完整 wip_series 与 daily_series 原始数组；默认 False 以防大 JSON 撑爆上下文，完整时序仍随 save_run=True 入库供 diagnose_simulation_timeseries 查询",
+    )
+
+
+class QuerySimulationSummaryIn(BaseModel):
+    alternative_id: str = Field(min_length=1, description="目标方案 ID")
+    run_id: str | None = Field(default=None, description="可选：指定仿真运行 ID；不传则读取最新一次已保存仿真")
+    sort_processes_by: Literal[
+        "utilization",
+        "blocked",
+        "starved",
+        "breakdown",
+        "changeover",
+        "rework",
+        "scrap",
+        "working",
+        "foreign_working",
+    ] = Field(default="utilization", description="工序排行排序维度，默认按综合利用率 utilization 降序")
+    top_n: int = Field(default=5, ge=1, le=50, description="返回排序后的前 N 个工序明细")
+
+
+class DiagnoseSimulationTimeseriesIn(BaseModel):
+    alternative_id: str = Field(min_length=1, description="目标方案 ID")
+    run_id: str | None = Field(default=None, description="可选：指定仿真运行 ID；不传则读取最新一次已保存仿真")
+    scope: Literal["all", "buffer_alerts", "daily_anomalies"] = Field(
+        default="all",
+        description="诊断范围：buffer_alerts（缓冲断货/低于安全库存/满容阻塞）、daily_anomalies（日产出跌坡与缺货）或 all",
+    )
+    node_ids: list[str] | None = Field(default=None, description="可选：仅诊断指定缓冲节点 ID 列表")
+    output_threshold_pct: float = Field(
+        default=95.0,
+        ge=1.0,
+        le=100.0,
+        description="判定日产出偏低的阈值（占目标日需求百分比，默认 95%）",
+    )
+    top_worst_days: int = Field(default=5, ge=1, le=30, description="返回最差缺货/低产天数明细上限")
+    exclude_warmup: bool = Field(
+        default=True,
+        description="是否剔除预热期 warmup_days 以内的采样点再做告警统计（推荐 True）",
+    )
 
 
 class CompareAlternativesIn(BaseModel):
@@ -568,6 +715,97 @@ def tool_calculate_vsm_kpis(args: CalculateVsmKpisIn) -> dict[str, Any]:
     return {"alternative_id": None, "kpis": kpis.model_dump(mode="json")}
 
 
+def tool_list_alternative_nodes(args: ListAlternativeNodesIn) -> dict[str, Any]:
+    init_db()
+    with get_session_factory()() as db:
+        alt = _get_alt_or_raise(db, args.alternative_id)
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'))
+        upstream, downstream = _build_material_adjacency(graph)
+        type_filter = set(args.node_types) if args.node_types else None
+        items: list[dict[str, Any]] = []
+        for node in graph.nodes:
+            if type_filter is not None and node.type not in type_filter:
+                continue
+            data = node.data or {}
+            items.append(
+                {
+                    "id": node.id,
+                    "type": node.type,
+                    "label": str(data.get("label") or node.id),
+                    "data_source": str(data.get("dataSource") or "unset"),
+                    "upstream_ids": upstream.get(node.id, []),
+                    "downstream_ids": downstream.get(node.id, []),
+                }
+            )
+        return {
+            "alternative_id": alt.id,
+            "alternative_name": alt.name,
+            "total_nodes": len(graph.nodes),
+            "matched_count": len(items),
+            "nodes": items,
+        }
+
+
+def tool_get_node_detail(args: GetNodeDetailIn) -> dict[str, Any]:
+    init_db()
+    with get_session_factory()() as db:
+        alt = _get_alt_or_raise(db, args.alternative_id)
+        proj = _get_project_or_raise(db, alt.project_id)
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'))
+        node_map = {n.id: n for n in graph.nodes}
+        missing = [nid for nid in args.node_ids if nid not in node_map]
+        if missing:
+            raise ValueError(f"节点不存在：{', '.join(missing)}")
+
+        upstream, downstream = _build_material_adjacency(graph)
+        proc_metric_map: dict[str, dict[str, Any]] = {}
+        warnings_by_node: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        if args.include_static_metric:
+            kpis = engine_calculate_vsm_kpis(
+                graph=graph,
+                customer_demand_per_day=alt.customer_demand_per_day,
+                available_time_sec_per_day=alt.available_time_sec_per_day,
+                shift_calendars=_project_cal_map(proj),
+                products=[ProductOut.model_validate(p) for p in proj.products],
+            )
+            proc_metric_map = {pm.node_id: pm.model_dump(mode="json") for pm in kpis.process_metrics}
+            for w in kpis.warnings:
+                if w.node_id:
+                    warnings_by_node[w.node_id].append(w.model_dump(mode="json"))
+
+        def _edge_brief(edge: VsmEdge, peer_key: Literal["source", "target"]) -> dict[str, Any]:
+            edata = edge.data or {}
+            return {
+                "id": edge.id,
+                peer_key: getattr(edge, peer_key),
+                "flowKind": str(edata.get("flowKind") or "push"),
+                "label": str(edata.get("label") or ""),
+                "bomMultiplier": edata.get("bomMultiplier"),
+                "transitDays": edata.get("transitDays"),
+            }
+
+        details: list[dict[str, Any]] = []
+        for nid in args.node_ids:
+            node = node_map[nid]
+            item: dict[str, Any] = {
+                "id": node.id,
+                "type": node.type,
+                "label": str((node.data or {}).get("label") or node.id),
+                "position": node.position.model_dump(mode="json"),
+                "data": node.data or {},
+                "upstream_ids": upstream.get(node.id, []),
+                "downstream_ids": downstream.get(node.id, []),
+                "incoming_edges": [_edge_brief(e, "source") for e in graph.edges if e.target == node.id],
+                "outgoing_edges": [_edge_brief(e, "target") for e in graph.edges if e.source == node.id],
+            }
+            if args.include_static_metric:
+                item["static_metric"] = proc_metric_map.get(node.id)
+                item["warnings"] = warnings_by_node.get(node.id, [])
+            details.append(item)
+
+        return {"alternative_id": alt.id, "count": len(details), "nodes": details}
+
+
 def tool_run_discrete_simulation(args: RunDiscreteSimulationIn) -> dict[str, Any]:
     init_db()
     cfg = args.config
@@ -602,12 +840,230 @@ def tool_run_discrete_simulation(args: RunDiscreteSimulationIn) -> dict[str, Any
             _prune_old_simulation_runs(db, alt.id, keep=20)
             db.commit()
             run_id = run.id
+
+        result_dict = result.model_dump(mode="json")
+        if not args.include_timeseries:
+            wip_pts = len(result.wip_series)
+            daily_pts = len(result.daily_series)
+            result_dict.pop("wip_series", None)
+            result_dict.pop("daily_series", None)
+            result_dict["timeseries_omitted"] = True
+            result_dict["wip_series_points"] = wip_pts
+            result_dict["daily_series_points"] = daily_pts
+            result_dict["timeseries_hint"] = (
+                "已省略原始采样数组以精简上下文；如需查询断货、安全库存越限或日产出异常天数，"
+                "请调用 diagnose_simulation_timeseries"
+            )
+
         return {
             "alternative_id": alt.id,
             "run_id": run_id,
             "saved": args.save_run,
-            "result": result.model_dump(mode="json"),
+            "result": result_dict,
         }
+
+
+def tool_query_simulation_summary(args: QuerySimulationSummaryIn) -> dict[str, Any]:
+    init_db()
+    with get_session_factory()() as db:
+        alt = _get_alt_or_raise(db, args.alternative_id)
+        run, result = _load_simulation_run(db, alt.id, args.run_id)
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'))
+        node_map = {n.id: n for n in graph.nodes}
+        upstream, downstream = _build_material_adjacency(graph)
+
+        sort_key_map = {
+            "utilization": lambda pm: pm.utilization_pct,
+            "blocked": lambda pm: pm.blocked_pct,
+            "starved": lambda pm: pm.starved_pct,
+            "breakdown": lambda pm: pm.breakdown_pct,
+            "changeover": lambda pm: pm.changeover_pct,
+            "rework": lambda pm: pm.rework_units,
+            "scrap": lambda pm: pm.scrap_units,
+            "working": lambda pm: pm.working_pct,
+            "foreign_working": lambda pm: pm.foreign_working_pct,
+        }
+        sorted_procs = sorted(result.process_metrics, key=sort_key_map[args.sort_processes_by], reverse=True)
+        proc_ranking = [
+            {
+                "node_id": pm.node_id,
+                "label": pm.label,
+                "utilization_pct": pm.utilization_pct,
+                "working_pct": pm.working_pct,
+                "internal_working_pct": round(max(0.0, pm.working_pct - pm.foreign_working_pct), 2),
+                "foreign_working_pct": pm.foreign_working_pct,
+                "changeover_pct": pm.changeover_pct,
+                "breakdown_pct": pm.breakdown_pct,
+                "blocked_pct": pm.blocked_pct,
+                "starved_pct": pm.starved_pct,
+                "completed_units": pm.completed_units,
+                "scrap_units": pm.scrap_units,
+                "rework_units": pm.rework_units,
+                "avg_cycle_sec": pm.avg_cycle_sec,
+                "upstream_ids": upstream.get(pm.node_id, []),
+                "downstream_ids": downstream.get(pm.node_id, []),
+            }
+            for pm in sorted_procs[: args.top_n]
+        ]
+
+        buffer_summary = []
+        for bm in result.buffer_metrics:
+            ndata = (node_map[bm.node_id].data or {}) if bm.node_id in node_map else {}
+            buffer_summary.append(
+                {
+                    **bm.model_dump(mode="json"),
+                    "safety_stock": _optional_float(ndata.get("safetyStock")),
+                    "max_capacity": _optional_float(ndata.get("maxCapacity")),
+                }
+            )
+
+        return {
+            "alternative_id": alt.id,
+            "run_id": run.id,
+            "created_at": run.created_at.isoformat() if run.created_at else None,
+            "config": json.loads(run.config_json or "{}"),
+            "overview": {
+                "avg_daily_throughput": result.avg_daily_throughput,
+                "target_daily_demand": result.target_daily_demand,
+                "customer_daily_shipments": result.customer_daily_shipments,
+                "static_daily_capacity": result.static_daily_capacity,
+                "bottleneck_daily_output": result.bottleneck_daily_output,
+                "service_level_pct": result.service_level_pct,
+                "on_time_delivery_pct": result.on_time_delivery_pct,
+                "avg_lead_time_days": result.avg_lead_time_days,
+                "p50_lead_time_days": result.p50_lead_time_days,
+                "p95_lead_time_days": result.p95_lead_time_days,
+                "static_lead_time_days": result.static_lead_time_days,
+                "avg_wip_units": result.avg_wip_units,
+                "max_wip_units": result.max_wip_units,
+                "total_completed_units": result.total_completed_units,
+                "total_scrap_units": result.total_scrap_units,
+                "sim_bottleneck_node_id": result.sim_bottleneck_node_id,
+                "sim_bottleneck_label": result.sim_bottleneck_label,
+                "sim_bottleneck_util_pct": result.sim_bottleneck_util_pct,
+                "warmup_days": result.warmup_days,
+                "sim_days": result.sim_days,
+                "replications": result.replications,
+                "warmup_warning": result.warmup_warning,
+                "formula_deviations": [d.model_dump(mode="json") for d in result.formula_deviations],
+            },
+            "metric_definitions": {
+                "scrap_units_vs_rework_units": "scrap_units 为报废不可恢复件数；rework_units 为返工回流件数",
+                "working_pct_vs_foreign_working_pct": "working_pct 含外部共享订单在内；本线加工为 internal_working_pct",
+                "capacity_vs_throughput": "static_daily_capacity 为静态理论产能；avg_daily_throughput 为仿真产出；customer_daily_shipments 为客户实发量",
+            },
+            "sorted_by": args.sort_processes_by,
+            "process_loss_ranking": proc_ranking,
+            "buffer_summary": buffer_summary,
+            "product_metrics": [p.model_dump(mode="json") for p in result.product_metrics],
+            "timeseries_available": {
+                "wip_series_points": len(result.wip_series),
+                "daily_series_points": len(result.daily_series),
+            },
+        }
+
+
+def tool_diagnose_simulation_timeseries(args: DiagnoseSimulationTimeseriesIn) -> dict[str, Any]:
+    init_db()
+    with get_session_factory()() as db:
+        alt = _get_alt_or_raise(db, args.alternative_id)
+        run, result = _load_simulation_run(db, alt.id, args.run_id)
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'))
+        node_map = {n.id: n for n in graph.nodes}
+        upstream, downstream = _build_material_adjacency(graph)
+        filter_ids = set(args.node_ids) if args.node_ids else None
+
+        out: dict[str, Any] = {
+            "alternative_id": alt.id,
+            "run_id": run.id,
+            "scope": args.scope,
+            "exclude_warmup": args.exclude_warmup,
+            "warmup_days": result.warmup_days,
+            "sim_days": result.sim_days,
+        }
+
+        if args.scope in {"all", "buffer_alerts"}:
+            filtered_wip_pts = [
+                (idx, pt)
+                for idx, pt in enumerate(result.wip_series)
+                if not args.exclude_warmup or pt.day >= result.warmup_days - 1e-9
+            ]
+            buffer_alerts: list[dict[str, Any]] = []
+            for bm in result.buffer_metrics:
+                if filter_ids is not None and bm.node_id not in filter_ids:
+                    continue
+                ndata = (node_map[bm.node_id].data or {}) if bm.node_id in node_map else {}
+                safety_stock = _optional_float(ndata.get("safetyStock"))
+                max_cap = _optional_float(ndata.get("maxCapacity"))
+                if max_cap is not None and max_cap <= 0:
+                    max_cap = None
+
+                samples: list[tuple[int, float, float]] = [
+                    (idx, pt.day, float(pt.buffers[bm.node_id]))
+                    for idx, pt in filtered_wip_pts
+                    if bm.node_id in pt.buffers
+                ]
+                zero_hits = [(idx, d, v) for idx, d, v in samples if v <= 1e-6]
+                safety_hits = (
+                    [(idx, d, v) for idx, d, v in samples if v < safety_stock]
+                    if safety_stock is not None and safety_stock > 0
+                    else []
+                )
+                cap_hits = (
+                    [(idx, d, v) for idx, d, v in samples if v >= max_cap - 1e-6]
+                    if max_cap is not None
+                    else []
+                )
+
+                vals = [v for _, _, v in samples]
+                buffer_alerts.append(
+                    {
+                        "node_id": bm.node_id,
+                        "label": bm.label,
+                        "node_type": bm.node_type,
+                        "sampled_points": len(samples),
+                        "safety_stock": safety_stock if safety_stock and safety_stock > 0 else None,
+                        "max_capacity": max_cap,
+                        "min_wip": round(min(vals), 2) if vals else None,
+                        "max_wip": round(max(vals), 2) if vals else bm.max_wip,
+                        "avg_wip_sampled": round(sum(vals) / len(vals), 2) if vals else bm.avg_wip,
+                        "end_wip": bm.end_wip,
+                        "kanban_triggers": bm.kanban_triggers,
+                        "zero_stock_count": len(zero_hits),
+                        "zero_stock_intervals": _build_sample_intervals(zero_hits),
+                        "below_safety_stock_count": len(safety_hits) if safety_stock and safety_stock > 0 else None,
+                        "below_safety_stock_intervals": _build_sample_intervals(safety_hits)
+                        if safety_stock and safety_stock > 0
+                        else [],
+                        "at_capacity_count": len(cap_hits) if max_cap is not None else None,
+                        "at_capacity_intervals": _build_sample_intervals(cap_hits) if max_cap is not None else [],
+                        "upstream_ids": upstream.get(bm.node_id, []),
+                        "downstream_ids": downstream.get(bm.node_id, []),
+                    }
+                )
+            out["buffer_alerts"] = buffer_alerts
+
+        if args.scope in {"all", "daily_anomalies"}:
+            warmup_day_cutoff = int(result.warmup_days) if args.exclude_warmup else 0
+            eval_days = [d for d in result.daily_series if d.day > warmup_day_cutoff]
+            threshold_units = round(result.target_daily_demand * (args.output_threshold_pct / 100.0), 2)
+            stockout_days = [d.model_dump(mode="json") for d in eval_days if d.stockout_units > 0]
+            below_threshold = [d.model_dump(mode="json") for d in eval_days if d.output_units < threshold_units]
+            worst = sorted(eval_days, key=lambda d: (-d.stockout_units, d.output_units, d.day))[: args.top_worst_days]
+            out["daily_anomalies"] = {
+                "evaluated_days": len(eval_days),
+                "target_daily_demand": result.target_daily_demand,
+                "output_threshold_pct": args.output_threshold_pct,
+                "output_threshold_units": threshold_units,
+                "total_stockout_units": round(sum(d.stockout_units for d in eval_days), 2),
+                "stockout_days_count": len(stockout_days),
+                "stockout_days": stockout_days,
+                "below_threshold_days_count": len(below_threshold),
+                "below_threshold_days": below_threshold,
+                "worst_days": [d.model_dump(mode="json") for d in worst],
+            }
+
+        return out
 
 
 def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
@@ -816,9 +1272,19 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_list_projects,
     ),
     "get_alternative": (
-        "读取指定方案的完整图谱（nodes/edges）、所属项目产品与班次信息，并可同步返回静态 KPI 与结构告警。",
+        "读取指定方案的完整图谱（nodes/edges）、所属项目产品与班次信息，并可同步返回静态 KPI 与结构告警。大型产线建议先用 list_alternative_nodes + get_node_detail 渐进查看。",
         GetAlternativeIn,
         tool_get_alternative,
+    ),
+    "list_alternative_nodes": (
+        "轻量列出指定方案中全部或指定类型的节点摘要（id/type/label/data_source/上下游 ID），不返回详细属性 JSON，避免大画布上下文膨胀。",
+        ListAlternativeNodesIn,
+        tool_list_alternative_nodes,
+    ),
+    "get_node_detail": (
+        "按节点 ID 列表精确获取 1–10 个节点的完整属性、直连入边/出边及对应静态 KPI 指标与告警，适合渐进式核查特定工序或库存。",
+        GetNodeDetailIn,
+        tool_get_node_detail,
     ),
     "create_vsm_project": (
         "新建 VSM 项目与主基线方案；支持 Kahn 拓扑自动排布缺失坐标、自动补标 AI 默认估算数据来源，并立即可返静态 KPI。",
@@ -841,9 +1307,19 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_calculate_vsm_kpis,
     ),
     "run_discrete_simulation": (
-        "运行基于 SimPy 事件队列的离散事件仿真（含波动 CV、停机 MTTR、返修、多产品与班次日历），返回吞吐量、服务水平、P50/P95 前置期与瓶颈阻塞率。",
+        "运行基于事件队列的离散事件仿真（含波动 CV、停机 MTTR、返修、多产品与班次日历）。默认仅返回汇总指标与提示（完整时序写入数据库供 diagnose_simulation_timeseries 按需诊断），避免原始数组撑爆上下文。",
         RunDiscreteSimulationIn,
         tool_run_discrete_simulation,
+    ),
+    "query_simulation_summary": (
+        "读取指定或最新一次已保存的仿真结果摘要，无需重跑仿真；支持按综合利用率/阻塞/饥饿/故障/换型/返工/报废排序筛选工序 Top-N，并明确区分报废 vs 返工、本线加工 vs 外部订单占用及静态产能 vs 仿真产出。",
+        QuerySimulationSummaryIn,
+        tool_query_simulation_summary,
+    ),
+    "diagnose_simulation_timeseries": (
+        "以纯 Python 对已保存仿真结果中的缓冲水位时序（wip_series）与逐日产出/缺货时序（daily_series）做确定性统计，精确返回各缓冲断货区间、跌破 safetyStock 区间、触及 maxCapacity 上限区间，以及低产与缺货最差天数，零算术误差且不输出冗长原始点位。",
+        DiagnoseSimulationTimeseriesIn,
+        tool_diagnose_simulation_timeseries,
     ),
     "compare_alternatives": (
         "对比项目下多方案的静态 KPI（前置期/WIP/瓶颈/产能改善幅度），并可选对比离散仿真实际产出与服务水平。",

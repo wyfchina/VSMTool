@@ -509,31 +509,36 @@ VSMTool 采用标准 `stdio` MCP 协议，适用于**所有支持本地 `stdio` 
 python -m pytest tests/test_mcp_server.py -v
 ```
 
-### 11.3 10 个 MCP 工具全量参考
+### 11.3 14 个 MCP 工具全量参考
 
-> **阅读导读**：工具按“读取检索 → 建图修改 → 计算仿真对比 → 导出交付”四阶段组织，所有工具入参均由 Pydantic 严格校验并在异常时返回清晰中文错误说明。
+> **阅读导读**：工具按“读取检索与渐进发现 → 建图修改 → 计算仿真与确定性诊断 → 导出交付”组织，所有工具入参均由 Pydantic 严格校验并在异常时返回清晰中文错误说明。
 
 | 工具名 | 核心用途 | 关键入参 | 返回结果要点 |
 | :--- | :--- | :--- | :--- |
 | `list_projects` | 列出本地项目、产品族、班次与方案摘要 | `include_alternatives` (默认 `true`) | 项目数与列表（含各方案 `id` 与 `is_main`） |
 | `get_alternative` | 读取指定方案完整图谱及所属配置 | `alternative_id`、`include_kpis` | `nodes` / `edges`、产品、班次及可选 `kpis` |
+| `list_alternative_nodes` | 轻量列出全部或按类型筛选的节点索引 | `alternative_id`、`node_types` | 仅含 `id`/`type`/`label`/`data_source` 与上下游节点 ID，避免大画布上下文膨胀 |
+| `get_node_detail` | 按需查看 1–10 个节点的完整属性与静态指标 | `alternative_id`、`node_ids`、`include_static_metric` | 节点 `data`、直连入/出边、静态 KPI 单行指标与相关告警 |
 | `create_vsm_project` | 新建项目并生成主基线方案（`is_main=true`） | `name`、`customer_demand_per_day`、`available_time_sec_per_day`、`graph`、`products`、`auto_layout` | 项目/方案 ID、自动标注估算节点数与完整初始 KPI |
 | `clone_alternative` | 从源方案派生改善候选方案（`is_main=false`） | `alternative_id`、`name`、`description` | 新建方案对象（同时复制 VSM 4.0 模型） |
 | `patch_alternative_graph` | 增量增删改节点/连线、需求工时或整图替换 | `alternative_id`、`allow_edit_main`、`upsert_nodes`、`remove_node_ids`、`upsert_edges`、`remove_edge_ids`、`replace_graph`、`auto_layout` | 更新后节点/连线统计与即时重算的 `kpis`（含告警） |
 | `calculate_vsm_kpis` | 静态 KPI 计算（支持按方案或无状态图谱预览） | `alternative_id` 或 (`graph` + 需求与有效工时) | 完整 `VsmKpiOut`（节拍、PLT、VA%、山积明细、告警与偏差） |
-| `run_discrete_simulation` | 运行本地离散事件仿真 | `alternative_id`、`config`（天数/预热/次数/CV/MTTR/故障/返工）、`save_run` | 实际产出、服务水平、P50/P95 前置期、五态指标与告警 |
+| `run_discrete_simulation` | 运行本地离散事件仿真（支持防上下文膨胀开关） | `alternative_id`、`config`、`save_run`、`include_timeseries` (默认 `false`) | 实际产出、服务水平、P50/P95 前置期与五态汇总；默认省略长数组并将完整时序入库 |
+| `query_simulation_summary` | 免重算查询已保存仿真结果并按维度排行工序 | `alternative_id`、`run_id`、`sort_processes_by`、`top_n` | 核心口径词典、按利用率/阻塞/饥饿/故障/换型/返工/报废排序的工序 Top-N 与缓冲汇总 |
+| `diagnose_simulation_timeseries` | 对仿真 `wip_series` 与 `daily_series` 做确定性 Python 聚合诊断 | `alternative_id`、`run_id`、`scope`、`node_ids`、`output_threshold_pct`、`top_worst_days`、`exclude_warmup` | 缓冲归零断货区间、跌破 `safetyStock` 区间、触及 `maxCapacity` 区间及低产/缺货最差天数 |
 | `compare_alternatives` | 同项目多方案并排对比 | `project_id`、`alternative_ids`、`baseline_id`、`include_simulation`、`use_latest_saved_sim`、`sim_config` | `static_compare` 与可选 `simulation_compare` 差值明细 |
 | `run_resilience_analysis` | 注入扰动事件评估韧性与缓解对策 | `alternative_id`、`name`、`disruption`、`sim_days`、`warmup_days`、`replications`、`compare_strategies`、`save_scenario` | TTS、TTR、损失件数、韧性评分与可选 4 策略对比结果 |
 | `export_alternative_artifact` | 将方案导出为文件供用户交付 | `alternative_id`、`format` (`json` / `excel`)、`filename` | 写入 `output/` 后的安全绝对路径 `file_path` 与字节数 |
 
-### 11.4 内置工程护栏与治理规则
+### 11.4 内置工程护栏、渐进式诊断与确定性时序计算
 
-为防止 AI 建模过程中出现“静默覆盖基线”“编造未实测精度”或“越界写文件”等问题，MCP Server 强制执行 4 项工程护栏：
+为防止 AI 建模过程中出现“静默覆盖基线”“上下文被大 JSON 撑爆”“手算长时序出错”或“越界写文件”等问题，MCP Server 强制执行 5 项工程护栏：
 
 1. **主基线（`is_main=True`）防覆盖保护**：调用 `patch_alternative_graph` 修改主基线时，若未显式传入 `allow_edit_main=True`，服务端直接拦截并提示先调用 `clone_alternative` 派生新方案再做试验。
-2. **Kahn 拓扑自动排版**：当 AI 建图或增量插入节点未指定坐标（位置全为 `(0, 0)` 或部分节点为 `(0, 0)`）时，`_auto_layout_graph` 会按物料流拓扑层级自左向右排布主链路（供应商置于上方供料区），并将 `control`/`heijunka` 自动分布到上方、`worker_pool` 分布到下方安全区。
-3. **缺失参数来源自动标注 `estimate`**：AI 根据自然语言建图时，对于用户未明确说明数据来源的业务节点，服务端自动补标 `dataSource: "estimate"` 与默认说明“AI 建模默认估算，待现场实测或系统导数校准”，提示工程师后续以秒表实测或系统台账替换。
-4. **告警/偏差全量透传与安全导出范围**：所有静态校验 `warnings`、稳态偏差 `formula_deviations` 与仿真 `warmup_warning` 原样返回 AI 与用户；导出文件名自动清理非法字符并严格校验证实路径落在 `output/` 内，杜绝目录穿越。
+2. **渐进式窄口径查询与默认省略长数组**：对于复杂产线，AI 可先用 `list_alternative_nodes` 定位节点 ID，再用 `get_node_detail` 仅拉取关注节点；运行 `run_discrete_simulation` 时默认 `include_timeseries=False`，把完整采样数组存入 `output/vsmtool.db` 而不塞满主上下文，再通过 `query_simulation_summary` 与 `diagnose_simulation_timeseries` 用纯 Python 精确聚合断货区间、跌破安全库存天数与低产最差天数，兼顾低 Token 消耗与零算术误差。
+3. **Kahn 拓扑自动排版**：当 AI 建图或增量插入节点未指定坐标（位置全为 `(0, 0)` 或部分节点为 `(0, 0)`）时，`_auto_layout_graph` 会按物料流拓扑层级自左向右排布主链路（供应商置于上方供料区），并将 `control`/`heijunka` 自动分布到上方、`worker_pool` 分布到下方安全区。
+4. **缺失参数来源自动标注 `estimate`**：AI 根据自然语言建图时，对于用户未明确说明数据来源的业务节点，服务端自动补标 `dataSource: "estimate"` 与默认说明“AI 建模默认估算，待现场实测或系统导数校准”，提示工程师后续以秒表实测或系统台账替换。
+5. **告警/偏差全量透传与安全导出范围**：所有静态校验 `warnings`、稳态偏差 `formula_deviations` 与仿真 `warmup_warning` 原样返回 AI 与用户；导出文件名自动清理非法字符并严格校验证实路径落在 `output/` 内，杜绝目录穿越。
 
 ### 11.5 典型 AI 协同建模工作流示例
 
