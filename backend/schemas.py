@@ -261,6 +261,16 @@ class ValidationWarningOut(BaseModel):
     message: str
 
 
+class ProductCapacityOut(BaseModel):
+    """混线约束下各品种的静态可达量与缺口（件/天）。"""
+
+    product_name: str
+    daily_demand: float
+    attainable: float
+    gap: float
+    restricted: bool = False
+
+
 class TimelineSegmentOut(BaseModel):
     id: str
     label: str
@@ -328,6 +338,11 @@ class VsmKpiOut(BaseModel):
     line_balance_efficiency_pct: float
     theoretical_daily_capacity: float
     takt_attainment_pct: float
+    # 系统日产能口径：network_max_flow（无品种路径约束）/ mix_constrained（按品种路径+需求上限约束）/ min_fallback（BOM/合流或退化）/ unavailable
+    capacity_basis: str = "network_max_flow"
+    # 不限品种的设备理论总产能（件/天），仅供设备潜力参考，不用于混线决策
+    unconstrained_daily_capacity: float = 0.0
+    product_capacity: list[ProductCapacityOut] = Field(default_factory=list)
     static_flow_grade: float = 0.0
     measurement_range_label: str | None = None
     process_metrics: list[ProcessMetricOut]
@@ -468,6 +483,8 @@ class SimulationResultOut(BaseModel):
     sim_bottleneck_util_pct: float
     static_lead_time_days: float
     static_daily_capacity: float
+    static_capacity_basis: str = "network_max_flow"
+    static_unconstrained_daily_capacity: float = 0.0
     warmup_days: float
     sim_days: float
     replications: int

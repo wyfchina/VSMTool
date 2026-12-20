@@ -2411,6 +2411,8 @@ def run_discrete_simulation(
         sim_bottleneck_util_pct=round(bn.utilization_pct, 2) if bn else 0.0,
         static_lead_time_days=static_kpis.total_lead_time_days,
         static_daily_capacity=static_kpis.theoretical_daily_capacity,
+        static_capacity_basis=static_kpis.capacity_basis,
+        static_unconstrained_daily_capacity=static_kpis.unconstrained_daily_capacity,
         warmup_days=config.warmup_days,
         sim_days=config.sim_days,
         replications=config.replications,

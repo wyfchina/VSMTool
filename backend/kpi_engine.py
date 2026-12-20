@@ -16,6 +16,7 @@ from backend.schemas import (
     DataSourceSummaryOut,
     FormulaDeviationNoticeOut,
     ProcessMetricOut,
+    ProductCapacityOut,
     ProductOut,
     ProductTimelineOut,
     StreamTimelineOut,
@@ -731,14 +732,16 @@ def _resolve_measurement_range(
     return set(ordered_ids[si : ei + 1]), label
 
 
-def _compute_split_network_capacity(
+def _network_max_flow(
     ordered_nodes: list[VsmNode],
     material_edges: list[tuple[str, str]],
-    process_capacity: dict[str, float],
-) -> float | None:
-    """按物料流网络最大流估算系统日产能（件/天）。
+    node_caps: dict[str, float],
+    limit: float | None = None,
+) -> tuple[float, dict[str, float]] | None:
+    """节点容量拆分为 in -> out 的物料网络最大流。
 
-    仅用于无 BOM/装配合流的纯串并联分流拓扑；遇到退化或无起止节点时返回 None 由调用方回退。
+    返回 (总流量, 各有限容量节点的使用量)；无起止节点或存在无有限容量约束的通路时返回 None（退化）。
+    `limit` 用于按品种需求上限截断总流量。
     """
     ids = [n.id for n in ordered_nodes]
     idx = {nid: i for i, nid in enumerate(ids)}
@@ -746,7 +749,7 @@ def _compute_split_network_capacity(
     if n == 0:
         return None
     BIG = 1e12
-    node_cap = {nid: process_capacity.get(nid, BIG) for nid in ids}
+    node_cap = {nid: float(node_caps.get(nid, BIG)) for nid in ids}
 
     total = 2 * n + 2
     S, T = 2 * n, 2 * n + 1
@@ -778,6 +781,8 @@ def _compute_split_network_capacity(
 
     flow = 0.0
     while True:
+        if limit is not None and flow >= limit - 1e-9:
+            break
         parent = [-1] * total
         parent[S] = S
         q: deque[int] = deque([S])
@@ -800,6 +805,8 @@ def _compute_split_network_capacity(
             v = u
         if path_cap >= BIG * 0.5:
             return None  # 无有限容量约束，退化
+        if limit is not None:
+            path_cap = min(path_cap, max(0.0, limit - flow))
         v = T
         while v != S:
             u = parent[v]
@@ -807,7 +814,76 @@ def _compute_split_network_capacity(
             residual[v][u] += path_cap
             v = u
         flow += path_cap
-    return flow
+
+    usage: dict[str, float] = {}
+    for nid, i in idx.items():
+        cap = node_cap[nid]
+        if cap < BIG * 0.5:
+            usage[nid] = max(0.0, cap - residual[i][i + n])
+    return flow, usage
+
+
+def _compute_split_network_capacity(
+    ordered_nodes: list[VsmNode],
+    material_edges: list[tuple[str, str]],
+    process_capacity: dict[str, float],
+) -> float | None:
+    """按物料流网络最大流估算系统日产能（件/天）。
+
+    仅用于无 BOM/装配合流的纯串并联分流拓扑；遇到退化或无起止节点时返回 None 由调用方回退。
+    """
+    res = _network_max_flow(ordered_nodes, material_edges, process_capacity)
+    return None if res is None else res[0]
+
+
+def _material_edges(ordered_nodes: list[VsmNode], graph: VsmGraph) -> list[tuple[str, str]]:
+    """已连入物料流的边（源与目标均在统计节点集合内）。"""
+    ordered_ids = {n.id for n in ordered_nodes}
+    return [
+        (e.source, e.target)
+        for e in graph.edges
+        if str(e.data.get("flowKind", "push")) in MATERIAL_FLOW_KINDS
+        and e.source in ordered_ids
+        and e.target in ordered_ids
+        and e.source != e.target
+    ]
+
+
+def _collect_node_capacities(
+    ordered_nodes: list[VsmNode],
+    process_metrics: list[ProcessMetricOut],
+    avail_sec: float,
+) -> dict[str, float]:
+    """静态网络中的有限容量节点：工序取 daily_capacity；lead_process 按 leadTime×并发折算（与 DES 口径一致）。"""
+    caps: dict[str, float] = {p.node_id: float(p.daily_capacity) for p in process_metrics}
+    for node in ordered_nodes:
+        if node.type != "lead_process":
+            continue
+        data = node.data or {}
+        lt_min = _to_float(data.get("leadTimeMin"), -1.0)
+        lead_sec = max(1.0, lt_min * 60.0) if lt_min >= 0 else max(1.0, _to_float(data.get("leadTimeSec"), 60.0))
+        conc = max(1, min(60, _to_int(data.get("maxConcurrency"), 20)))
+        caps[node.id] = (avail_sec / lead_sec) * conc
+    return caps
+
+
+def _resolve_system_capacity(
+    ordered_nodes: list[VsmNode],
+    graph: VsmGraph,
+    process_metrics: list[ProcessMetricOut],
+    node_caps: dict[str, float] | None = None,
+) -> tuple[float, str]:
+    """返回 (系统日产能, 口径)。口径：network_max_flow / min_fallback（BOM、合流或退化）/ unavailable。"""
+    if not process_metrics:
+        return 0.0, "unavailable"
+    base = min(p.daily_capacity for p in process_metrics)
+    if _has_bom_merge(ordered_nodes, graph):
+        return base, "min_fallback"
+    caps = node_caps if node_caps is not None else {p.node_id: p.daily_capacity for p in process_metrics}
+    cap = _compute_split_network_capacity(ordered_nodes, _material_edges(ordered_nodes, graph), caps)
+    if cap is None:
+        return base, "min_fallback"
+    return cap, "network_max_flow"
 
 
 def _resolve_system_daily_capacity(
@@ -816,24 +892,114 @@ def _resolve_system_daily_capacity(
     process_metrics: list[ProcessMetricOut],
 ) -> float:
     """计算系统日产能：纯分流拓扑取网络最大流，含 BOM/合流约束时退回单工序最小值。"""
-    base = min(p.daily_capacity for p in process_metrics) if process_metrics else 0.0
-    if not process_metrics or _has_bom_merge(ordered_nodes, graph):
-        return base
-    ordered_ids = {n.id for n in ordered_nodes}
-    material_edges = [
-        (e.source, e.target)
-        for e in graph.edges
-        if str(e.data.get("flowKind", "push")) in MATERIAL_FLOW_KINDS
-        and e.source in ordered_ids
-        and e.target in ordered_ids
-        and e.source != e.target
+    return _resolve_system_capacity(ordered_nodes, graph, process_metrics)[0]
+
+
+def _has_product_path_restrictions(
+    catalog: list[tuple[str, set[str], float]],
+    accepted_by_node: dict[str, set[str]],
+    explicit_by_node: dict[str, bool],
+) -> bool:
+    """是否存在专用支路：多品种场景下某节点显式声明只承接部分品种。"""
+    if len(catalog) < 2:
+        return False
+    all_names = {c[0] for c in catalog}
+    if all_names == {"__default__"}:
+        return False
+    for nid, is_explicit in explicit_by_node.items():
+        if not is_explicit:
+            continue
+        acc = accepted_by_node.get(nid, set())
+        if acc and acc != all_names:
+            return True
+    return False
+
+
+def _compute_mix_constrained_capacity(
+    ordered_nodes: list[VsmNode],
+    material_edges: list[tuple[str, str]],
+    node_caps: dict[str, float],
+    catalog: list[tuple[str, set[str], float]],
+    accepted_by_node: dict[str, set[str]],
+    explicit_by_node: dict[str, bool],
+) -> tuple[float, list[tuple[str, float, float, bool]]] | None:
+    """按品种路径约束 + 共享节点容量 + 各品种需求上限的最大可交付量（件/天）。
+
+    逐品种在剩余容量网络上求最大流并按需求截断（贪心），对多种分配顺序取总量最优；
+    共享节点不构成争用时与多商品流最优解一致，争用时为保守下界（不会高估）。
+    返回 (总量, [(品种, 需求, 可达, 是否专用路径)])。
+    """
+    if not catalog or not ordered_nodes:
+        return None
+    catalog_order = [c[0] for c in catalog]
+    demands = {c[0]: float(c[2]) for c in catalog}
+
+    allowed: dict[str, set[str]] = {}
+    restricted: dict[str, bool] = {}
+    for canon in catalog_order:
+        allow: set[str] = set()
+        is_restricted = False
+        for node in ordered_nodes:
+            if explicit_by_node.get(node.id):
+                if canon not in accepted_by_node.get(node.id, set()):
+                    is_restricted = True
+                    continue
+            allow.add(node.id)
+        allowed[canon] = allow
+        restricted[canon] = is_restricted
+
+    def sub_graph(canon: str) -> tuple[list[VsmNode], list[tuple[str, str]]]:
+        allow = allowed[canon]
+        return (
+            [n for n in ordered_nodes if n.id in allow],
+            [(u, v) for u, v in material_edges if u in allow and v in allow],
+        )
+
+    bounds: dict[str, float] = {}
+    for canon in catalog_order:
+        sub_nodes, sub_edges = sub_graph(canon)
+        res = _network_max_flow(sub_nodes, sub_edges, node_caps, limit=demands[canon])
+        bounds[canon] = demands[canon] if res is None else res[0]
+
+    def allocate(order: list[str]) -> dict[str, float]:
+        remaining = dict(node_caps)
+        flows: dict[str, float] = {}
+        for canon in order:
+            sub_nodes, sub_edges = sub_graph(canon)
+            if not sub_edges:
+                flows[canon] = 0.0
+                continue
+            res = _network_max_flow(sub_nodes, sub_edges, remaining, limit=demands[canon])
+            if res is None:
+                flows[canon] = demands[canon]
+                continue
+            flow, usage = res
+            flows[canon] = flow
+            for nid, used in usage.items():
+                remaining[nid] = max(0.0, remaining.get(nid, 0.0) - used)
+        return flows
+
+    orders: list[list[str]] = [
+        sorted(catalog_order, key=lambda c: (-demands[c], c)),
+        sorted(catalog_order, key=lambda c: (demands[c], c)),
+        sorted(catalog_order, key=lambda c: (-(demands[c] / max(bounds[c], 1e-9)), c)),
+        list(catalog_order),
     ]
-    cap = _compute_split_network_capacity(
-        ordered_nodes,
-        material_edges,
-        {p.node_id: p.daily_capacity for p in process_metrics},
-    )
-    return base if cap is None else cap
+    best_flows: dict[str, float] | None = None
+    best_total = -1.0
+    for order in orders:
+        flows = allocate(order)
+        total = sum(flows.values())
+        if total > best_total + 1e-9:
+            best_total = total
+            best_flows = flows
+    if best_flows is None:
+        return None
+    breakdown = [
+        (canon, demands[canon], min(demands[canon], best_flows.get(canon, 0.0)), restricted[canon])
+        for canon in catalog_order
+    ]
+    return best_total, breakdown
 
 
 def calculate_vsm_kpis(
@@ -1221,9 +1387,13 @@ def calculate_vsm_kpis(
     bottleneck_effective_ct_sec = 0.0
     line_balance_efficiency_pct = 0.0
     theoretical_daily_capacity = 0.0
+    unconstrained_daily_capacity = 0.0
+    capacity_basis = "unavailable"
+    product_capacity: list[ProductCapacityOut] = []
     takt_attainment_pct = 0.0
 
     if process_metrics:
+        node_caps = _collect_node_capacities(ordered_nodes, process_metrics, avail_sec)
         bn = max(process_metrics, key=lambda p: p.load_ratio_pct)
         bottleneck_node_id = bn.node_id
         bottleneck_label = bn.label
@@ -1231,15 +1401,49 @@ def calculate_vsm_kpis(
         if bn.load_ratio_pct > 0:
             sum_load = sum(p.load_ratio_pct for p in process_metrics)
             line_balance_efficiency_pct = (sum_load / (len(process_metrics) * bn.load_ratio_pct)) * 100.0
-            theoretical_daily_capacity = _resolve_system_daily_capacity(ordered_nodes, graph, process_metrics)
+            theoretical_daily_capacity, capacity_basis = _resolve_system_capacity(
+                ordered_nodes, graph, process_metrics, node_caps
+            )
+            unconstrained_daily_capacity = theoretical_daily_capacity
             takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
         elif bottleneck_effective_ct_sec > 0:
             sum_eff_ct = sum(p.effective_cycle_sec for p in process_metrics)
             line_balance_efficiency_pct = (
                 sum_eff_ct / (len(process_metrics) * bottleneck_effective_ct_sec)
             ) * 100.0
-            theoretical_daily_capacity = _resolve_system_daily_capacity(ordered_nodes, graph, process_metrics)
+            theoretical_daily_capacity, capacity_basis = _resolve_system_capacity(
+                ordered_nodes, graph, process_metrics, node_caps
+            )
+            unconstrained_daily_capacity = theoretical_daily_capacity
             takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
+
+        # 多品种专用支路：改用按品种路径 + 需求上限约束的最大可交付量，避免把闲置支路产能计入系统产能
+        if capacity_basis == "network_max_flow" and _has_product_path_restrictions(
+            catalog, accepted_by_node, explicit_by_node
+        ):
+            mix = _compute_mix_constrained_capacity(
+                ordered_nodes,
+                _material_edges(ordered_nodes, graph),
+                node_caps,
+                catalog,
+                accepted_by_node,
+                explicit_by_node,
+            )
+            if mix is not None:
+                mix_total, breakdown = mix
+                theoretical_daily_capacity = mix_total
+                capacity_basis = "mix_constrained"
+                takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
+                product_capacity = [
+                    ProductCapacityOut(
+                        product_name=canon,
+                        daily_demand=round(p_dem, 2),
+                        attainable=round(att, 2),
+                        gap=round(max(0.0, p_dem - att), 2),
+                        restricted=is_restricted,
+                    )
+                    for canon, p_dem, att, is_restricted in breakdown
+                ]
 
     static_flow_grade = (total_lead_time_sec / total_va_sec) if total_va_sec > 0 else 0.0
 
@@ -1293,6 +1497,32 @@ def calculate_vsm_kpis(
         products=products,
     )
 
+    if capacity_basis == "mix_constrained":
+        warnings.append(
+            ValidationWarningOut(
+                severity="warning",
+                code="mix_constrained_capacity",
+                message=(
+                    f"系统日产能按品种路径与需求上限约束计算（{len(product_capacity)} 个品种、存在专用支路）："
+                    f"{theoretical_daily_capacity:.0f} 件/天；不限品种的设备理论总产能为 "
+                    f"{unconstrained_daily_capacity:.0f} 件/天。混线或专用支路场景请以仿真结果为准。"
+                ),
+            )
+        )
+        shortfalls = [p for p in product_capacity if p.gap > 1e-6]
+        if shortfalls:
+            detail = "；".join(
+                f"{p.product_name} 需求 {p.daily_demand:.0f}、可达 {p.attainable:.0f}、缺口 {p.gap:.0f} 件/天"
+                for p in shortfalls
+            )
+            warnings.append(
+                ValidationWarningOut(
+                    severity="warning",
+                    code="mix_capacity_shortfall",
+                    message=f"品种产能缺口：{detail}。",
+                )
+            )
+
     total_ds_nodes = sum(ds_counts.values())
     estimate_ratio = (
         round(((ds_counts["estimate"] + ds_counts["unset"]) / total_ds_nodes) * 100.0, 1)
@@ -1338,6 +1568,9 @@ def calculate_vsm_kpis(
         bottleneck_effective_ct_sec=round(bottleneck_effective_ct_sec, 2),
         line_balance_efficiency_pct=round(line_balance_efficiency_pct, 2),
         theoretical_daily_capacity=round(theoretical_daily_capacity, 1),
+        unconstrained_daily_capacity=round(unconstrained_daily_capacity, 1),
+        capacity_basis=capacity_basis,
+        product_capacity=product_capacity,
         takt_attainment_pct=round(takt_attainment_pct, 2),
         static_flow_grade=round(static_flow_grade, 2),
         measurement_range_label=measurement_range_label,
