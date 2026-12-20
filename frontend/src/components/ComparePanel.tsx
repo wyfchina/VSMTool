@@ -3,6 +3,7 @@ import * as echarts from 'echarts';
 import { Activity, BarChart3, Play, RefreshCw } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
+import { capacityBasisHint, capacityBasisLabel } from '../utils/capacityBasis';
 
 export function ComparePanel() {
   const chartRef = useRef<HTMLDivElement>(null);
@@ -266,7 +267,7 @@ export function ComparePanel() {
                   <th>总在制品 WIP</th>
                   <th>WIP 压缩</th>
                   <th>瓶颈工序 / 周期</th>
-                  <th>理论日产能</th>
+                  <th>系统日产能</th>
                   <th>总人数</th>
                   <th>操作</th>
                 </tr>
@@ -316,6 +317,23 @@ export function ComparePanel() {
                       </td>
                       <td>
                         {item.kpis.theoretical_daily_capacity} 件/天
+                        {capacityBasisLabel(item.kpis.capacity_basis) && (
+                          <span
+                            className="vsm-badge badge-muted"
+                            title={capacityBasisHint(item.kpis.capacity_basis)}
+                          >
+                            {capacityBasisLabel(item.kpis.capacity_basis)}
+                          </span>
+                        )}
+                        {item.kpis.capacity_basis === 'mix_constrained' &&
+                          (item.kpis.unconstrained_daily_capacity ?? 0) > 0 && (
+                            <span
+                              className="delta-sub"
+                              title="不限品种的设备理论总产能，仅供设备潜力参考，不用于混线决策"
+                            >
+                              不限品种 {item.kpis.unconstrained_daily_capacity}
+                            </span>
+                          )}
                         {!isBase && item.delta_capacity_per_day !== 0 && (
                           <span className="delta-sub">
                             ({item.delta_capacity_per_day > 0 ? '+' : ''}

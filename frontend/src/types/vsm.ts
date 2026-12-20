@@ -346,6 +346,21 @@ export interface WorkerPoolMetric {
   assigned_processes: string[];
 }
 
+export type CapacityBasis =
+  | 'network_max_flow'
+  | 'mix_constrained'
+  | 'min_fallback'
+  | 'unavailable'
+  | 'legacy';
+
+export interface ProductCapacity {
+  product_name: string;
+  daily_demand: number;
+  attainable: number;
+  gap: number;
+  restricted: boolean;
+}
+
 export interface VsmKpiResult {
   takt_time_sec: number;
   customer_demand_per_day: number;
@@ -365,6 +380,9 @@ export interface VsmKpiResult {
   line_balance_efficiency_pct: number;
   theoretical_daily_capacity: number;
   takt_attainment_pct: number;
+  capacity_basis?: CapacityBasis;
+  unconstrained_daily_capacity?: number;
+  product_capacity?: ProductCapacity[];
   static_flow_grade?: number;
   measurement_range_label?: string | null;
   process_metrics: ProcessMetric[];
@@ -489,6 +507,8 @@ export interface SimulationResult {
   sim_bottleneck_util_pct: number;
   static_lead_time_days: number;
   static_daily_capacity: number;
+  static_capacity_basis?: CapacityBasis;
+  static_unconstrained_daily_capacity?: number;
   warmup_days: number;
   sim_days: number;
   replications: number;

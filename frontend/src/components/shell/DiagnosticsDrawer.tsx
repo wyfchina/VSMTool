@@ -1,6 +1,7 @@
 import { X } from 'lucide-react';
 import { useUiStore } from '../../store/useUiStore';
 import { useVsmStore } from '../../store/useVsmStore';
+import { capacityBasisHint, capacityBasisLabel } from '../../utils/capacityBasis';
 
 export function DiagnosticsDrawer() {
   const open = useUiStore((s) => s.diagnosticsOpen);
@@ -40,7 +41,14 @@ export function DiagnosticsDrawer() {
             <div className="diag-sec-title">次要指标</div>
             <div className="diag-mini-grid">
               <div className="diag-mini-card">
-                <div className="diag-mini-label">理论日产能</div>
+                <div className="diag-mini-label">
+                  系统日产能
+                  {capacityBasisLabel(kpis.capacity_basis) && (
+                    <span className="vsm-badge badge-muted" title={capacityBasisHint(kpis.capacity_basis)}>
+                      {capacityBasisLabel(kpis.capacity_basis)}
+                    </span>
+                  )}
+                </div>
                 <div className="diag-mini-val">
                   {kpis.theoretical_daily_capacity} <span>件/天</span>
                 </div>

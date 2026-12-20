@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { useVsmStore } from '../store/useVsmStore';
+import {
+  CAPACITY_MIX_FOOTNOTE,
+  capacityBasisHint,
+  capacityBasisLabel,
+} from '../utils/capacityBasis';
 
 const PRODUCT_PALETTE = ['#2563eb', '#0d9488', '#d97706', '#7c3aed', '#e11d48', '#0284c7'];
 
@@ -530,10 +535,49 @@ export function YamazumiChart() {
           <div className="card-header">
             <h3>工序负荷与产能明细</h3>
             <span className="card-sub">
-              理论最大日产能 <strong>{kpis.theoretical_daily_capacity} 件/天</strong>（节拍达成率{' '}
-              {kpis.takt_attainment_pct.toFixed(1)}%）
+              系统日产能 <strong>{kpis.theoretical_daily_capacity} 件/天</strong>
+              {capacityBasisLabel(kpis.capacity_basis) && (
+                <span className="vsm-badge badge-muted" title={capacityBasisHint(kpis.capacity_basis)}>
+                  {capacityBasisLabel(kpis.capacity_basis)}
+                </span>
+              )}
+              （节拍达成率 {kpis.takt_attainment_pct.toFixed(1)}%）
+              {kpis.capacity_basis === 'mix_constrained' && (kpis.unconstrained_daily_capacity ?? 0) > 0 && (
+                <span
+                  className="delta-sub"
+                  title="不限品种的设备理论总产能，仅供设备潜力参考，不用于混线决策"
+                >
+                  设备理论总产能 {kpis.unconstrained_daily_capacity} 件/天
+                </span>
+              )}
             </span>
           </div>
+          {kpis.capacity_basis === 'mix_constrained' && (kpis.product_capacity?.length ?? 0) > 0 && (
+            <div className="capacity-mix-block">
+              <div className="capacity-mix-title">混线约束：分品种可达量与缺口（件/天）</div>
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>品种</th>
+                    <th>日需求</th>
+                    <th>可达</th>
+                    <th>缺口</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {kpis.product_capacity!.map((p) => (
+                    <tr key={p.product_name} className={p.gap > 0 ? 'row-danger' : ''}>
+                      <td>{p.product_name}</td>
+                      <td>{p.daily_demand}</td>
+                      <td>{p.attainable}</td>
+                      <td>{p.gap > 0 ? `-${p.gap}` : '0'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="capacity-mix-foot">{CAPACITY_MIX_FOOTNOTE}</div>
+            </div>
+          )}
           <div className="table-scroll">
             <table className="data-table">
               <thead>
