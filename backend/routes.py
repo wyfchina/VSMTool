@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import mimetypes
@@ -10,6 +11,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -437,8 +439,316 @@ def duplicate_project(
     return _to_project_out(_get_project_or_404(db, new_proj.id))
 
 
+# ---------- 项目导出/导入（v2：附带仿真历史、韧性情景与现场证据） ----------
+
+# 单个证据文件与整包证据内容的体积上限（base64 内嵌，避免导出包过大）
+MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
+MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
+MAX_IMPORT_SIMULATIONS = 50
+MAX_IMPORT_SCENARIOS = 50
+MAX_IMPORT_EVIDENCES = 200
+
+
+def _iso_or_none(dt: Any) -> str | None:
+    return dt.isoformat() if isinstance(dt, datetime) else None
+
+
+def _parse_iso_datetime(raw: Any) -> datetime | None:
+    """宽松解析导出包中的 ISO 时间戳；无法解析时返回 None（由数据库默认值接管）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _decode_import_base64(raw: Any) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("内容为空")
+    cleaned = raw.strip()
+    if cleaned.startswith("data:") and "," in cleaned:
+        cleaned = cleaned.split(",", 1)[1]
+    return base64.b64decode(cleaned, validate=True)
+
+
+def _export_simulations(db: Session, alt_id: str) -> list[dict[str, Any]]:
+    """导出已完成仿真的配置与结果（不含 fingerprint，避免跨库误复用）。"""
+    rows = db.scalars(
+        select(SimulationRun)
+        .where(SimulationRun.alternative_id == alt_id, SimulationRun.status == "completed")
+        .order_by(SimulationRun.created_at.asc(), SimulationRun.id.asc())
+    ).all()
+    items: list[dict[str, Any]] = []
+    for run in rows:
+        try:
+            cfg = json.loads(run.config_json or "{}")
+            res = json.loads(run.result_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(cfg, dict) or not isinstance(res, dict):
+            continue
+        items.append(
+            {
+                "status": run.status,
+                "config": cfg,
+                "result": res,
+                "created_at": _iso_or_none(run.created_at),
+            }
+        )
+    return items
+
+
+def _export_resilience_scenarios(db: Session, alt_id: str) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(ResilienceScenario)
+        .where(ResilienceScenario.alternative_id == alt_id)
+        .order_by(ResilienceScenario.id.asc())
+    ).all()
+    items: list[dict[str, Any]] = []
+    for sc in rows:
+        try:
+            raw = json.loads(sc.result_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        request_raw: Any = None
+        if sc.request_json:
+            try:
+                parsed = json.loads(sc.request_json)
+                request_raw = parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                request_raw = None
+        items.append(
+            {
+                "name": sc.name,
+                "disruption": {
+                    "disruption_type": sc.disruption_type,
+                    "target_node_id": sc.target_node_id,
+                    "start_day": float(raw.get("start_day", 4.0)),
+                    "duration_days": sc.duration_hours / 24.0,
+                    "severity": sc.severity,
+                },
+                "result": raw.get("result", raw),
+                "request": request_raw,
+            }
+        )
+    return items
+
+
+def _export_evidences(db: Session, alt_id: str, include_evidence: bool = True) -> list[dict[str, Any]]:
+    """导出证据元数据；内容以 base64 内嵌，超限或缺失时只保留元数据并说明原因。"""
+    rows = db.scalars(
+        select(FieldEvidence)
+        .where(FieldEvidence.alternative_id == alt_id)
+        .order_by(FieldEvidence.created_at.asc(), FieldEvidence.id.asc())
+    ).all()
+    root = get_evidence_root().resolve()
+    items: list[dict[str, Any]] = []
+    total = 0
+    for ev in rows:
+        item: dict[str, Any] = {
+            "node_id": ev.node_id,
+            "kind": ev.kind,
+            "filename": ev.filename,
+            "mime_type": ev.mime_type,
+            "size_bytes": ev.size_bytes,
+            "duration_sec": ev.duration_sec,
+            "note": ev.note,
+            "created_at": _iso_or_none(ev.created_at),
+            "content_base64": None,
+            "omitted": None,
+        }
+        if not include_evidence:
+            item["omitted"] = "include_evidence=false"
+            items.append(item)
+            continue
+        file_path = (root / ev.storage_relpath).resolve()
+        if not file_path.is_relative_to(root) or not file_path.is_file():
+            item["omitted"] = "证据文件缺失或已被清理"
+            items.append(item)
+            continue
+        blob = file_path.read_bytes()
+        if len(blob) > MAX_EVIDENCE_FILE_BYTES:
+            item["omitted"] = f"单文件超过 {MAX_EVIDENCE_FILE_BYTES // (1024 * 1024)} MB 上限"
+        elif total + len(blob) > MAX_EVIDENCE_TOTAL_BYTES:
+            item["omitted"] = f"累计超过 {MAX_EVIDENCE_TOTAL_BYTES // (1024 * 1024)} MB 上限"
+        else:
+            total += len(blob)
+            item["content_base64"] = base64.b64encode(blob).decode("ascii")
+        items.append(item)
+    return items
+
+
+def _restore_simulations(db: Session, new_alt_id: str, raw_items: Any) -> None:
+    if not isinstance(raw_items, list) or not raw_items:
+        return
+    if len(raw_items) > MAX_IMPORT_SIMULATIONS:
+        raise HTTPException(status_code=400, detail=f"导入的仿真记录超过 {MAX_IMPORT_SIMULATIONS} 条上限")
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 格式无效")
+        cfg_raw = item.get("config")
+        res_raw = item.get("result")
+        if not isinstance(cfg_raw, dict) or not isinstance(res_raw, dict):
+            raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 缺少 config / result")
+        try:
+            cfg = SimulationConfigIn.model_validate(cfg_raw)
+            res = SimulationResultOut.model_validate(res_raw)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 校验失败：{exc}") from exc
+        run = SimulationRun(
+            alternative_id=new_alt_id,
+            status=str(item.get("status") or "completed")[:32],
+            config_json=cfg.model_dump_json(),
+            result_json=res.model_dump_json(),
+            # 导入的历史记录仅作展示，不参与缓存复用
+            fingerprint=None,
+        )
+        created = _parse_iso_datetime(item.get("created_at"))
+        if created is not None:
+            run.created_at = created
+        db.add(run)
+
+
+def _restore_resilience_scenarios(db: Session, new_alt_id: str, raw_items: Any) -> None:
+    if not isinstance(raw_items, list) or not raw_items:
+        return
+    if len(raw_items) > MAX_IMPORT_SCENARIOS:
+        raise HTTPException(status_code=400, detail=f"导入的韧性情景超过 {MAX_IMPORT_SCENARIOS} 条上限")
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 格式无效")
+        dis_raw = item.get("disruption")
+        res_raw = item.get("result")
+        if not isinstance(dis_raw, dict) or not isinstance(res_raw, dict):
+            raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 缺少 disruption / result")
+        try:
+            dis = DisruptionSpec.model_validate(dis_raw)
+            res = ResilienceResultOut.model_validate(res_raw)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 校验失败：{exc}") from exc
+        req_raw = item.get("request")
+        sc = ResilienceScenario(
+            alternative_id=new_alt_id,
+            name=str(item.get("name") or f"导入情景 {idx}")[:200],
+            disruption_type=dis.disruption_type,
+            target_node_id=dis.target_node_id,
+            duration_hours=dis.duration_days * 24.0,
+            severity=dis.severity,
+            result_json=json.dumps(
+                {"start_day": dis.start_day, "result": res.model_dump()},
+                ensure_ascii=False,
+            ),
+            request_json=(
+                json.dumps(req_raw, ensure_ascii=False) if isinstance(req_raw, dict) else None
+            ),
+        )
+        db.add(sc)
+
+
+def _restore_evidences(
+    db: Session,
+    new_alt_id: str,
+    raw_items: Any,
+    pending_files: list[tuple[str, bytes]],
+) -> None:
+    """还原证据记录与文件内容；仅元数据（无内容）的条目不还原，避免产生无法下载的悬空记录。
+
+    落盘路径固定为 <证据根>/<新方案 id>/<新证据 id><扩展名>，不使用导入包中的任何路径字段，
+    因此不存在路径穿越风险。文件内容先登记到 pending_files，待全部方案校验通过后再统一落盘，
+    避免中途失败留下孤儿文件。
+    """
+    if not isinstance(raw_items, list) or not raw_items:
+        return
+    if len(raw_items) > MAX_IMPORT_EVIDENCES:
+        raise HTTPException(status_code=400, detail=f"导入的现场证据超过 {MAX_IMPORT_EVIDENCES} 条上限")
+
+    decoded: list[tuple[dict[str, Any], bytes]] = []
+    total = 0
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"现场证据 {idx} 格式无效")
+        b64 = item.get("content_base64")
+        if not b64:
+            continue
+        try:
+            blob = _decode_import_base64(b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"现场证据 {idx} Base64 解码失败：{exc}") from exc
+        if len(blob) > MAX_EVIDENCE_FILE_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"现场证据 {idx} 超过单文件 {MAX_EVIDENCE_FILE_BYTES // (1024 * 1024)} MB 上限",
+            )
+        total += len(blob)
+        if total > MAX_EVIDENCE_TOTAL_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"导入的证据内容累计超过 {MAX_EVIDENCE_TOTAL_BYTES // (1024 * 1024)} MB 上限",
+            )
+        decoded.append((item, blob))
+
+    if not decoded:
+        return
+
+    root = get_evidence_root().resolve()
+    dst_dir = (root / new_alt_id).resolve()
+    if not dst_dir.is_relative_to(root) or dst_dir == root:
+        raise HTTPException(status_code=400, detail="证据存储目录非法")
+
+    for idx, (item, blob) in enumerate(decoded, start=1):
+        kind = "audio" if str(item.get("kind")) == "audio" else "photo"
+        filename = str(item.get("filename") or f"{kind}-{idx}")[:255]
+        mime = str(item.get("mime_type") or ("audio/webm" if kind == "audio" else "image/jpeg"))[:100]
+        ev_id = str(uuid.uuid4())
+        relpath = f"{new_alt_id}/{ev_id}{_guess_extension(filename, mime, kind)}"
+        target = (root / relpath).resolve()
+        if not target.is_relative_to(root) or target == root:
+            raise HTTPException(status_code=400, detail="证据存储路径非法")
+        pending_files.append((relpath, blob))
+        dur_raw = item.get("duration_sec")
+        ev = FieldEvidence(
+            id=ev_id,
+            alternative_id=new_alt_id,
+            node_id=str(item.get("node_id") or "")[:100],
+            kind=kind,
+            filename=filename,
+            mime_type=mime,
+            storage_relpath=relpath,
+            size_bytes=len(blob),
+            duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+            note=str(item.get("note") or ""),
+        )
+        created = _parse_iso_datetime(item.get("created_at"))
+        if created is not None:
+            ev.created_at = created
+        db.add(ev)
+
+
+def _flush_evidence_files(pending_files: list[tuple[str, bytes]]) -> None:
+    """把已登记的证据内容写入证据根目录（路径均已通过 is_relative_to 校验）。"""
+    if not pending_files:
+        return
+    root = get_evidence_root().resolve()
+    for relpath, blob in pending_files:
+        target = (root / relpath).resolve()
+        if not target.is_relative_to(root) or target == root:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+
+
 @router.get("/projects/{project_id}/export")
-def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
+def export_project(
+    project_id: str,
+    include_evidence: bool = Query(default=True, description="是否内嵌证据文件内容（false 时仅导出元数据）"),
+    db: Session = Depends(get_db),
+) -> Response:
     proj = _get_project_or_404(db, project_id)
     alt_items: list[dict[str, Any]] = []
     for alt in proj.alternatives:
@@ -453,6 +763,9 @@ def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
             "customer_demand_per_day": alt.customer_demand_per_day,
             "available_time_sec_per_day": alt.available_time_sec_per_day,
             "graph": json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'),
+            "simulations": _export_simulations(db, alt.id),
+            "resilience_scenarios": _export_resilience_scenarios(db, alt.id),
+            "evidence": _export_evidences(db, alt.id, include_evidence=include_evidence),
         }
         if vsm4 is not None:
             item["vsm4_model"] = json.loads(vsm4.model_json or "{}")
@@ -461,7 +774,7 @@ def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
 
     bundle = {
         "format": "vsmtool-project",
-        "version": 1,
+        "version": 2,
         "project": {
             "name": proj.name,
             "description": proj.description,
@@ -603,6 +916,7 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                     "graph": validated_graph,
                     "vsm4_model": alt_raw.get("vsm4_model"),
                     "vsm4_digital_score": alt_raw.get("vsm4_digital_score"),
+                    "raw": alt_raw,
                 }
             )
 
@@ -639,6 +953,7 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                     )
                 )
 
+            pending_evidence_files: list[tuple[str, bytes]] = []
             for alt_item in validated_alts:
                 new_alt = Alternative(
                     project_id=new_proj.id,
@@ -662,6 +977,13 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                         )
                     )
 
+                # v2 扩展：还原仿真历史 / 韧性情景 / 现场证据（v1 包无这些字段，直接跳过）
+                alt_raw = alt_item["raw"]
+                _restore_simulations(db, new_alt.id, alt_raw.get("simulations"))
+                _restore_resilience_scenarios(db, new_alt.id, alt_raw.get("resilience_scenarios"))
+                _restore_evidences(db, new_alt.id, alt_raw.get("evidence"), pending_evidence_files)
+
+            _flush_evidence_files(pending_evidence_files)
             db.commit()
         except Exception:
             db.rollback()
