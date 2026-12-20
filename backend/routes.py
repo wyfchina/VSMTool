@@ -232,13 +232,33 @@ def _to_project_out(proj: Project) -> ProjectOut:
     )
 
 
+def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
+    """读取历史/导入的仿真结果。
+
+    P1-4 口径修复之前生成的结果没有 ``on_time_delivery_basis`` 字段，模型校验会默认填成
+    ``fill_rate``；这里显式标记为 ``legacy``，避免前端把旧口径结果标注成新口径。
+    """
+    res = SimulationResultOut.model_validate(raw)
+    if isinstance(raw, dict) and "on_time_delivery_basis" not in raw:
+        res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+    return res
+
+
+def _load_stored_resilience_result(raw: Any) -> ResilienceResultOut:
+    """读取历史/导入的韧性结果，口径缺失时同样标记为 ``legacy``。"""
+    res = ResilienceResultOut.model_validate(raw)
+    if isinstance(raw, dict) and "on_time_delivery_basis" not in raw:
+        res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+    return res
+
+
 def _to_sim_run_out(run: SimulationRun) -> SimulationRunOut:
     return SimulationRunOut(
         id=run.id,
         alternative_id=run.alternative_id,
         status=run.status,
         config=SimulationConfigIn.model_validate(json.loads(run.config_json)),
-        result=SimulationResultOut.model_validate(json.loads(run.result_json)),
+        result=_load_stored_sim_result(json.loads(run.result_json)),
         created_at=run.created_at,
     )
 
@@ -598,7 +618,7 @@ def _restore_simulations(db: Session, new_alt_id: str, raw_items: Any) -> None:
             raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 缺少 config / result")
         try:
             cfg = SimulationConfigIn.model_validate(cfg_raw)
-            res = SimulationResultOut.model_validate(res_raw)
+            res = _load_stored_sim_result(res_raw)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 校验失败：{exc}") from exc
         run = SimulationRun(
@@ -629,7 +649,7 @@ def _restore_resilience_scenarios(db: Session, new_alt_id: str, raw_items: Any) 
             raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 缺少 disruption / result")
         try:
             dis = DisruptionSpec.model_validate(dis_raw)
-            res = ResilienceResultOut.model_validate(res_raw)
+            res = _load_stored_resilience_result(res_raw)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 校验失败：{exc}") from exc
         req_raw = item.get("request")
@@ -1430,7 +1450,7 @@ def compare_project_simulations(
             # 仅复用输入指纹完全一致的历史结果，避免改图/改产品/改班次/改配置后仍读到旧仿真
             cached = find_reusable_run(db, alt.id, fingerprint)
             if cached is not None:
-                sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(cached.result_json)), True)
+                sim_map[alt.id] = (_load_stored_sim_result(json.loads(cached.result_json)), True)
                 continue
 
         res = run_discrete_simulation(
@@ -1888,7 +1908,7 @@ def _to_resilience_out(sc: ResilienceScenario) -> ResilienceScenarioOut:
             duration_days=sc.duration_hours / 24.0,
             severity=sc.severity,
         ),
-        result=ResilienceResultOut.model_validate(raw["result"] if "result" in raw else raw),
+        result=_load_stored_resilience_result(raw["result"] if "result" in raw else raw),
     )
 
 

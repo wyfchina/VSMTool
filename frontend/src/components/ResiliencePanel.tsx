@@ -570,6 +570,8 @@ export function ResiliencePanel() {
                     <span className="resilience-subtitle">
                       冲击对象：{activeRes.target_node_label} · 触发第 {activeSpec?.start_day} 天起持续{' '}
                       {activeSpec?.duration_days} 天
+                      {(activeRes.disruption_clipped_days ?? 0) > 0 &&
+                        ` · 扰动窗口超出仿真期末，已截断 ${activeRes.disruption_clipped_days} 天`}
                     </span>
                   </div>
                   <span className={`risk-badge ${riskBadgeClass}`}>
@@ -676,6 +678,11 @@ export function ResiliencePanel() {
                     <p className="resilience-compare-summary">
                       同一随机种子下，综合韧性评分最高为 <strong>{bestScore.strategy_label}</strong>（{bestScore.result.resilience_score.toFixed(1)} 分），
                       挽回产量最多为 <strong>{bestSaved.strategy_label}</strong>（较无对策多保供 {bestSaved.saved_units_vs_none.toFixed(0)} 件）。
+                    </p>
+                    <p className="resilience-compare-summary">
+                      冲击对象：<strong>{resilienceCompare.items[0].result.target_node_label}</strong>
+                      {(resilienceCompare.items[0].result.disruption_clipped_days ?? 0) > 0 &&
+                        ` · 扰动窗口超出仿真期末，已截断 ${resilienceCompare.items[0].result.disruption_clipped_days} 天`}
                     </p>
                     <div className="table-scroll">
                       <table className="data-table resilience-compare-table">

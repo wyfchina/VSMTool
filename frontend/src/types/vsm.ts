@@ -466,6 +466,13 @@ export interface ReplicationSummary {
   service_level_pct: number;
 }
 
+/** 交付达成率（OTD）口径：阈值口径 / 满足率口径 / 无需求事件；legacy 表示口径修复之前生成的历史结果 */
+export type OnTimeDeliveryBasis =
+  | 'lead_time_threshold'
+  | 'fill_rate'
+  | 'no_demand'
+  | 'legacy';
+
 export interface SimulationResult {
   avg_daily_throughput: number;
   target_daily_demand: number;
@@ -491,6 +498,7 @@ export interface SimulationResult {
   wip_series: WipTimePoint[];
   replication_summaries: ReplicationSummary[];
   on_time_delivery_pct?: number;
+  on_time_delivery_basis?: OnTimeDeliveryBasis;
   pps_disposition_hours?: number;
   formula_deviations?: FormulaDeviationNotice[];
   product_metrics?: ProductSimMetric[];
@@ -645,6 +653,10 @@ export interface ResilienceRequest {
   replications: number;
   base_seed: number;
   shift_calendar_id?: string | null;
+  ct_cv?: number;
+  mttr_min?: number;
+  enable_breakdowns?: boolean;
+  enable_rework?: boolean;
 }
 
 export interface ResilienceDayPoint {
@@ -671,6 +683,10 @@ export interface ResilienceResult {
   baseline_service_level_pct: number;
   disrupted_service_level_pct: number;
   service_level_drop_pct: number;
+  baseline_on_time_delivery_pct?: number;
+  disrupted_on_time_delivery_pct?: number;
+  on_time_delivery_drop_pct?: number;
+  on_time_delivery_basis?: OnTimeDeliveryBasis;
   total_lost_units: number;
   time_to_survive_days: number;
   time_to_recover_days: number;
@@ -679,6 +695,8 @@ export interface ResilienceResult {
   target_node_label: string;
   recovery_series: ResilienceDayPoint[];
   score_breakdown?: ResilienceScoreFactor[];
+  /** 扰动窗口超出仿真期末时被截断的天数（0 表示未截断） */
+  disruption_clipped_days?: number;
 }
 
 export interface ResilienceScenarioOut {
@@ -709,6 +727,10 @@ export interface ResilienceCompareRequest {
   base_seed: number;
   shift_calendar_id?: string | null;
   strategies?: ResilienceStrategySpec[];
+  ct_cv?: number;
+  mttr_min?: number;
+  enable_breakdowns?: boolean;
+  enable_rework?: boolean;
 }
 
 export interface ResilienceStrategyItem {

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { Activity, BarChart3, Play, RefreshCw } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
+import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
 
 export function ComparePanel() {
   const chartRef = useRef<HTMLDivElement>(null);
@@ -367,6 +368,8 @@ export function ComparePanel() {
                   {simCompareData.items.map((item) => {
                     const isBase = item.alternative_id === simCompareData.baseline_id;
                     const r = item.result;
+                    const basisLabel = otdBasisLabel(r.on_time_delivery_basis);
+                    const basisHint = otdBasisHint(r.on_time_delivery_basis);
                     return (
                       <tr key={item.alternative_id} className={isBase ? 'row-baseline' : ''}>
                         <td>
@@ -396,7 +399,14 @@ export function ComparePanel() {
                             </span>
                           )}
                         </td>
-                        <td>{(r.on_time_delivery_pct ?? r.service_level_pct).toFixed(1)}%</td>
+                        <td>
+                          {(r.on_time_delivery_pct ?? r.service_level_pct).toFixed(1)}%
+                          {basisLabel && (
+                            <span className="delta-sub" title={basisHint}>
+                              {basisLabel}
+                            </span>
+                          )}
+                        </td>
                         <td>
                           {r.avg_lead_time_days.toFixed(2)} / {r.p95_lead_time_days.toFixed(2)} 天
                           {!isBase && (
@@ -432,6 +442,9 @@ export function ComparePanel() {
                   })}
                 </tbody>
               </table>
+              <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+                {OTD_BASIS_FOOTNOTE}
+              </p>
             </div>
           )}
         </div>

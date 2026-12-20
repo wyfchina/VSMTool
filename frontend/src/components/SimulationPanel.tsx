@@ -3,6 +3,7 @@ import * as echarts from 'echarts';
 import { AlertTriangle, CalendarClock, PackagePlus, Play, Square, Trash2 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import type { SimulationConfig } from '../types/vsm';
+import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
 
 export function SimulationPanel() {
   const statesChartRef = useRef<HTMLDivElement>(null);
@@ -624,7 +625,17 @@ export function SimulationPanel() {
                       <th>平均前置期</th>
                       <th>P95 前置期</th>
                       <th>需求满足率</th>
-                      <th>准交率 OTD</th>
+                      <th>
+                        准交率 OTD
+                        {otdBasisLabel(res.on_time_delivery_basis) && (
+                          <span
+                            className="vsm-badge badge-muted"
+                            title={otdBasisHint(res.on_time_delivery_basis)}
+                          >
+                            {otdBasisLabel(res.on_time_delivery_basis)}
+                          </span>
+                        )}
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -647,6 +658,9 @@ export function SimulationPanel() {
                   </tbody>
                 </table>
               </div>
+              <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+                {OTD_BASIS_FOOTNOTE}
+              </p>
             </div>
           )}
 
