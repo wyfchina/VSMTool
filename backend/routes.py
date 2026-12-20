@@ -33,6 +33,9 @@ from backend.field_capture import (
     parse_field_capture_bytes,
 )
 from backend.input_snapshot import (
+    build_input_payload,
+    canonical_json,
+    compute_input_hashes,
     ensure_input_snapshot,
     graph_hash_from_raw,
     prune_orphan_snapshots,
@@ -503,7 +506,7 @@ def duplicate_project(
     return _to_project_out(_get_project_or_404(db, new_proj.id))
 
 
-# ---------- 项目导出/导入（v2：附带仿真历史、韧性情景与现场证据） ----------
+# ---------- 项目导出/导入（v2：附带仿真历史、韧性情景与现场证据；v3：附带输入快照） ----------
 
 # 单个证据文件与整包证据内容的体积上限（base64 内嵌，避免导出包过大）
 MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
@@ -511,6 +514,7 @@ MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
 MAX_IMPORT_SIMULATIONS = 50
 MAX_IMPORT_SCENARIOS = 50
 MAX_IMPORT_EVIDENCES = 200
+MAX_IMPORT_SNAPSHOTS = 200
 
 
 def _iso_or_none(dt: Any) -> str | None:
@@ -539,6 +543,78 @@ def _decode_import_base64(raw: Any) -> bytes:
     return base64.b64decode(cleaned, validate=True)
 
 
+def _snapshot_hash_map(db: Session, alt_id: str) -> dict[str, str]:
+    """方案下 {快照 id: input_hash}，导出时用于让历史结果引用快照。"""
+    rows = db.scalars(select(InputSnapshot).where(InputSnapshot.alternative_id == alt_id)).all()
+    return {snap.id: snap.input_hash for snap in rows}
+
+
+def _snapshot_config_kind(config: Any) -> str:
+    """区分快照里的配置对象：韧性请求（含 disruption）与仿真配置。"""
+    return "resilience" if isinstance(config, dict) and "disruption" in config else "simulation"
+
+
+def _export_input_snapshots(db: Session, alt_id: str) -> list[dict[str, Any]]:
+    """导出该方案被历史结果引用的输入快照（含可复算输入），供导入后查看当时图谱与重跑。"""
+    referenced = {
+        sid
+        for sid in db.scalars(
+            select(SimulationRun.snapshot_id).where(SimulationRun.alternative_id == alt_id)
+        ).all()
+        if sid
+    }
+    referenced |= {
+        sid
+        for sid in db.scalars(
+            select(ResilienceScenario.snapshot_id).where(ResilienceScenario.alternative_id == alt_id)
+        ).all()
+        if sid
+    }
+    if not referenced:
+        return []
+
+    rows = db.scalars(
+        select(InputSnapshot)
+        .where(InputSnapshot.id.in_(referenced))
+        .order_by(InputSnapshot.created_at.asc(), InputSnapshot.id.asc())
+    ).all()
+    items: list[dict[str, Any]] = []
+    for snap in rows:
+        try:
+            graph = json.loads(snap.graph_json or "{}")
+            products = json.loads(snap.products_json or "[]")
+            shift_calendars = json.loads(snap.shift_calendars_json or "{}")
+            config = json.loads(snap.config_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if (
+            not isinstance(graph, dict)
+            or not isinstance(products, list)
+            or not isinstance(shift_calendars, dict)
+            or not isinstance(config, dict)
+        ):
+            continue
+        items.append(
+            {
+                "input_hash": snap.input_hash,
+                "graph_hash": snap.graph_hash,
+                "graph": graph,
+                "products": products,
+                "shift_calendars": shift_calendars,
+                "config": config,
+                "config_kind": _snapshot_config_kind(config),
+                "customer_demand_per_day": snap.customer_demand_per_day,
+                "available_time_sec_per_day": snap.available_time_sec_per_day,
+                "daily_working_sec_override": snap.daily_working_sec_override,
+                "node_count": snap.node_count,
+                "edge_count": snap.edge_count,
+                "product_count": snap.product_count,
+                "created_at": _iso_or_none(snap.created_at),
+            }
+        )
+    return items
+
+
 def _export_simulations(db: Session, alt_id: str) -> list[dict[str, Any]]:
     """导出已完成仿真的配置与结果（不含 fingerprint，避免跨库误复用）。"""
     rows = db.scalars(
@@ -546,6 +622,7 @@ def _export_simulations(db: Session, alt_id: str) -> list[dict[str, Any]]:
         .where(SimulationRun.alternative_id == alt_id, SimulationRun.status == "completed")
         .order_by(SimulationRun.created_at.asc(), SimulationRun.id.asc())
     ).all()
+    snap_hashes = _snapshot_hash_map(db, alt_id)
     items: list[dict[str, Any]] = []
     for run in rows:
         try:
@@ -560,6 +637,7 @@ def _export_simulations(db: Session, alt_id: str) -> list[dict[str, Any]]:
                 "status": run.status,
                 "config": cfg,
                 "result": res,
+                "snapshot_input_hash": snap_hashes.get(run.snapshot_id) if run.snapshot_id else None,
                 "created_at": _iso_or_none(run.created_at),
             }
         )
@@ -572,6 +650,7 @@ def _export_resilience_scenarios(db: Session, alt_id: str) -> list[dict[str, Any
         .where(ResilienceScenario.alternative_id == alt_id)
         .order_by(ResilienceScenario.id.asc())
     ).all()
+    snap_hashes = _snapshot_hash_map(db, alt_id)
     items: list[dict[str, Any]] = []
     for sc in rows:
         try:
@@ -599,6 +678,7 @@ def _export_resilience_scenarios(db: Session, alt_id: str) -> list[dict[str, Any
                 },
                 "result": raw.get("result", raw),
                 "request": request_raw,
+                "snapshot_input_hash": snap_hashes.get(sc.snapshot_id) if sc.snapshot_id else None,
             }
         )
     return items
@@ -648,7 +728,89 @@ def _export_evidences(db: Session, alt_id: str, include_evidence: bool = True) -
     return items
 
 
-def _restore_simulations(db: Session, new_alt_id: str, raw_items: Any) -> None:
+def _restore_input_snapshots(db: Session, new_alt_id: str, raw_items: Any) -> dict[str, str]:
+    """还原输入快照，返回 ``{input_hash: 新快照 id}``。
+
+    快照内容按原样校验（图谱 / 产品 / 配置 / 班次），并重新计算哈希与包内声明的 ``input_hash``
+    比对，不一致说明包被改动过，直接拒绝，避免把被改动的内容当作"可复算输入"。
+    """
+    if not isinstance(raw_items, list) or not raw_items:
+        return {}
+    if len(raw_items) > MAX_IMPORT_SNAPSHOTS:
+        raise HTTPException(status_code=400, detail=f"导入的输入快照超过 {MAX_IMPORT_SNAPSHOTS} 条上限")
+
+    hash_to_id: dict[str, str] = {}
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"输入快照 {idx} 格式无效")
+        try:
+            graph = VsmGraph.model_validate(item.get("graph") or {"nodes": [], "edges": []})
+            products = [
+                ProductOut.model_validate(p)
+                for p in (item.get("products") or [])
+                if isinstance(p, dict)
+            ]
+            kind = str(item.get("config_kind") or "simulation")
+            cfg_model = ResilienceRequest if kind == "resilience" else SimulationConfigIn
+            config = cfg_model.model_validate(item.get("config") or {})
+            shift_calendars = {
+                str(k): float(v) for k, v in (item.get("shift_calendars") or {}).items()
+            }
+            demand = float(item.get("customer_demand_per_day") or 0.0)
+            avail = float(item.get("available_time_sec_per_day") or 0.0)
+            override_raw = item.get("daily_working_sec_override")
+            override = None if override_raw is None else float(override_raw)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"输入快照 {idx} 校验失败：{exc}") from exc
+
+        payload = build_input_payload(
+            graph=graph,
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail,
+            config=config,
+            products=products,
+            shift_calendars=shift_calendars,
+            daily_working_sec_override=override,
+        )
+        input_hash, graph_hash = compute_input_hashes(payload)
+        declared = str(item.get("input_hash") or "")
+        if declared and declared != input_hash:
+            raise HTTPException(
+                status_code=400, detail=f"输入快照 {idx} 与包内声明的哈希不一致，内容可能被改动"
+            )
+        if input_hash in hash_to_id:
+            continue
+
+        snap = InputSnapshot(
+            alternative_id=new_alt_id,
+            input_hash=input_hash,
+            graph_hash=graph_hash,
+            graph_json=canonical_json(payload["graph"]),
+            products_json=json.dumps(
+                [p.model_dump(mode="json") for p in products],
+                ensure_ascii=False,
+            ),
+            shift_calendars_json=canonical_json(payload["shift_calendars"]),
+            config_json=canonical_json(payload["config"]),
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail,
+            daily_working_sec_override=override,
+            node_count=len(graph.nodes),
+            edge_count=len(graph.edges),
+            product_count=len(products),
+        )
+        created = _parse_iso_datetime(item.get("created_at"))
+        if created is not None:
+            snap.created_at = created
+        db.add(snap)
+        db.flush()
+        hash_to_id[input_hash] = snap.id
+    return hash_to_id
+
+
+def _restore_simulations(
+    db: Session, new_alt_id: str, raw_items: Any, snapshot_ids: dict[str, str] | None = None
+) -> None:
     if not isinstance(raw_items, list) or not raw_items:
         return
     if len(raw_items) > MAX_IMPORT_SIMULATIONS:
@@ -665,6 +827,8 @@ def _restore_simulations(db: Session, new_alt_id: str, raw_items: Any) -> None:
             res = _load_stored_sim_result(res_raw)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 校验失败：{exc}") from exc
+        snap_hash = item.get("snapshot_input_hash")
+        snapshot_id = (snapshot_ids or {}).get(str(snap_hash)) if snap_hash else None
         run = SimulationRun(
             alternative_id=new_alt_id,
             status=str(item.get("status") or "completed")[:32],
@@ -672,6 +836,7 @@ def _restore_simulations(db: Session, new_alt_id: str, raw_items: Any) -> None:
             result_json=res.model_dump_json(),
             # 导入的历史记录仅作展示，不参与缓存复用
             fingerprint=None,
+            snapshot_id=snapshot_id,
         )
         created = _parse_iso_datetime(item.get("created_at"))
         if created is not None:
@@ -679,7 +844,9 @@ def _restore_simulations(db: Session, new_alt_id: str, raw_items: Any) -> None:
         db.add(run)
 
 
-def _restore_resilience_scenarios(db: Session, new_alt_id: str, raw_items: Any) -> None:
+def _restore_resilience_scenarios(
+    db: Session, new_alt_id: str, raw_items: Any, snapshot_ids: dict[str, str] | None = None
+) -> None:
     if not isinstance(raw_items, list) or not raw_items:
         return
     if len(raw_items) > MAX_IMPORT_SCENARIOS:
@@ -697,6 +864,8 @@ def _restore_resilience_scenarios(db: Session, new_alt_id: str, raw_items: Any) 
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 校验失败：{exc}") from exc
         req_raw = item.get("request")
+        snap_hash = item.get("snapshot_input_hash")
+        snapshot_id = (snapshot_ids or {}).get(str(snap_hash)) if snap_hash else None
         sc = ResilienceScenario(
             alternative_id=new_alt_id,
             name=str(item.get("name") or f"导入情景 {idx}")[:200],
@@ -711,6 +880,7 @@ def _restore_resilience_scenarios(db: Session, new_alt_id: str, raw_items: Any) 
             request_json=(
                 json.dumps(req_raw, ensure_ascii=False) if isinstance(req_raw, dict) else None
             ),
+            snapshot_id=snapshot_id,
         )
         db.add(sc)
 
@@ -829,6 +999,7 @@ def export_project(
             "graph": json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'),
             "simulations": _export_simulations(db, alt.id),
             "resilience_scenarios": _export_resilience_scenarios(db, alt.id),
+            "input_snapshots": _export_input_snapshots(db, alt.id),
             "evidence": _export_evidences(db, alt.id, include_evidence=include_evidence),
         }
         if vsm4 is not None:
@@ -838,7 +1009,7 @@ def export_project(
 
     bundle = {
         "format": "vsmtool-project",
-        "version": 2,
+        "version": 3,
         "project": {
             "name": proj.name,
             "description": proj.description,
@@ -1042,9 +1213,15 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                     )
 
                 # v2 扩展：还原仿真历史 / 韧性情景 / 现场证据（v1 包无这些字段，直接跳过）
+                # v3 扩展：先还原输入快照，再让仿真历史 / 韧性情景按 input_hash 关联快照
                 alt_raw = alt_item["raw"]
-                _restore_simulations(db, new_alt.id, alt_raw.get("simulations"))
-                _restore_resilience_scenarios(db, new_alt.id, alt_raw.get("resilience_scenarios"))
+                snapshot_ids = _restore_input_snapshots(
+                    db, new_alt.id, alt_raw.get("input_snapshots")
+                )
+                _restore_simulations(db, new_alt.id, alt_raw.get("simulations"), snapshot_ids)
+                _restore_resilience_scenarios(
+                    db, new_alt.id, alt_raw.get("resilience_scenarios"), snapshot_ids
+                )
                 _restore_evidences(db, new_alt.id, alt_raw.get("evidence"), pending_evidence_files)
 
             _flush_evidence_files(pending_evidence_files)

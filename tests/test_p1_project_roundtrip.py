@@ -220,7 +220,8 @@ def test_export_v2_contains_history_and_evidence(client: TestClient):
     assert r.status_code == 200, r.text
     bundle = r.json()
     assert bundle["format"] == "vsmtool-project"
-    assert bundle["version"] == 2
+    # v3：在此基础上附带输入快照（见 tests/test_p1_snapshot_roundtrip.py）
+    assert bundle["version"] == 3
 
     alt_item = _bundle_alt(bundle)
     assert len(alt_item["simulations"]) == 1
