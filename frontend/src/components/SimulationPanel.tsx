@@ -552,6 +552,18 @@ export function SimulationPanel() {
               </small>
             </div>
             <div className="card-block sim-stat-card">
+              <span>准交率 OTD（交付达成率）</span>
+              <strong className={(res.on_time_delivery_pct ?? 100) < 95 ? 'text-danger' : 'text-ok'}>
+                {typeof res.on_time_delivery_pct === 'number'
+                  ? `${res.on_time_delivery_pct.toFixed(1)}%`
+                  : '—'}
+              </strong>
+              <small title={otdBasisHint(res.on_time_delivery_basis)}>
+                口径：{otdBasisLabel(res.on_time_delivery_basis) ?? '未标注'}
+                {res.on_time_delivery_basis === 'legacy' ? ' · 建议重新运行仿真' : ' · 分母含缺货需求'}
+              </small>
+            </div>
+            <div className="card-block sim-stat-card">
               <span>仿真平均 / P95 前置期</span>
               <strong>
                 {res.avg_lead_time_days.toFixed(2)} 天 / P95 {res.p95_lead_time_days.toFixed(2)} 天
