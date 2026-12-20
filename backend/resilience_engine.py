@@ -36,6 +36,10 @@ IMPACT_OUTPUT_DROP_RATIO = 0.94
 IMPACT_MIN_STOCKOUT_UNITS = 5.0
 IMPACT_STOCKOUT_DEMAND_RATIO = 0.02
 
+# 韧性评分中「交付保持度」所用指标：on_time_delivery（交付达成率，默认）| service_level（即时满足率）
+# 回退口径只需改这一处常量。
+SERVICE_RETENTION_METRIC = "on_time_delivery"
+
 _PROCESS_NODE_TYPES = {"process", "assembly_process", "lead_process"}
 _SUPPLIER_SCOPED_TYPES = {"supplier_outage", "transport_delay"}
 
@@ -179,14 +183,17 @@ def _evaluate_disruption_against_baseline(
         ttr_days = max(0.5, float(last_d - start_day_idx + 1))
 
     service_drop = max(0.0, baseline.service_level_pct - disrupted.service_level_pct)
+    otd_drop = max(0.0, baseline.on_time_delivery_pct - disrupted.on_time_delivery_pct)
+    retention_drop = otd_drop if SERVICE_RETENTION_METRIC == "on_time_delivery" else service_drop
+    retention_name = "交付达成率保持度" if SERVICE_RETENTION_METRIC == "on_time_delivery" else "服务水平保持度"
     tp_ratio = (
         disrupted.avg_daily_throughput / baseline.avg_daily_throughput
         if baseline.avg_daily_throughput > 0
         else 1.0
     )
 
-    # 综合韧性分（0-100）：服务水平保留度 + 产出保持率 + 恢复速度
-    s_sub = max(0.0, min(100.0, 100.0 - service_drop * SERVICE_DROP_PENALTY))
+    # 综合韧性分（0-100）：交付保持度 + 产出保持率 + 恢复速度
+    s_sub = max(0.0, min(100.0, 100.0 - retention_drop * SERVICE_DROP_PENALTY))
     tp_sub = max(0.0, min(100.0, tp_ratio * 100.0))
     rec_sub = max(0.0, min(100.0, 100.0 - ttr_days * RECOVERY_DAY_PENALTY))
 
@@ -198,9 +205,9 @@ def _evaluate_disruption_against_baseline(
 
     score_breakdown = [
         ResilienceScoreFactorOut(
-            name="服务水平保持度",
+            name=retention_name,
             weight_pct=round(WEIGHT_SERVICE * 100.0, 1),
-            raw_metric=f"降幅 {service_drop:.1f}%",
+            raw_metric=f"降幅 {retention_drop:.1f}%",
             sub_score=round(s_sub, 1),
             weighted_score=s_weighted,
             formula_note=f"max(0, 100 - 降幅 × {SERVICE_DROP_PENALTY})",
@@ -223,7 +230,7 @@ def _evaluate_disruption_against_baseline(
         ),
     ]
 
-    if resilience_score >= 80.0 and service_drop <= 5.0:
+    if resilience_score >= 80.0 and retention_drop <= 5.0:
         risk_level = "低风险"
     elif resilience_score >= 55.0:
         risk_level = "中风险"
@@ -251,6 +258,10 @@ def _evaluate_disruption_against_baseline(
         baseline_service_level_pct=baseline.service_level_pct,
         disrupted_service_level_pct=disrupted.service_level_pct,
         service_level_drop_pct=round(service_drop, 2),
+        baseline_on_time_delivery_pct=baseline.on_time_delivery_pct,
+        disrupted_on_time_delivery_pct=disrupted.on_time_delivery_pct,
+        on_time_delivery_drop_pct=round(otd_drop, 2),
+        on_time_delivery_basis=baseline.on_time_delivery_basis,
         total_lost_units=round(total_lost_units, 1),
         time_to_survive_days=round(tts_days, 2),
         time_to_recover_days=round(ttr_days, 2),

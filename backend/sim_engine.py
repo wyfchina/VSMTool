@@ -966,6 +966,10 @@ def _run_single_replication(
     dict[int, int],
     dict[int, int],
     dict[int, int],
+    float,
+    int,
+    int,
+    dict[int, int],
 ]:
     rng = random.Random(seed)
     p_keys = product_keys or []
@@ -1100,10 +1104,23 @@ def _run_single_replication(
     prod_completed: dict[int, int] = {i: 0 for i in range(n_products)}
     prod_demand_events: dict[int, int] = {i: 0 for i in range(n_products)}
     prod_fulfilled: dict[int, int] = {i: 0 for i in range(n_products)}
+    prod_on_time: dict[int, int] = {i: 0 for i in range(n_products)}
     fulfilled_demand = 0
     total_demand_events = 0
+    on_time_events = 0
     total_completed_fg = 0
     wip_points: list[WipTimePointOut] = []
+
+    # 交付达成率口径：客户节点配置 leadTimeThresholdHours 时按「满足且前置期达标」判定，
+    # 未配置时按「即时满足即视为按期」（即填充率口径）。缺货需求一律计入分母。
+    lt_threshold_hours = 0.0
+    for n in graph.nodes:
+        if n.type == "customer":
+            th = _to_float((n.data or {}).get("leadTimeThresholdHours"), 0.0)
+            if th > 0:
+                lt_threshold_hours = th
+                break
+    lt_threshold_days = (lt_threshold_hours * 3600.0) / avail_sec if lt_threshold_hours > 0 else 0.0
 
     def _pick_prod_for_buf(b: _BufferSim) -> int:
         if n_products <= 1:
@@ -1908,6 +1925,17 @@ def _run_single_replication(
                         lt_d = (now - popped_item.entered_at) / avail_sec
                         lead_times_days.append(lt_d)
                         prod_lt_samples.setdefault(popped_item.product_idx, []).append(lt_d)
+                    # 交付达成率：阈值口径下需「满足 + 前置期达标」，填充率口径下满足即按期
+                    if lt_threshold_days > 0.0:
+                        lt_start = popped_item.measure_started_at if has_measure_range else None
+                        if lt_start is None or lt_start < 0:
+                            lt_start = popped_item.entered_at
+                        if lt_start is not None and lt_start >= 0 and (now - lt_start) / avail_sec <= lt_threshold_days:
+                            on_time_events += 1
+                            prod_on_time[req_prod] = prod_on_time.get(req_prod, 0) + 1
+                    else:
+                        on_time_events += 1
+                        prod_on_time[req_prod] = prod_on_time.get(req_prod, 0) + 1
                 try_release_blocked(popped_buf_idx, now)
             else:
                 daily_stockouts[day_index(now)] += 1.0
@@ -2043,6 +2071,9 @@ def _run_single_replication(
         prod_demand_events,
         prod_fulfilled,
         customer_ship_daily,
+        total_demand_events,
+        on_time_events,
+        prod_on_time,
     )
 
 
@@ -2125,6 +2156,9 @@ def run_discrete_simulation(
     agg_prod_comp: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
     agg_prod_dem: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
     agg_prod_ful: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_prod_on_time: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_total_demand = 0
+    agg_on_time = 0
 
     for r in range(config.replications):
         if cancel_check and cancel_check():
@@ -2144,6 +2178,9 @@ def run_discrete_simulation(
             p_dem,
             p_ful,
             c_ship_daily,
+            rep_demand_events,
+            rep_on_time,
+            p_on_time,
         ) = _run_single_replication(
             graph=graph,
             demand=demand,
@@ -2167,11 +2204,14 @@ def run_discrete_simulation(
         all_lt_samples.extend(lt_samples)
         all_daily.append(d_series)
         all_ship_daily.append(c_ship_daily)
+        agg_total_demand += int(rep_demand_events)
+        agg_on_time += int(rep_on_time)
         for pi in range(len(cum_weights)):
             agg_prod_lt[pi].extend(p_lt.get(pi, []))
             agg_prod_comp[pi] += float(p_comp.get(pi, 0))
             agg_prod_dem[pi] += int(p_dem.get(pi, 0))
             agg_prod_ful[pi] += int(p_ful.get(pi, 0))
+            agg_prod_on_time[pi] += int(p_on_time.get(pi, 0))
 
     n_rep = max(1, len(rep_summaries))
 
@@ -2283,11 +2323,19 @@ def run_discrete_simulation(
                 threshold_hours = th
                 break
 
-    if threshold_hours > 0 and all_lt_samples:
-        thresh_days = (threshold_hours * 3600.0) / avail_sec
-        otd_pct = (sum(1 for lt in all_lt_samples if lt <= thresh_days) / len(all_lt_samples)) * 100.0
+    # 交付达成率（OTD）：分母为全部客户需求事件（含缺货），分子为「按期交付」事件数。
+    # - 客户节点配置 leadTimeThresholdHours → 阈值口径：满足且前置期 ≤ 阈值才算按期；
+    # - 未配置阈值 → 填充率口径：即时满足即视为按期（此时 OTD = 填充率）；
+    # - 统计期内无需求事件 → 记 100% 并标注 no_demand，不再静默回退为服务水平均值。
+    if agg_total_demand <= 0:
+        otd_basis = "no_demand"
+        otd_pct = 100.0
+    elif threshold_hours > 0:
+        otd_basis = "lead_time_threshold"
+        otd_pct = agg_on_time / agg_total_demand * 100.0
     else:
-        otd_pct = avg_service
+        otd_basis = "fill_rate"
+        otd_pct = agg_on_time / agg_total_demand * 100.0
 
     # 聚合多产品离散仿真 KPI 明细
     agg_product_metrics: list[ProductSimMetricOut] = []
@@ -2300,18 +2348,14 @@ def run_discrete_simulation(
             p_dem_ev = agg_prod_dem.get(pi, 0)
             p_ful_ev = agg_prod_ful.get(pi, 0)
             p_srv = (p_ful_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            p_on_time_ev = agg_prod_on_time.get(pi, 0)
+            p_otd = (p_on_time_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
             if p_lts:
                 p_avg_lt = _mean(p_lts)
                 p_p95_lt = _percentile(p_lts, 95.0)
-                if threshold_hours > 0:
-                    thresh_days = (threshold_hours * 3600.0) / avail_sec
-                    p_otd = (sum(1 for x in p_lts if x <= thresh_days) / len(p_lts)) * 100.0
-                else:
-                    p_otd = p_srv
             else:
                 p_avg_lt = 0.0
                 p_p95_lt = 0.0
-                p_otd = p_srv
             agg_product_metrics.append(
                 ProductSimMetricOut(
                     product_name=pname,
@@ -2377,6 +2421,7 @@ def run_discrete_simulation(
         replication_summaries=rep_summaries,
         daily_series=agg_daily,
         on_time_delivery_pct=round(otd_pct, 2),
+        on_time_delivery_basis=otd_basis,
         pps_disposition_hours=round(pps_hours, 2),
         formula_deviations=des_deviations,
         product_metrics=agg_product_metrics,

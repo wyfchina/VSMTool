@@ -478,6 +478,8 @@ class SimulationResultOut(BaseModel):
     replication_summaries: list[ReplicationSummaryOut]
     daily_series: list[DailySimPointOut] = Field(default_factory=list)
     on_time_delivery_pct: float = 100.0
+    # 交付达成率口径：lead_time_threshold（按客户前置期阈值）/ fill_rate（即时满足即按期）/ no_demand（统计期无需求）
+    on_time_delivery_basis: str = "fill_rate"
     pps_disposition_hours: float = 0.0
     formula_deviations: list[FormulaDeviationNoticeOut] = Field(default_factory=list)
     product_metrics: list[ProductSimMetricOut] = Field(default_factory=list)
@@ -670,6 +672,10 @@ class ResilienceResultOut(BaseModel):
     baseline_service_level_pct: float
     disrupted_service_level_pct: float
     service_level_drop_pct: float
+    baseline_on_time_delivery_pct: float = 100.0
+    disrupted_on_time_delivery_pct: float = 100.0
+    on_time_delivery_drop_pct: float = 0.0
+    on_time_delivery_basis: str = "fill_rate"
     total_lost_units: float
     time_to_survive_days: float
     time_to_recover_days: float
