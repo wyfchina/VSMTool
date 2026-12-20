@@ -124,6 +124,7 @@ class SimulationRun(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     config_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     result_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     alternative: Mapped[Alternative] = relationship(back_populates="simulation_runs")

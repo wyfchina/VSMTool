@@ -61,6 +61,7 @@ from backend.schemas import (
     VsmNode,
 )
 from backend.seed import ensure_default_shift_calendars
+from backend.sim_cache import build_sim_fingerprint, find_reusable_run
 from backend.sim_engine import run_discrete_simulation as engine_run_discrete_simulation
 
 MCP_PROTOCOL_DEFAULT = "2024-11-05"
@@ -447,7 +448,9 @@ class CompareAlternativesIn(BaseModel):
     alternative_ids: list[str] | None = Field(default=None, description="可选：参与对比的方案 ID 子集，默认对比全部方案")
     baseline_id: str | None = Field(default=None, description="可选：参照基线方案 ID，默认为主基线 is_main=True")
     include_simulation: bool = Field(default=False, description="是否同时执行/读取各方案离散仿真指标对比")
-    use_latest_saved_sim: bool = Field(default=True, description="include_simulation=True 时优先复用最新已存仿真结果")
+    use_latest_saved_sim: bool = Field(
+        default=True, description="include_simulation=True 时优先复用输入指纹一致的已存仿真结果"
+    )
     sim_config: SimulationConfigIn = Field(default_factory=SimulationConfigIn, description="缺少缓存时运行仿真使用的参数")
 
 
@@ -1095,17 +1098,21 @@ def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
             daily_sec_override = _resolve_daily_sec_override(db, proj.id, cfg.shift_calendar_id)
             sim_map: dict[str, tuple[SimulationResultOut, bool]] = {}
             for alt in alts:
-                if args.use_latest_saved_sim:
-                    latest = db.scalar(
-                        select(SimulationRun)
-                        .where(SimulationRun.alternative_id == alt.id)
-                        .order_by(SimulationRun.created_at.desc())
-                        .limit(1)
-                    )
-                    if latest is not None:
-                        sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(latest.result_json)), True)
-                        continue
                 graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+                fingerprint = build_sim_fingerprint(
+                    graph=graph,
+                    customer_demand_per_day=alt.customer_demand_per_day,
+                    available_time_sec_per_day=alt.available_time_sec_per_day,
+                    config=cfg,
+                    products=products,
+                    shift_calendars=cal_map,
+                    daily_working_sec_override=daily_sec_override,
+                )
+                if args.use_latest_saved_sim:
+                    cached = find_reusable_run(db, alt.id, fingerprint)
+                    if cached is not None:
+                        sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(cached.result_json)), True)
+                        continue
                 res = engine_run_discrete_simulation(
                     graph=graph,
                     customer_demand_per_day=alt.customer_demand_per_day,
@@ -1120,6 +1127,7 @@ def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
                     status="completed",
                     config_json=cfg.model_dump_json(),
                     result_json=res.model_dump_json(),
+                    fingerprint=fingerprint,
                 )
                 db.add(run)
                 db.flush()

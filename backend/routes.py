@@ -87,6 +87,7 @@ from backend.seed import (
     create_simvsm_example_project,
     ensure_default_shift_calendars,
 )
+from backend.sim_cache import build_sim_fingerprint, find_reusable_run
 from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
 from backend.vsm4_engine import sync_and_score_vsm4
 
@@ -1064,7 +1065,7 @@ def compare_project_alternatives(
 def compare_project_simulations(
     project_id: str, payload: SimCompareRequest, db: Session = Depends(get_db)
 ) -> SimCompareResponse:
-    """对项目下各方案运行同配置（或复用最新缓存）DES 仿真并输出并排对比。"""
+    """对项目下各方案运行同配置（或复用输入指纹一致的缓存）DES 仿真并输出并排对比。"""
     proj = _get_project_or_404(db, project_id)
     alts = list(proj.alternatives)
     if payload.alternative_ids:
@@ -1088,18 +1089,23 @@ def compare_project_simulations(
     sim_map: dict[str, tuple[SimulationResultOut, bool]] = {}
 
     for alt in alts:
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+        fingerprint = build_sim_fingerprint(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=cfg,
+            products=products,
+            shift_calendars=cal_map,
+            daily_working_sec_override=daily_sec_override,
+        )
         if payload.use_latest_saved:
-            latest = db.scalar(
-                select(SimulationRun)
-                .where(SimulationRun.alternative_id == alt.id)
-                .order_by(SimulationRun.created_at.desc())
-                .limit(1)
-            )
-            if latest is not None:
-                sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(latest.result_json)), True)
+            # 仅复用输入指纹完全一致的历史结果，避免改图/改产品/改班次/改配置后仍读到旧仿真
+            cached = find_reusable_run(db, alt.id, fingerprint)
+            if cached is not None:
+                sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(cached.result_json)), True)
                 continue
 
-        graph = VsmGraph.model_validate(json.loads(alt.graph_json))
         res = run_discrete_simulation(
             graph=graph,
             customer_demand_per_day=alt.customer_demand_per_day,
@@ -1114,6 +1120,7 @@ def compare_project_simulations(
             status="completed",
             config_json=cfg.model_dump_json(),
             result_json=res.model_dump_json(),
+            fingerprint=fingerprint,
         )
         db.add(run)
         db.flush()
@@ -1290,6 +1297,15 @@ def _run_async_sim_worker(
                 status="completed",
                 config_json=config.model_dump_json(),
                 result_json=result.model_dump_json(),
+                fingerprint=build_sim_fingerprint(
+                    graph=graph,
+                    customer_demand_per_day=demand,
+                    available_time_sec_per_day=avail_sec,
+                    config=config,
+                    products=products,
+                    shift_calendars=cal_map,
+                    daily_working_sec_override=daily_sec_override,
+                ),
             )
             db.add(run)
             db.flush()
@@ -1339,6 +1355,7 @@ def simulate_alternative(
         daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
 
     products = [ProductOut.model_validate(p) for p in proj.products]
+    cal_map = _project_cal_map(proj)
     result = run_discrete_simulation(
         graph=graph,
         customer_demand_per_day=alt.customer_demand_per_day,
@@ -1346,7 +1363,7 @@ def simulate_alternative(
         config=config,
         products=products,
         daily_working_sec_override=daily_sec_override,
-        shift_calendars=_project_cal_map(proj),
+        shift_calendars=cal_map,
     )
 
     run = SimulationRun(
@@ -1354,6 +1371,15 @@ def simulate_alternative(
         status="completed",
         config_json=config.model_dump_json(),
         result_json=result.model_dump_json(),
+        fingerprint=build_sim_fingerprint(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=config,
+            products=products,
+            shift_calendars=cal_map,
+            daily_working_sec_override=daily_sec_override,
+        ),
     )
     db.add(run)
     db.flush()
