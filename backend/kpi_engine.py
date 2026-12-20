@@ -247,6 +247,17 @@ def _split_product_tokens(raw: str) -> list[str]:
     return [tok.strip() for tok in cleaned.split(",") if tok.strip()]
 
 
+def _has_bom_merge(ordered_nodes: list[VsmNode]) -> bool:
+    """判断物料流是否含需要按合流 BOM 消耗约束的节点（装配工序或 bomMultiplier != 1）。"""
+    for node in ordered_nodes:
+        if node.type == "assembly_process":
+            return True
+        bom = _to_float((node.data or {}).get("bomMultiplier"), 1.0)
+        if abs(bom - 1.0) > 1e-9:
+            return True
+    return False
+
+
 def _build_product_catalog(
     ordered_nodes: list[VsmNode],
     demand: float,
@@ -276,6 +287,9 @@ def _build_product_catalog(
         p_dem = demand / len(seen_names)
         for pn in seen_names:
             catalog.append((pn, {pn}, max(p_dem, 1e-6)))
+    if not catalog and not _has_bom_merge(ordered_nodes):
+        # 单产品且无 BOM/装配合流：构造单一默认产品，使并行支路能按产能权重分流
+        catalog.append(("__default__", {"__default__"}, max(demand, 1e-6)))
     return catalog
 
 
@@ -707,6 +721,111 @@ def _resolve_measurement_range(
     return set(ordered_ids[si : ei + 1]), label
 
 
+def _compute_split_network_capacity(
+    ordered_nodes: list[VsmNode],
+    material_edges: list[tuple[str, str]],
+    process_capacity: dict[str, float],
+) -> float | None:
+    """按物料流网络最大流估算系统日产能（件/天）。
+
+    仅用于无 BOM/装配合流的纯串并联分流拓扑；遇到退化或无起止节点时返回 None 由调用方回退。
+    """
+    ids = [n.id for n in ordered_nodes]
+    idx = {nid: i for i, nid in enumerate(ids)}
+    n = len(ids)
+    if n == 0:
+        return None
+    BIG = 1e12
+    node_cap = {nid: process_capacity.get(nid, BIG) for nid in ids}
+
+    total = 2 * n + 2
+    S, T = 2 * n, 2 * n + 1
+    residual = [[0.0] * total for _ in range(total)]
+
+    def add(u: int, v: int, c: float) -> None:
+        residual[u][v] += c
+
+    # 节点容量拆分为 in -> out
+    for nid, i in idx.items():
+        add(i, i + n, node_cap[nid])
+
+    indeg: set[str] = set()
+    outdeg: set[str] = set()
+    for u, v in material_edges:
+        if u in idx and v in idx:
+            add(idx[u] + n, idx[v], BIG)
+            outdeg.add(u)
+            indeg.add(v)
+
+    sources = [idx[nid] for nid in ids if nid not in indeg]
+    sinks = [idx[nid] for nid in ids if nid not in outdeg]
+    if not sources or not sinks:
+        return None
+    for i in sources:
+        add(S, i, BIG)
+    for i in sinks:
+        add(i + n, T, BIG)
+
+    flow = 0.0
+    while True:
+        parent = [-1] * total
+        parent[S] = S
+        q: deque[int] = deque([S])
+        while q:
+            u = q.popleft()
+            for v in range(total):
+                if parent[v] == -1 and residual[u][v] > 1e-9:
+                    parent[v] = u
+                    if v == T:
+                        q.clear()
+                        break
+                    q.append(v)
+        if parent[T] == -1:
+            break
+        v = T
+        path_cap = BIG
+        while v != S:
+            u = parent[v]
+            path_cap = min(path_cap, residual[u][v])
+            v = u
+        if path_cap >= BIG * 0.5:
+            return None  # 无有限容量约束，退化
+        v = T
+        while v != S:
+            u = parent[v]
+            residual[u][v] -= path_cap
+            residual[v][u] += path_cap
+            v = u
+        flow += path_cap
+    return flow
+
+
+def _resolve_system_daily_capacity(
+    ordered_nodes: list[VsmNode],
+    graph: VsmGraph,
+    process_metrics: list[ProcessMetricOut],
+) -> float:
+    """计算系统日产能：纯分流拓扑取网络最大流，含 BOM/合流约束时退回单工序最小值。"""
+    base = min(p.daily_capacity for p in process_metrics) if process_metrics else 0.0
+    if not process_metrics or _has_bom_merge(ordered_nodes):
+        return base
+    ordered_ids = {n.id for n in ordered_nodes}
+    material_edges = [
+        (e.source, e.target)
+        for e in graph.edges
+        if str(e.data.get("flowKind", "push")) in MATERIAL_FLOW_KINDS
+        and e.source in ordered_ids
+        and e.target in ordered_ids
+        and e.source != e.target
+    ]
+    cap = _compute_split_network_capacity(
+        ordered_nodes,
+        material_edges,
+        {p.node_id: p.daily_capacity for p in process_metrics},
+    )
+    return base if cap is None else cap
+
+
 def calculate_vsm_kpis(
     graph: VsmGraph,
     customer_demand_per_day: float,
@@ -1102,14 +1221,14 @@ def calculate_vsm_kpis(
         if bn.load_ratio_pct > 0:
             sum_load = sum(p.load_ratio_pct for p in process_metrics)
             line_balance_efficiency_pct = (sum_load / (len(process_metrics) * bn.load_ratio_pct)) * 100.0
-            theoretical_daily_capacity = min(p.daily_capacity for p in process_metrics)
+            theoretical_daily_capacity = _resolve_system_daily_capacity(ordered_nodes, graph, process_metrics)
             takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
         elif bottleneck_effective_ct_sec > 0:
             sum_eff_ct = sum(p.effective_cycle_sec for p in process_metrics)
             line_balance_efficiency_pct = (
                 sum_eff_ct / (len(process_metrics) * bottleneck_effective_ct_sec)
             ) * 100.0
-            theoretical_daily_capacity = min(p.daily_capacity for p in process_metrics)
+            theoretical_daily_capacity = _resolve_system_daily_capacity(ordered_nodes, graph, process_metrics)
             takt_attainment_pct = min(100.0, (theoretical_daily_capacity / demand) * 100.0)
 
     static_flow_grade = (total_lead_time_sec / total_va_sec) if total_va_sec > 0 else 0.0

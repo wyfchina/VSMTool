@@ -1,0 +1,106 @@
+"""VSMTool 业务黄金案例复现脚本。
+
+运行：
+    python reproduce_golden_cases.py
+
+输出三条用例的静态 KPI 与 DES 吞吐，用于对照黄金案例文档中的“正确口径”与当前实现。
+"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from backend.schemas import VsmGraph, SimulationConfigIn
+from backend.kpi_engine import calculate_vsm_kpis
+from backend.sim_engine import run_discrete_simulation
+
+AVAIL = 28800.0
+
+
+def proc(nid, label, ct, bom=1.0):
+    return {"id": nid, "type": "process", "position": {"x": 0, "y": 0},
+            "data": {"label": label, "productName": label, "isValueAdding": True,
+                     "cycleTimeSec": ct, "changeoverTimeSec": 0, "batchSize": 1,
+                     "transferQuantity": 1, "bomMultiplier": bom, "machines": 1,
+                     "operators": 0, "uptimePct": 100, "yieldPct": 100,
+                     "availabilityBasis": "processing_time", "exitStrategy": "first_free"}}
+
+
+def inv(nid, label, qty):
+    return {"id": nid, "type": "inventory", "position": {"x": 0, "y": 0},
+            "data": {"label": label, "productName": label, "quantity": qty,
+                     "delayTimeSec": 0, "maxCapacity": -1, "isFifo": False}}
+
+
+def sup(nid, label):
+    return {"id": nid, "type": "supplier", "position": {"x": 0, "y": 0},
+            "data": {"label": label, "deliveryFrequencyDays": 1, "batchSize": 100000, "reliabilityPct": 100}}
+
+
+def cust(nid, label):
+    return {"id": nid, "type": "customer", "position": {"x": 0, "y": 0},
+            "data": {"label": label, "dailyDemand": 0}}
+
+
+def edge(eid, s, t):
+    return {"id": eid, "source": s, "target": t, "type": "vsmEdge", "data": {"flowKind": "push"}}
+
+
+def static(graph, demand):
+    k = calculate_vsm_kpis(VsmGraph.model_validate(graph), customer_demand_per_day=demand,
+                           available_time_sec_per_day=AVAIL)
+    return k
+
+
+def des(graph, demand, sim_days=40, warmup=10):
+    cfg = SimulationConfigIn(sim_days=sim_days, warmup_days=warmup, replications=1, base_seed=42,
+                             ct_cv=0.0, mttr_min=20.0, enable_breakdowns=False, enable_rework=False)
+    return run_discrete_simulation(VsmGraph.model_validate(graph), customer_demand_per_day=demand,
+                                   available_time_sec_per_day=AVAIL, config=cfg)
+
+
+def run_case(name, graph, demand):
+    print("=" * 70)
+    print(name, "| demand =", demand)
+    k = static(graph, demand)
+    print("  [STATIC] takt=%ss  capacity=%s/day  attainment=%s%%  VA=%ss" %
+          (round(k.takt_time_sec, 2), k.theoretical_daily_capacity,
+           round(k.takt_attainment_pct, 2), round(k.total_va_sec, 2)))
+    for p in k.process_metrics:
+        print("    %-10s cap=%s/day effCT=%ss load=%s%% bom=%s" %
+              (p.label, p.daily_capacity, round(p.effective_cycle_sec, 2),
+               round(p.load_ratio_pct, 2), p.bom_multiplier))
+    try:
+        r = des(graph, demand)
+        print("  [DES] throughput=%s/day  service_level=%s%%" %
+              (round(r.avg_daily_throughput, 2), round(r.service_level_pct, 2)))
+    except Exception as e:  # noqa: BLE001
+        print("  [DES] error:", type(e).__name__, e)
+
+
+if __name__ == "__main__":
+    # 用例 A：单线基准
+    gA = {"nodes": [sup("s", "供应商"), inv("i1", "原料仓", 0), proc("p1", "P1-冲压", 60),
+                    inv("i2", "在制品", 240), proc("p2", "P2-焊接", 60), inv("i3", "成品仓", 0), cust("c", "客户")],
+          "edges": [edge("e1", "s", "i1"), edge("e2", "i1", "p1"), edge("e3", "p1", "i2"),
+                    edge("e4", "i2", "p2"), edge("e5", "p2", "i3"), edge("e6", "i3", "c")]}
+    run_case("Case A 单线基准", gA, 240)
+
+    # 用例 B：并行分流
+    gB = {"nodes": [sup("s", "供应商"), inv("i1", "原料仓", 0), proc("p0", "P0-下料", 30),
+                    proc("b1", "B1-左线", 60), proc("b2", "B2-右线", 60),
+                    proc("p3", "P3-总装", 30), inv("i3", "成品仓", 0), cust("c", "客户")],
+          "edges": [edge("e1", "s", "i1"), edge("e2", "i1", "p0"),
+                    edge("e3", "p0", "b1"), edge("e4", "p0", "b2"),
+                    edge("e5", "b1", "p3"), edge("e6", "b2", "p3"),
+                    edge("e7", "p3", "i3"), edge("e8", "i3", "c")]}
+    run_case("Case B 并行分流", gB, 960)
+
+    # 用例 C：BOM 2:1 合流（壳体×2 + 阀体×1 → 装配）
+    gC = {"nodes": [sup("s1", "壳体供应商"), inv("i_shell", "壳体仓", 0), proc("p1", "P1-壳体", 60),
+                    sup("s2", "阀体供应商"), inv("i_body", "阀体仓", 0), proc("p2", "P2-阀体", 60),
+                    proc("p3", "P3-装配", 100, bom=2.0), inv("i_fg", "成品仓", 0), cust("c", "客户")],
+          "edges": [edge("e1", "s1", "i_shell"), edge("e2", "i_shell", "p1"), edge("e3", "p1", "p3"),
+                    edge("e4", "s2", "i_body"), edge("e5", "i_body", "p2"), edge("e6", "p2", "p3"),
+                    edge("e7", "p3", "i_fg"), edge("e8", "i_fg", "c")]}
+    run_case("Case C BOM 2:1 合流", gC, 200)
