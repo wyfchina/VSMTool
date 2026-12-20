@@ -3,6 +3,7 @@ import type {
   CompareResponse,
   FieldEvidenceDTO,
   FieldImportResponseDTO,
+  InputSnapshotDetail,
   ProductDTO,
   ProjectDTO,
   ResilienceCompareRequest,
@@ -267,6 +268,16 @@ export const api = {
 
   deleteSimulation: (runId: string) =>
     request<void>(`/simulations/${runId}`, { method: 'DELETE' }),
+
+  // B 档可追溯性：查看结果当时的输入快照 / 按当时输入重跑
+  getInputSnapshot: (snapshotId: string) =>
+    request<InputSnapshotDetail>(`/input-snapshots/${snapshotId}`),
+
+  rerunSimulation: (runId: string) =>
+    request<SimulationRun>(`/simulations/${runId}/rerun`, { method: 'POST' }),
+
+  rerunResilience: (scenarioId: string) =>
+    request<ResilienceScenarioOut>(`/resilience/${scenarioId}/rerun`, { method: 'POST' }),
 
   // Phase 3: VSM 4.0 信息流图与韧性扰动分析
   getVsm4: (altId: string) => request<Vsm4DiagramOut>(`/alternatives/${altId}/vsm4`),

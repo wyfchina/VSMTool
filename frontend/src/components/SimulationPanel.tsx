@@ -5,6 +5,7 @@ import { useVsmStore } from '../store/useVsmStore';
 import type { SimulationConfig } from '../types/vsm';
 import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
 import { capacityBasisHint, capacityBasisLabel } from '../utils/capacityBasis';
+import { InputSnapshotBar } from './InputSnapshotBar';
 
 export function SimulationPanel() {
   const statesChartRef = useRef<HTMLDivElement>(null);
@@ -23,6 +24,7 @@ export function SimulationPanel() {
   const cancelSimulation = useVsmStore((s) => s.cancelSimulation);
   const selectSimulationRun = useVsmStore((s) => s.selectSimulationRun);
   const deleteSimulationRun = useVsmStore((s) => s.deleteSimulationRun);
+  const rerunSimulation = useVsmStore((s) => s.rerunSimulation);
   const createShiftCalendar = useVsmStore((s) => s.createShiftCalendar);
   const deleteShiftCalendar = useVsmStore((s) => s.deleteShiftCalendar);
   const createProduct = useVsmStore((s) => s.createProduct);
@@ -415,6 +417,8 @@ export function SimulationPanel() {
                   <option key={r.id} value={r.id}>
                     {new Date(r.created_at).toLocaleString()} · 日均 {r.result.avg_daily_throughput}件 · PLT{' '}
                     {r.result.avg_lead_time_days}天
+                    {r.snapshot?.graph_changed ? ' · 基于旧输入' : ''}
+                    {!r.snapshot ? ' · 无输入快照' : ''}
                   </option>
                 ))}
               </select>
@@ -429,6 +433,13 @@ export function SimulationPanel() {
                 </button>
               )}
             </div>
+          )}
+
+          {currentSimulation && (
+            <InputSnapshotBar
+              snapshot={currentSimulation.snapshot}
+              onRerun={() => rerunSimulation(currentSimulation.id)}
+            />
           )}
         </div>
       </div>

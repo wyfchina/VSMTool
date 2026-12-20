@@ -555,6 +555,32 @@ export interface SimCompareResponse {
   items: SimCompareItem[];
 }
 
+/** 输入快照摘要：用于在历史记录上展示"本结果基于哪一版输入"。 */
+export interface InputSnapshotBrief {
+  id: string;
+  input_hash: string;
+  graph_hash: string;
+  node_count: number;
+  edge_count: number;
+  product_count: number;
+  created_at: string;
+  /** 当前画布图谱是否已与快照不同（改图后旧结果应被识别为"基于旧输入"）。 */
+  graph_changed: boolean;
+}
+
+/** 输入快照详情：结果生成当时的全部可复算输入（只读预览与重跑前核对用）。 */
+export interface InputSnapshotDetail extends InputSnapshotBrief {
+  alternative_id: string;
+  customer_demand_per_day: number;
+  available_time_sec_per_day: number;
+  daily_working_sec_override?: number | null;
+  /** 仿真为 SimulationConfig，韧性为 ResilienceRequest */
+  config: Record<string, unknown>;
+  products: ProductDTO[];
+  shift_calendars: Record<string, number>;
+  graph: VsmGraphDTO;
+}
+
 export interface SimulationRun {
   id: string;
   alternative_id: string;
@@ -562,6 +588,7 @@ export interface SimulationRun {
   config: SimulationConfig;
   result: SimulationResult;
   created_at: string;
+  snapshot?: InputSnapshotBrief | null;
 }
 
 export interface SimJob {
@@ -725,6 +752,7 @@ export interface ResilienceScenarioOut {
   name: string;
   disruption: DisruptionSpec;
   result: ResilienceResult;
+  snapshot?: InputSnapshotBrief | null;
 }
 
 export type ResilienceStrategyKind =

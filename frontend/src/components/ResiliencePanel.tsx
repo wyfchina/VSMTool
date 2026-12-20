@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import type { DisruptionType, ResilienceRequest } from '../types/vsm';
+import { InputSnapshotBar } from './InputSnapshotBar';
 
 const DISRUPTION_TYPE_LABELS: Record<DisruptionType, string> = {
   supplier_outage: '供应商断供',
@@ -40,6 +41,7 @@ export function ResiliencePanel() {
   const compareResilienceStrategies = useVsmStore((s) => s.compareResilienceStrategies);
   const selectResilienceScenario = useVsmStore((s) => s.selectResilienceScenario);
   const deleteResilienceScenario = useVsmStore((s) => s.deleteResilienceScenario);
+  const rerunResilienceScenario = useVsmStore((s) => s.rerunResilienceScenario);
 
   const currentProject = projects.find((p) => p.id === currentProjectId);
 
@@ -541,6 +543,14 @@ export function ResiliencePanel() {
                       <span>{sc.result.target_node_label}</span>
                       <span>韧性 {sc.result.resilience_score.toFixed(0)}分</span>
                       <span>损失 {sc.result.total_lost_units.toFixed(0)}件</span>
+                      {sc.snapshot?.graph_changed && (
+                        <span
+                          className="vsm-badge badge-warn"
+                          title="当前画布图谱已与该情景生成时的输入不同，此结果基于旧输入"
+                        >
+                          基于旧输入
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -583,6 +593,13 @@ export function ResiliencePanel() {
                     {activeRes.risk_level} (评分 {activeRes.resilience_score.toFixed(1)} / 100)
                   </span>
                 </div>
+
+                {currentResilience && (
+                  <InputSnapshotBar
+                    snapshot={currentResilience.snapshot}
+                    onRerun={() => rerunResilienceScenario(currentResilience.id)}
+                  />
+                )}
 
                 <div className="resilience-kpi-grid">
                   <div className="res-kpi-card">
