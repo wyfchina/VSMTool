@@ -463,6 +463,10 @@ class RunResilienceAnalysisIn(BaseModel):
     replications: int = Field(default=3, ge=1, le=20, description="随机重复次数")
     base_seed: int = Field(default=42, ge=0, le=1_000_000, description="基础随机种子")
     shift_calendar_id: str | None = Field(default=None, description="可选：覆盖全线的班次日历 ID")
+    ct_cv: float = Field(default=0.08, ge=0.0, le=0.5, description="周期时间变异系数（默认 0.08）")
+    mttr_min: float = Field(default=20.0, ge=1.0, le=480.0, description="平均修复时间（分钟，默认 20）")
+    enable_breakdowns: bool = Field(default=True, description="是否启用设备故障")
+    enable_rework: bool = Field(default=False, description="是否启用返修")
     compare_strategies: bool = Field(default=False, description="是否同时横向对比四类默认抗风险缓解对策")
     save_scenario: bool = Field(default=True, description="是否将单情景韧性结果持久化到数据库")
 
@@ -1167,6 +1171,10 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
             replications=args.replications,
             base_seed=args.base_seed,
             shift_calendar_id=args.shift_calendar_id,
+            ct_cv=args.ct_cv,
+            mttr_min=args.mttr_min,
+            enable_breakdowns=args.enable_breakdowns,
+            enable_rework=args.enable_rework,
         )
         res = engine_run_resilience(
             graph=graph,
@@ -1191,6 +1199,7 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
                     {"start_day": args.disruption.start_day, "result": res.model_dump()},
                     ensure_ascii=False,
                 ),
+                request_json=req.model_dump_json(),
             )
             db.add(sc)
             db.commit()
@@ -1210,6 +1219,10 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
                 replications=args.replications,
                 base_seed=args.base_seed,
                 shift_calendar_id=args.shift_calendar_id,
+                ct_cv=args.ct_cv,
+                mttr_min=args.mttr_min,
+                enable_breakdowns=args.enable_breakdowns,
+                enable_rework=args.enable_rework,
             )
             cmp_res = compare_resilience_strategies(
                 alternative_id=alt.id,

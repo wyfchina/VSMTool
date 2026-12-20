@@ -639,6 +639,11 @@ class ResilienceRequest(BaseModel):
     replications: int = Field(default=3, ge=1, le=20)
     base_seed: int = Field(default=42, ge=0, le=1_000_000)
     shift_calendar_id: str | None = None
+    # 仿真内核参数：默认值保持韧性评估既有口径（ct_cv=0.08 / mttr_min=20 / 允许故障 / 不返修）
+    ct_cv: float = Field(default=0.08, ge=0.0, le=0.5)
+    mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
+    enable_breakdowns: bool = True
+    enable_rework: bool = False
 
 
 class ResilienceDayPointOut(BaseModel):
@@ -673,6 +678,8 @@ class ResilienceResultOut(BaseModel):
     target_node_label: str
     recovery_series: list[ResilienceDayPointOut]
     score_breakdown: list[ResilienceScoreFactorOut] = Field(default_factory=list)
+    # 扰动窗口超出仿真期末时被截断的天数（0 表示未截断）
+    disruption_clipped_days: float = 0.0
 
 
 class ResilienceScenarioOut(BaseModel):
@@ -713,6 +720,10 @@ class ResilienceCompareRequest(BaseModel):
     replications: int = Field(default=3, ge=1, le=20)
     base_seed: int = Field(default=42, ge=0, le=1_000_000)
     shift_calendar_id: str | None = None
+    ct_cv: float = Field(default=0.08, ge=0.0, le=0.5)
+    mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
+    enable_breakdowns: bool = True
+    enable_rework: bool = False
     strategies: list[ResilienceStrategySpec] = Field(default_factory=_default_resilience_strategies)
 
 

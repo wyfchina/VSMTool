@@ -94,12 +94,30 @@ def validate_disruption_target(graph: VsmGraph, disruption: DisruptionSpec) -> N
         raise ValueError(f"扰动目标节点「{target_id}」未匹配到任何供应商补货路径")
 
 
+def validate_resilience_request(request: ResilienceRequest | ResilienceCompareRequest) -> None:
+    """校验韧性请求的跨字段约束；不满足时抛 ValueError（由调用方转 400）。"""
+    if request.warmup_days >= request.sim_days:
+        raise ValueError("预热天数（warmup_days）必须小于总仿真天数（sim_days）")
+    if request.disruption.start_day >= request.sim_days:
+        raise ValueError("扰动开始日（start_day）必须早于总仿真天数（sim_days），否则扰动不会发生")
+
+
+def _clip_disruption(disruption: DisruptionSpec, sim_days: float) -> tuple[DisruptionSpec, float]:
+    """把扰动窗口截断到仿真期内，返回（生效扰动, 被截断天数）。"""
+    end_day = disruption.start_day + disruption.duration_days
+    if end_day <= sim_days:
+        return disruption, 0.0
+    eff_duration = max(0.0, sim_days - disruption.start_day)
+    return disruption.model_copy(update={"duration_days": eff_duration}), end_day - sim_days
+
+
 def _evaluate_disruption_against_baseline(
     graph: VsmGraph,
     customer_demand_per_day: float,
     baseline: SimulationResultOut,
     disrupted: SimulationResultOut,
     disruption: DisruptionSpec,
+    clipped_days: float = 0.0,
 ) -> ResilienceResultOut:
     """根据同一基线与受扰仿真结果计算 TTS、TTR、缺货损失与综合韧性评分。"""
     base_daily = {p.day: p for p in baseline.daily_series}
@@ -241,6 +259,7 @@ def _evaluate_disruption_against_baseline(
         target_node_label=target_label,
         recovery_series=recovery_series,
         score_breakdown=score_breakdown,
+        disruption_clipped_days=round(clipped_days, 2),
     )
 
 
@@ -254,16 +273,18 @@ def run_resilience_analysis(
     shift_calendars: dict[str, float] | None = None,
 ) -> ResilienceResultOut:
     """运行基线 vs 扰动同种子对照仿真，计算 TTS、TTR 与韧性综合评分。"""
-    warmup = min(request.warmup_days, max(0.0, request.disruption.start_day - 1.0))
+    validate_resilience_request(request)
+    eff_disruption, clipped_days = _clip_disruption(request.disruption, request.sim_days)
+    warmup = min(request.warmup_days, max(0.0, eff_disruption.start_day - 1.0))
     sim_cfg = SimulationConfigIn(
         sim_days=request.sim_days,
         warmup_days=warmup,
         replications=request.replications,
         base_seed=request.base_seed,
-        ct_cv=0.08,
-        mttr_min=20.0,
-        enable_breakdowns=True,
-        enable_rework=False,
+        ct_cv=request.ct_cv,
+        mttr_min=request.mttr_min,
+        enable_breakdowns=request.enable_breakdowns,
+        enable_rework=request.enable_rework,
         shift_calendar_id=request.shift_calendar_id,
     )
 
@@ -285,7 +306,7 @@ def run_resilience_analysis(
         products=products,
         daily_working_sec_override=daily_working_sec_override,
         shift_calendars=shift_calendars,
-        disruption=request.disruption,
+        disruption=eff_disruption,
     )
 
     return _evaluate_disruption_against_baseline(
@@ -293,7 +314,8 @@ def run_resilience_analysis(
         customer_demand_per_day=customer_demand_per_day,
         baseline=baseline,
         disrupted=disrupted,
-        disruption=request.disruption,
+        disruption=eff_disruption,
+        clipped_days=clipped_days,
     )
 
 
@@ -308,16 +330,18 @@ def compare_resilience_strategies(
     shift_calendars: dict[str, float] | None = None,
 ) -> ResilienceCompareResponse:
     """在同一随机种子与统一基线下对比多种供应链韧性应对策略（安全库存/双源/加班）。"""
-    warmup = min(request.warmup_days, max(0.0, request.disruption.start_day - 1.0))
+    validate_resilience_request(request)
+    eff_disruption, clipped_days = _clip_disruption(request.disruption, request.sim_days)
+    warmup = min(request.warmup_days, max(0.0, eff_disruption.start_day - 1.0))
     sim_cfg = SimulationConfigIn(
         sim_days=request.sim_days,
         warmup_days=warmup,
         replications=request.replications,
         base_seed=request.base_seed,
-        ct_cv=0.08,
-        mttr_min=20.0,
-        enable_breakdowns=True,
-        enable_rework=False,
+        ct_cv=request.ct_cv,
+        mttr_min=request.mttr_min,
+        enable_breakdowns=request.enable_breakdowns,
+        enable_rework=request.enable_rework,
         shift_calendar_id=request.shift_calendar_id,
     )
 
@@ -337,7 +361,7 @@ def compare_resilience_strategies(
 
     for spec in request.strategies:
         strat_graph = graph
-        strat_disruption = request.disruption
+        strat_disruption = eff_disruption
         strat_work_override = daily_working_sec_override
         strat_cals = shift_calendars
 
@@ -361,8 +385,8 @@ def compare_resilience_strategies(
                                 row["quantity"] = round(max(0.0, float(row.get("quantity") or 0.0)) * factor)
         elif spec.kind == "dual_sourcing":
             share = min(0.95, max(0.05, float(spec.param)))
-            strat_disruption = request.disruption.model_copy(
-                update={"severity": max(0.05, min(3.0, request.disruption.severity * (1.0 - share)))}
+            strat_disruption = eff_disruption.model_copy(
+                update={"severity": max(0.05, min(3.0, eff_disruption.severity * (1.0 - share)))}
             )
         elif spec.kind == "overtime_recovery":
             factor = max(1.0, float(spec.param))
@@ -386,6 +410,7 @@ def compare_resilience_strategies(
             baseline=baseline,
             disrupted=disrupted,
             disruption=strat_disruption,
+            clipped_days=clipped_days,
         )
         raw_items.append((spec.kind, spec.label, float(spec.param), res))
 

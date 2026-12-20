@@ -163,6 +163,7 @@ class ResilienceScenario(Base):
     duration_hours: Mapped[float] = mapped_column(Float, default=24.0, nullable=False)
     severity: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     result_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    request_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     alternative: Mapped[Alternative] = relationship(back_populates="resilience_scenarios")
 

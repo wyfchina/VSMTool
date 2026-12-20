@@ -61,6 +61,7 @@ def get_session_factory() -> sessionmaker[Session]:
 # 轻量增量列迁移注册表：(表名, 列名, ALTER TABLE ADD COLUMN 子句)
 _SCHEMA_MIGRATIONS: list[tuple[str, str, str]] = [
     ("simulation_runs", "fingerprint", "fingerprint VARCHAR(64)"),
+    ("resilience_scenarios", "request_json", "request_json TEXT"),
 ]
 
 

@@ -46,6 +46,7 @@ from backend.resilience_engine import (
     compare_resilience_strategies,
     run_resilience_analysis,
     validate_disruption_target,
+    validate_resilience_request,
 )
 from backend.schemas import (
     AlternativeCloneRequest,
@@ -1579,6 +1580,7 @@ def create_resilience_scenario(
 
     try:
         validate_disruption_target(graph, payload.disruption)
+        validate_resilience_request(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1611,6 +1613,7 @@ def create_resilience_scenario(
             {"start_day": payload.disruption.start_day, "result": result.model_dump()},
             ensure_ascii=False,
         ),
+        request_json=payload.model_dump_json(),
     )
     db.add(sc)
     db.commit()
@@ -1628,6 +1631,7 @@ def compare_resilience_strategies_endpoint(
 
     try:
         validate_disruption_target(graph, payload.disruption)
+        validate_resilience_request(payload)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
