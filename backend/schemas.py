@@ -533,6 +533,42 @@ class SimCompareResponse(BaseModel):
     items: list[SimCompareItem]
 
 
+class InputSnapshotBrief(BaseModel):
+    """输入快照摘要：用于在历史记录上展示"本结果基于何版本输入"。"""
+
+    id: str
+    input_hash: str
+    graph_hash: str
+    node_count: int
+    edge_count: int
+    product_count: int
+    created_at: datetime
+    # 当前画布图谱是否已与快照不同（改图后旧结果应被识别为"基于旧输入"）
+    graph_changed: bool = False
+
+
+class InputSnapshotOut(BaseModel):
+    """输入快照详情：可复算的全部输入（图谱 / 产品 / 班次 / 需求 / 工时 / 配置）。"""
+
+    id: str
+    alternative_id: str
+    input_hash: str
+    graph_hash: str
+    node_count: int
+    edge_count: int
+    product_count: int
+    customer_demand_per_day: float
+    available_time_sec_per_day: float
+    daily_working_sec_override: float | None = None
+    # 运行时使用的配置对象原样转储：仿真为 SimulationConfigIn，韧性为 ResilienceRequest
+    config: dict[str, Any] = Field(default_factory=dict)
+    products: list[ProductOut] = Field(default_factory=list)
+    shift_calendars: dict[str, float] = Field(default_factory=dict)
+    graph: VsmGraph
+    created_at: datetime
+    graph_changed: bool = False
+
+
 class SimulationRunOut(BaseModel):
     id: str
     alternative_id: str
@@ -540,6 +576,7 @@ class SimulationRunOut(BaseModel):
     config: SimulationConfigIn
     result: SimulationResultOut
     created_at: datetime
+    snapshot: InputSnapshotBrief | None = None
 
 
 class SimJobOut(BaseModel):
@@ -711,6 +748,7 @@ class ResilienceScenarioOut(BaseModel):
     name: str
     disruption: DisruptionSpec
     result: ResilienceResultOut
+    snapshot: InputSnapshotBrief | None = None
 
 
 ResilienceStrategyKind = Literal[

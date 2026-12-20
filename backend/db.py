@@ -62,6 +62,9 @@ def get_session_factory() -> sessionmaker[Session]:
 _SCHEMA_MIGRATIONS: list[tuple[str, str, str]] = [
     ("simulation_runs", "fingerprint", "fingerprint VARCHAR(64)"),
     ("resilience_scenarios", "request_json", "request_json TEXT"),
+    # B 档可追溯性：历史结果关联到输入快照（新表 input_snapshots 由 create_all 建出）
+    ("simulation_runs", "snapshot_id", "snapshot_id VARCHAR(36)"),
+    ("resilience_scenarios", "snapshot_id", "snapshot_id VARCHAR(36)"),
 ]
 
 
