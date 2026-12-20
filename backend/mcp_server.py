@@ -37,7 +37,7 @@ from backend.models import (
     ShiftCalendar,
     SimulationRun,
 )
-from backend.resilience_engine import compare_resilience_strategies
+from backend.resilience_engine import compare_resilience_strategies, validate_disruption_target
 from backend.resilience_engine import run_resilience_analysis as engine_run_resilience
 from backend.routes import (
     _parse_shift_calendar,
@@ -1154,6 +1154,7 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
         alt = _get_alt_or_raise(db, args.alternative_id)
         proj = _get_project_or_raise(db, alt.project_id)
         graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+        validate_disruption_target(graph, args.disruption)
         daily_sec_override = _resolve_daily_sec_override(db, proj.id, args.shift_calendar_id)
         products = [ProductOut.model_validate(p) for p in proj.products]
         cal_map = _project_cal_map(proj)

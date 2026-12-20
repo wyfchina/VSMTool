@@ -328,11 +328,12 @@ def _compile_topology(
 ) -> tuple[
     list[_ProcessSim],
     list[_BufferSim],
-    list[tuple[int, float, int]],
+    list[tuple[int, float, int, str]],
     list[int],
     list[int],
     bool,
     dict[str, int],
+    dict[str, set[str]],
 ]:
     """将 VSM 图谱物料流子图编译为支持多支路分流、溢出路由与外部占用的有向离散仿真网络。"""
     p_keys = product_keys or []
@@ -356,7 +357,7 @@ def _compile_topology(
 
     ordered = _order_material_nodes(graph)
     if not ordered:
-        return [], [], [], [], [], False, pool_capacity
+        return [], [], [], [], [], False, pool_capacity, {}
 
     node_map = {n.id: n for n in ordered}
     # 连线级 BOM 倍率（支线覆盖优先，用于装配合流按 BOM 数量取料）
@@ -373,7 +374,7 @@ def _compile_topology(
     flow_types = {"process", "assembly_process", "lead_process", "inventory", "supermarket", "fifo_lane"}
     flow_nodes = [n for n in ordered if n.type in flow_types]
     if not flow_nodes:
-        return [], [], [], [], [], False, pool_capacity
+        return [], [], [], [], [], False, pool_capacity, {}
     flow_id_set = {n.id for n in flow_nodes}
 
     # 构建完整物料流有向邻接表，并穿透非流程节点（供应商/运输/客户）直连相邻流程节点
@@ -767,7 +768,7 @@ def _compile_topology(
 
     # 识别供应商供料入口缓冲（每个显式供应商映射到它指向的入口流程节点/缓冲）
     supplier_nodes = [n for n in ordered if n.type == "supplier"]
-    supplier_schedules: list[tuple[int, float, int]] = []
+    supplier_schedules: list[tuple[int, float, int, str]] = []
     entry_buf_indices: list[int] = []
 
     def _ensure_entry_buf_for_flow(fid: str) -> int | None:
@@ -810,9 +811,22 @@ def _compile_topology(
         for tgt in targets:
             eb = _ensure_entry_buf_for_flow(tgt)
             if eb is not None:
-                supplier_schedules.append((eb, interval_sec, qty))
+                supplier_schedules.append((eb, interval_sec, qty, sup.id))
                 if eb not in entry_buf_indices:
                     entry_buf_indices.append(eb)
+
+    # 每个供应商沿物料流可达的全部节点（含自身），用于把扰动目标绑定到具体供应商/物流路径
+    supplier_reach: dict[str, set[str]] = {}
+    for sup in supplier_nodes:
+        seen: set[str] = {sup.id}
+        queue: deque[str] = deque([sup.id])
+        while queue:
+            curr = queue.popleft()
+            for nxt in raw_adj.get(curr, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        supplier_reach[sup.id] = seen
 
     # 无上游工序也未绑定供应商的入口流程（包括直接以库存作为入口的拓扑），启用无限供料并补齐隐式入口队列
     if not supplier_schedules:
@@ -889,6 +903,7 @@ def _compile_topology(
         fg_buf_indices,
         has_measure_range,
         pool_capacity,
+        supplier_reach,
     )
 
 
@@ -963,6 +978,7 @@ def _run_single_replication(
         fg_buf_indices,
         has_measure_range,
         pool_capacity,
+        supplier_reach,
     ) = _compile_topology(
         graph,
         demand,
@@ -994,6 +1010,26 @@ def _run_single_replication(
         else float("-inf")
     )
 
+    # 扰动目标绑定：supplier_outage / transport_delay 只作用于目标节点相关的供应商补货路径
+    # （target 为空时保持兼容：作用于全部供应商）
+    affected_supplier_idx: set[int] | None = None
+    if disruption and disruption.disruption_type in {"supplier_outage", "transport_delay"}:
+        target_id = (disruption.target_node_id or "").strip()
+        if target_id:
+            affected_supplier_idx = {
+                s_idx
+                for s_idx, sched in enumerate(supplier_schedules)
+                if sched[3] == target_id or target_id in supplier_reach.get(sched[3], set())
+            }
+            if not affected_supplier_idx:
+                raise ValueError(f"扰动目标节点「{target_id}」未匹配到任何供应商补货路径")
+    elif disruption and disruption.disruption_type == "demand_surge":
+        target_id = (disruption.target_node_id or "").strip()
+        if target_id:
+            node = next((n for n in graph.nodes if n.id == target_id), None)
+            if node is None or node.type != "customer":
+                raise ValueError("需求突增扰动的目标节点必须是客户节点")
+
     n_days = max(1, math.ceil(config.sim_days))
     daily_output = [0.0] * n_days
     daily_stockouts = [0.0] * n_days
@@ -1016,7 +1052,7 @@ def _run_single_replication(
         return (p_idx << 12) | m_idx
 
     # 注册供应商补货调度
-    for s_idx, (_eb_idx, interval_sec, _qty) in enumerate(supplier_schedules):
+    for s_idx, (_eb_idx, interval_sec, _qty, _sup_id) in enumerate(supplier_schedules):
         push_ev(min(interval_sec * 0.5, total_sec * 0.25), "SUPPLIER_DELIVERY", s_idx, 0)
 
     # 注册共享设备外部订单到达
@@ -1033,7 +1069,10 @@ def _run_single_replication(
 
     # 若为工序强制宕机扰动，注入起止事件
     if disruption and disruption.disruption_type == "machine_breakdown" and processes:
-        target_p = next((p for p in processes if p.node_id == disruption.target_node_id), None)
+        target_id = (disruption.target_node_id or "").strip()
+        target_p = next((p for p in processes if p.node_id == target_id), None) if target_id else None
+        if target_p is None and target_id:
+            raise ValueError(f"设备故障扰动的目标节点「{target_id}」不是工序节点")
         if target_p is None:
             target_p = max(processes, key=lambda pr: pr.ct_sec / max(1, len(pr.machines)))
         push_ev(disrupt_start_sec, "FORCED_BD_START", target_p.idx, 0)
@@ -1557,10 +1596,12 @@ def _run_single_replication(
 
         if kind == "SUPPLIER_DELIVERY":
             s_idx = a1
-            buf_idx, interval_sec, qty = supplier_schedules[s_idx]
+            buf_idx, interval_sec, qty, _sup_id = supplier_schedules[s_idx]
+            in_scope = affected_supplier_idx is None or s_idx in affected_supplier_idx
             if (
                 disruption
                 and disruption.disruption_type == "transport_delay"
+                and in_scope
                 and disrupt_start_sec <= now < disrupt_end_sec
             ):
                 delay_sec = disruption.duration_days * avail_sec * max(0.2, disruption.severity)
@@ -1572,6 +1613,7 @@ def _run_single_replication(
             if (
                 disruption
                 and disruption.disruption_type == "supplier_outage"
+                and in_scope
                 and disrupt_start_sec <= now < disrupt_end_sec
             ):
                 delivered_qty = int(round(qty * max(0.0, 1.0 - disruption.severity)))
@@ -1594,7 +1636,7 @@ def _run_single_replication(
 
         elif kind == "SUPPLIER_DELIVERY_DELAYED":
             s_idx = a1
-            buf_idx, _interval_sec, qty = supplier_schedules[s_idx]
+            buf_idx, _interval_sec, qty, _sup_id = supplier_schedules[s_idx]
             b = buffers[buf_idx]
             for _ in range(qty):
                 if len(b.queue) >= b.max_cap:

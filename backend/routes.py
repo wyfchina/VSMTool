@@ -42,7 +42,11 @@ from backend.models import (
     SimulationRun,
     _utcnow,
 )
-from backend.resilience_engine import compare_resilience_strategies, run_resilience_analysis
+from backend.resilience_engine import (
+    compare_resilience_strategies,
+    run_resilience_analysis,
+    validate_disruption_target,
+)
 from backend.schemas import (
     AlternativeCloneRequest,
     AlternativeCreate,
@@ -1573,6 +1577,11 @@ def create_resilience_scenario(
     proj = _get_project_or_404(db, alt.project_id)
     graph = VsmGraph.model_validate(json.loads(alt.graph_json))
 
+    try:
+        validate_disruption_target(graph, payload.disruption)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     daily_sec_override: float | None = None
     if payload.shift_calendar_id:
         cal = db.get(ShiftCalendar, payload.shift_calendar_id)
@@ -1616,6 +1625,11 @@ def compare_resilience_strategies_endpoint(
     alt = _get_alt_or_404(db, alt_id)
     proj = _get_project_or_404(db, alt.project_id)
     graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    try:
+        validate_disruption_target(graph, payload.disruption)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     daily_sec_override: float | None = None
     if payload.shift_calendar_id:

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 
+from backend.kpi_engine import MATERIAL_FLOW_KINDS
 from backend.schemas import (
     DisruptionSpec,
     ProductOut,
@@ -33,6 +35,63 @@ RECOVERY_DAY_PENALTY = 6.0
 IMPACT_OUTPUT_DROP_RATIO = 0.94
 IMPACT_MIN_STOCKOUT_UNITS = 5.0
 IMPACT_STOCKOUT_DEMAND_RATIO = 0.02
+
+_PROCESS_NODE_TYPES = {"process", "assembly_process", "lead_process"}
+_SUPPLIER_SCOPED_TYPES = {"supplier_outage", "transport_delay"}
+
+
+def _material_adj(graph: VsmGraph) -> dict[str, list[str]]:
+    """仅保留物料流连线的有向邻接表（与仿真编译口径一致）。"""
+    adj: dict[str, list[str]] = {}
+    for edge in graph.edges:
+        if str((edge.data or {}).get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source != edge.target:
+            adj.setdefault(edge.source, []).append(edge.target)
+    return adj
+
+
+def validate_disruption_target(graph: VsmGraph, disruption: DisruptionSpec) -> None:
+    """校验扰动目标节点与扰动类型是否匹配；不匹配时抛 ValueError（由调用方转 400）。
+
+    未指定目标节点时保持兼容：供应商/物流类扰动作用于全部供应商，设备故障按瓶颈工序，
+    需求突增作用于全部客户需求。
+    """
+    target_id = (disruption.target_node_id or "").strip()
+    if not target_id:
+        return
+
+    node = next((n for n in graph.nodes if n.id == target_id), None)
+    if node is None:
+        raise ValueError(f"扰动目标节点「{target_id}」在图谱中不存在")
+
+    dtype = disruption.disruption_type
+    if dtype == "machine_breakdown":
+        if node.type not in _PROCESS_NODE_TYPES:
+            raise ValueError("设备故障扰动的目标节点必须是工序节点")
+        return
+    if dtype == "demand_surge":
+        if node.type != "customer":
+            raise ValueError("需求突增扰动的目标节点必须是客户节点")
+        return
+    if dtype in _SUPPLIER_SCOPED_TYPES:
+        if node.type == "supplier":
+            return
+        adj = _material_adj(graph)
+        for sup in graph.nodes:
+            if sup.type != "supplier":
+                continue
+            seen = {sup.id}
+            queue: deque[str] = deque([sup.id])
+            while queue:
+                curr = queue.popleft()
+                for nxt in adj.get(curr, []):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        queue.append(nxt)
+            if target_id in seen:
+                return
+        raise ValueError(f"扰动目标节点「{target_id}」未匹配到任何供应商补货路径")
 
 
 def _evaluate_disruption_against_baseline(
@@ -153,19 +212,20 @@ def _evaluate_disruption_against_baseline(
     else:
         risk_level = "高风险"
 
-    target_label = "全局供应链"
-    if disruption.target_node_id:
-        node = next((n for n in graph.nodes if n.id == disruption.target_node_id), None)
-        if node is not None:
-            target_label = str(node.data.get("label") or node.id)
+    target_id = (disruption.target_node_id or "").strip()
+    node = next((n for n in graph.nodes if n.id == target_id), None) if target_id else None
+    if node is not None:
+        target_label = str(node.data.get("label") or node.id)
     elif disruption.disruption_type == "machine_breakdown":
-        target_label = baseline.sim_bottleneck_label or "瓶颈工序"
+        target_label = f"{baseline.sim_bottleneck_label or '瓶颈工序'}（未指定，按瓶颈工序）"
     elif disruption.disruption_type == "supplier_outage":
-        target_label = "上游供应商"
+        target_label = "全部供应商（未指定）"
     elif disruption.disruption_type == "demand_surge":
-        target_label = "客户端需求"
+        target_label = "全部客户需求（未指定）"
     elif disruption.disruption_type == "transport_delay":
-        target_label = "外部物流运输"
+        target_label = "全部物流路径（未指定）"
+    else:
+        target_label = "全局供应链"
 
     return ResilienceResultOut(
         baseline_daily_throughput=baseline.avg_daily_throughput,
