@@ -42,8 +42,11 @@ def cust(nid, label):
             "data": {"label": label, "dailyDemand": 0}}
 
 
-def edge(eid, s, t):
-    return {"id": eid, "source": s, "target": t, "type": "vsmEdge", "data": {"flowKind": "push"}}
+def edge(eid, s, t, bom=None):
+    data = {"flowKind": "push"}
+    if bom is not None:
+        data["bomMultiplier"] = bom
+    return {"id": eid, "source": s, "target": t, "type": "vsmEdge", "data": data}
 
 
 def static(graph, demand):
@@ -99,8 +102,16 @@ if __name__ == "__main__":
     # 用例 C：BOM 2:1 合流（壳体×2 + 阀体×1 → 装配）
     gC = {"nodes": [sup("s1", "壳体供应商"), inv("i_shell", "壳体仓", 0), proc("p1", "P1-壳体", 60),
                     sup("s2", "阀体供应商"), inv("i_body", "阀体仓", 0), proc("p2", "P2-阀体", 60),
-                    proc("p3", "P3-装配", 100, bom=2.0), inv("i_fg", "成品仓", 0), cust("c", "客户")],
-          "edges": [edge("e1", "s1", "i_shell"), edge("e2", "i_shell", "p1"), edge("e3", "p1", "p3"),
-                    edge("e4", "s2", "i_body"), edge("e5", "i_body", "p2"), edge("e6", "p2", "p3"),
+                    {"id": "p3", "type": "assembly_process", "position": {"x": 0, "y": 0},
+                     "data": {"label": "P3-装配", "productName": "P3-装配", "isValueAdding": True,
+                              "cycleTimeSec": 100, "changeoverTimeSec": 0, "batchSize": 1,
+                              "transferQuantity": 1, "bomMultiplier": 1, "machines": 1,
+                              "operators": 0, "uptimePct": 100, "yieldPct": 100,
+                              "availabilityBasis": "processing_time", "exitStrategy": "first_free"}},
+                    inv("i_fg", "成品仓", 0), cust("c", "客户")],
+          "edges": [edge("e1", "s1", "i_shell"), edge("e2", "i_shell", "p1"),
+                    edge("e3", "p1", "p3", bom=2.0),
+                    edge("e4", "s2", "i_body"), edge("e5", "i_body", "p2"),
+                    edge("e6", "p2", "p3", bom=1.0),
                     edge("e7", "p3", "i_fg"), edge("e8", "i_fg", "c")]}
     run_case("Case C BOM 2:1 合流", gC, 200)

@@ -247,14 +247,23 @@ def _split_product_tokens(raw: str) -> list[str]:
     return [tok.strip() for tok in cleaned.split(",") if tok.strip()]
 
 
-def _has_bom_merge(ordered_nodes: list[VsmNode]) -> bool:
-    """判断物料流是否含需要按合流 BOM 消耗约束的节点（装配工序或 bomMultiplier != 1）。"""
+def _has_bom_merge(ordered_nodes: list[VsmNode], graph: VsmGraph | None = None) -> bool:
+    """判断物料流是否含需要按合流 BOM 消耗约束（装配工序、节点/连线 bomMultiplier != 1）。"""
+    ordered_ids = {n.id for n in ordered_nodes}
     for node in ordered_nodes:
         if node.type == "assembly_process":
             return True
         bom = _to_float((node.data or {}).get("bomMultiplier"), 1.0)
         if abs(bom - 1.0) > 1e-9:
             return True
+    if graph is not None:
+        for edge in graph.edges:
+            if str(edge.data.get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+                continue
+            if edge.source in ordered_ids and edge.target in ordered_ids:
+                eb = (edge.data or {}).get("bomMultiplier")
+                if eb is not None and eb != "" and _to_float(eb, -1.0) > 0:
+                    return True
     return False
 
 
@@ -262,6 +271,7 @@ def _build_product_catalog(
     ordered_nodes: list[VsmNode],
     demand: float,
     products: list[ProductOut] | None,
+    graph: VsmGraph | None = None,
 ) -> list[tuple[str, set[str], float]]:
     """提取全图产品族目录：[(规范名, 别名集合, 日需求量)]；仅当 >= 2 种产品时启用按产品路由。"""
     catalog: list[tuple[str, set[str], float]] = []
@@ -287,7 +297,7 @@ def _build_product_catalog(
         p_dem = demand / len(seen_names)
         for pn in seen_names:
             catalog.append((pn, {pn}, max(p_dem, 1e-6)))
-    if not catalog and not _has_bom_merge(ordered_nodes):
+    if not catalog and not _has_bom_merge(ordered_nodes, graph):
         # 单产品且无 BOM/装配合流：构造单一默认产品，使并行支路能按产能权重分流
         catalog.append(("__default__", {"__default__"}, max(demand, 1e-6)))
     return catalog
@@ -807,7 +817,7 @@ def _resolve_system_daily_capacity(
 ) -> float:
     """计算系统日产能：纯分流拓扑取网络最大流，含 BOM/合流约束时退回单工序最小值。"""
     base = min(p.daily_capacity for p in process_metrics) if process_metrics else 0.0
-    if not process_metrics or _has_bom_merge(ordered_nodes):
+    if not process_metrics or _has_bom_merge(ordered_nodes, graph):
         return base
     ordered_ids = {n.id for n in ordered_nodes}
     material_edges = [
@@ -841,7 +851,7 @@ def calculate_vsm_kpis(
     ordered_nodes = _order_material_nodes(graph)
     node_map = {n.id: n for n in graph.nodes}
     bom_mults = _compute_bom_multipliers(graph, ordered_nodes, products=products)
-    catalog = _build_product_catalog(ordered_nodes, demand, products)
+    catalog = _build_product_catalog(ordered_nodes, demand, products, graph)
     node_prod_demands, accepted_by_node, explicit_by_node = _propagate_product_demands(
         graph=graph,
         ordered_nodes=ordered_nodes,

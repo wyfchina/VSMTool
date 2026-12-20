@@ -104,6 +104,7 @@ class _BufferSim:
     upstream_buf_indices: list[int] = field(default_factory=list)
     downstream_buf_indices: list[int] = field(default_factory=list)
     downstream_buf_indices: list[int] = field(default_factory=list)
+    src_node_id: str | None = None
 
     def record_wip(self, now: float, warmup_sec: float) -> None:
         if now > self.last_change_t:
@@ -144,6 +145,25 @@ class _BufferSim:
         if strict_fifo:
             return self.queue[0].product_idx in accepted
         return any(it.product_idx in accepted for it in self.queue)
+
+    def has_enough_for(self, accepted: set[int] | None, qty: int, strict_fifo: bool = False) -> bool:
+        """是否至少有 qty 件可被本工序取用的在制品（装配合流按 BOM 数量取料用）。"""
+        if qty <= 0:
+            return True
+        if not self.queue:
+            return False
+        if accepted is None:
+            return len(self.queue) >= qty
+        if strict_fifo:
+            cnt = 0
+            for it in self.queue:
+                if it.product_idx not in accepted:
+                    break
+                cnt += 1
+                if cnt >= qty:
+                    return True
+            return False
+        return sum(1 for it in self.queue if it.product_idx in accepted) >= qty
 
     def pop_for_products(
         self,
@@ -251,6 +271,10 @@ class _ProcessSim:
     foreign_orders: list[tuple[str, float, float, float]] = field(default_factory=list)
     foreign_queue: deque[_Item] = field(default_factory=deque)
     foreign_completed_units: int = 0
+    input_bom_default: float = 1.0
+    is_assembly_type: bool = False
+    bom_requirements: dict[int, float] = field(default_factory=dict)
+    requires_all_inputs: bool = False
 
 
 def _resolve_sim_node_accepted(
@@ -335,6 +359,17 @@ def _compile_topology(
         return [], [], [], [], [], False, pool_capacity
 
     node_map = {n.id: n for n in ordered}
+    # 连线级 BOM 倍率（支线覆盖优先，用于装配合流按 BOM 数量取料）
+    edge_bom: dict[tuple[str, str], float] = {}
+    for edge in graph.edges:
+        if str(edge.data.get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in node_map and edge.target in node_map and edge.source != edge.target:
+            rb = (edge.data or {}).get("bomMultiplier")
+            if rb is not None and rb != "":
+                parsed = _to_float(rb, -1.0)
+                if parsed > 0:
+                    edge_bom[(edge.source, edge.target)] = max(0.1, parsed)
     flow_types = {"process", "assembly_process", "lead_process", "inventory", "supermarket", "fifo_lane"}
     flow_nodes = [n for n in ordered if n.type in flow_types]
     if not flow_nodes:
@@ -515,6 +550,7 @@ def _compile_topology(
             accepted_products=acc,
             exit_strategy=str(d.get("exitStrategy") or "first_free"),
             is_fifo_strict=bool(d.get("isFifo", False)) or is_fifo,
+            src_node_id=node.id,
         )
         for it in init_items:
             b.queue.append(it)
@@ -525,6 +561,10 @@ def _compile_topology(
 
     def _make_process(node: VsmNode) -> int:
         d = node.data or {}
+        input_bom_default = max(
+            0.1, _to_float(d.get("bomMultiplier"), 2.0 if node.type == "assembly_process" else 1.0)
+        )
+        is_assembly_type = node.type == "assembly_process"
         acc = _node_acc(node)
         product_ct_map: dict[str, float] = {}
         entries = d.get("productEntries")
@@ -666,6 +706,8 @@ def _compile_topology(
                 accepted_products=acc,
                 exit_strategy=str(d.get("exitStrategy") or "first_free"),
                 foreign_orders=foreign_specs,
+                input_bom_default=input_bom_default,
+                is_assembly_type=is_assembly_type,
             )
         )
         proc_idx_by_id[node.id] = proc_idx
@@ -716,6 +758,7 @@ def _compile_topology(
                         accepted_products=processes[pv].accepted_products,
                         upstream_proc_indices=[pu],
                         downstream_proc_indices=[pv],
+                        src_node_id=u_id,
                     )
                     buffers.append(mid_b)
                     mb_idx = len(buffers) - 1
@@ -825,6 +868,18 @@ def _compile_topology(
             sets = [processes[pi].accepted_products for pi in b.downstream_proc_indices]
             first_set = sets[0]
             b.is_fifo_strict = all(s == first_set for s in sets)
+
+    # 装配合流：解析每个工序各输入支路的 BOM 数量，并判定是否需集齐全部输入才能开工
+    for p in processes:
+        for ib in p.in_buf_indices:
+            src = buffers[ib].src_node_id
+            bom = edge_bom.get((src, p.node_id)) if src else None
+            if bom is None:
+                bom = p.input_bom_default
+            p.bom_requirements[ib] = bom
+        p.requires_all_inputs = p.is_assembly_type or any(
+            abs(q - 1.0) > 1e-9 for q in p.bom_requirements.values()
+        )
 
     return (
         processes,
@@ -1167,6 +1222,64 @@ def _run_single_replication(
                     return False
         return True
 
+    def _can_start_assembly(p: _ProcessSim) -> bool:
+        """装配合流：所有输入支路均按 BOM 数量齐料时才可开工。"""
+        if not p.in_buf_indices:
+            return False
+        for ib in p.in_buf_indices:
+            qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
+            b = buffers[ib]
+            if ib not in infinite_entry_set:
+                if not b.has_enough_for(p.accepted_products, qty, strict_fifo=b.is_fifo_strict):
+                    return False
+                if len(b.downstream_proc_indices) >= 2 and b.exit_strategy == "start_with_1":
+                    my_pos = b.downstream_proc_indices.index(p.idx)
+                    for earlier_idx in b.downstream_proc_indices[:my_pos]:
+                        ep = processes[earlier_idx]
+                        if ep.forced_down or ep.shift_off or not _has_open_out_for_process(ep):
+                            continue
+                        if not b.has_enough_for(ep.accepted_products, max(1, int(round(ep.bom_requirements.get(ib, 1.0)))), strict_fifo=b.is_fifo_strict):
+                            continue
+                        if ep.worker_pool_id and pool_available.get(ep.worker_pool_id, 0) <= 0:
+                            continue
+                        if any(em.state == "starved" and em.current_item is None for em in ep.machines):
+                            return False
+        return True
+
+    def _pull_assembly(p: _ProcessSim, now: float) -> tuple[_Item | None, int | None]:
+        """按 BOM 从每个输入支路取料，返回代表装配产出的首件工件与首个来源缓冲。"""
+        first_item: _Item | None = None
+        first_buf: int | None = None
+        for ib in p.in_buf_indices:
+            qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
+            b = buffers[ib]
+            for _ in range(qty):
+                if not b.queue and ib in infinite_entry_set:
+                    b.push(
+                        _Item(
+                            product_idx=_pick_prod_for_buf(b),
+                            entered_at=now,
+                            measure_started_at=now if b.is_measure_start else None,
+                        ),
+                        now,
+                        warmup_sec,
+                    )
+                it = b.pop_for_products(p.accepted_products, now, warmup_sec, strict_fifo=b.is_fifo_strict)
+                if it is None:
+                    break
+                if first_item is None:
+                    first_item = it
+                    first_buf = ib
+        if first_item is not None and first_buf is not None:
+            fb = buffers[first_buf]
+            if first_item.entered_at is None and not fb.upstream_proc_indices:
+                first_item = _Item(
+                    product_idx=first_item.product_idx,
+                    entered_at=now,
+                    measure_started_at=first_item.measure_started_at,
+                )
+        return first_item, first_buf
+
     def try_start_machine(p_idx: int, m_idx: int, now: float, preferred_buf_idx: int | None = None) -> None:
         p = processes[p_idx]
         m = p.machines[m_idx]
@@ -1179,9 +1292,12 @@ def _run_single_replication(
         if p.worker_pool_id and m.holding_worker_pool is None and pool_available.get(p.worker_pool_id, 0) <= 0:
             return
 
-        can_normal = _has_open_out_for_process(p) and any(
-            _can_start_normal_from(p, ib) for ib in p.in_buf_indices
-        )
+        if p.requires_all_inputs:
+            can_normal = _has_open_out_for_process(p) and _can_start_assembly(p)
+        else:
+            can_normal = _has_open_out_for_process(p) and any(
+                _can_start_normal_from(p, ib) for ib in p.in_buf_indices
+            )
         can_foreign = bool(p.foreign_queue)
 
         # 当外部工单与本线在制品同时存在时交替服务，防止任何一方长期饿死
@@ -1201,6 +1317,8 @@ def _run_single_replication(
         pulled_buf_idx: int | None = None
         if take_foreign:
             item = p.foreign_queue.popleft()
+        elif p.requires_all_inputs:
+            item, pulled_buf_idx = _pull_assembly(p, now)
         else:
             search_order = (
                 [preferred_buf_idx] + [ib for ib in p.in_buf_indices if ib != preferred_buf_idx]
@@ -1268,7 +1386,10 @@ def _run_single_replication(
         else:
             start_processing(p_idx, m_idx, now)
 
-        if pulled_buf_idx is not None:
+        if p.requires_all_inputs:
+            for ib in p.in_buf_indices:
+                try_release_blocked(ib, now)
+        elif pulled_buf_idx is not None:
             try_release_blocked(pulled_buf_idx, now)
 
     def start_processing(p_idx: int, m_idx: int, now: float) -> None:

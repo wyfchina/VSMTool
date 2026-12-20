@@ -3,8 +3,8 @@
 对应文档：C:\\AI\\GPT\\VSMTool\\VSMTool-业务黄金案例-2026-12-20.md
 
 - 用例 A：单线基准，期望与当前实现一致（应通过）。
-- 用例 B：并行分流，静态系统产能应取网络最大流（当前实现取 min，标记 xfail）。
-- 用例 C：BOM 2:1 合流，静态倍率应按支路施加、DES 应按 BOM 消耗（当前实现有偏差，标记 xfail）。
+- 用例 B：并行分流，静态系统产能应取网络最大流（应通过）。
+- 用例 C：BOM 2:1 合流，静态倍率按支路施加、DES 按 BOM 消耗（应通过）。
 """
 import pytest
 
@@ -40,8 +40,11 @@ def cust(nid, label):
             "data": {"label": label, "dailyDemand": 0}}
 
 
-def edge(eid, s, t):
-    return {"id": eid, "source": s, "target": t, "type": "vsmEdge", "data": {"flowKind": "push"}}
+def edge(eid, s, t, bom=None):
+    data = {"flowKind": "push"}
+    if bom is not None:
+        data["bomMultiplier"] = bom
+    return {"id": eid, "source": s, "target": t, "type": "vsmEdge", "data": data}
 
 
 def static(graph, demand):
@@ -76,9 +79,17 @@ def graph_b():
 def graph_c():
     return {"nodes": [sup("s1", "壳体供应商"), inv("i_shell", "壳体仓", 0), proc("p1", "壳体", 60),
                       sup("s2", "阀体供应商"), inv("i_body", "阀体仓", 0), proc("p2", "阀体", 60),
-                      proc("p3", "装配", 100, bom=2.0), inv("i_fg", "成品仓", 0), cust("c", "客户")],
-            "edges": [edge("e1", "s1", "i_shell"), edge("e2", "i_shell", "p1"), edge("e3", "p1", "p3"),
-                      edge("e4", "s2", "i_body"), edge("e5", "i_body", "p2"), edge("e6", "p2", "p3"),
+                      {"id": "p3", "type": "assembly_process", "position": {"x": 0, "y": 0},
+                       "data": {"label": "装配", "productName": "装配", "isValueAdding": True,
+                                "cycleTimeSec": 100, "changeoverTimeSec": 0, "batchSize": 1,
+                                "transferQuantity": 1, "bomMultiplier": 1, "machines": 1,
+                                "operators": 0, "uptimePct": 100, "yieldPct": 100,
+                                "availabilityBasis": "processing_time", "exitStrategy": "first_free"}},
+                      inv("i_fg", "成品仓", 0), cust("c", "客户")],
+            "edges": [edge("e1", "s1", "i_shell"), edge("e2", "i_shell", "p1"),
+                      edge("e3", "p1", "p3", bom=2.0),
+                      edge("e4", "s2", "i_body"), edge("e5", "i_body", "p2"),
+                      edge("e6", "p2", "p3", bom=1.0),
                       edge("e7", "p3", "i_fg"), edge("e8", "i_fg", "c")]}
 
 
@@ -105,7 +116,6 @@ def test_case_b_parallel_system_capacity():
     assert by_label["B2"].load_ratio_pct == pytest.approx(100.0, abs=0.5)
 
 
-@pytest.mark.xfail(reason="P0-2：BOM 倍率应按支路施加、DES 应按 BOM 消耗零件", strict=True)
 def test_case_c_bom_merge_semantics():
     k = static(graph_c(), 200)
     by_label = {p.label: p for p in k.process_metrics}
