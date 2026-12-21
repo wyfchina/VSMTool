@@ -3,15 +3,15 @@
 运行：
     python reproduce_golden_cases.py
 
-输出三条用例的静态 KPI 与 DES 吞吐，用于对照黄金案例文档中的“正确口径”与当前实现。
+输出各用例的静态 KPI、DES 吞吐与欠交/最终交付率指标，用于对照黄金案例文档中的“正确口径”与当前实现。
 """
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from backend.schemas import VsmGraph, SimulationConfigIn
 from backend.kpi_engine import calculate_vsm_kpis
+from backend.schemas import SimulationConfigIn, VsmGraph
 from backend.sim_engine import run_discrete_simulation
 
 AVAIL = 28800.0
@@ -55,14 +55,25 @@ def static(graph, demand):
     return k
 
 
-def des(graph, demand, sim_days=40, warmup=10):
+def des(graph, demand, sim_days=40, warmup=10, enable_backorder=True):
     cfg = SimulationConfigIn(sim_days=sim_days, warmup_days=warmup, replications=1, base_seed=42,
-                             ct_cv=0.0, mttr_min=20.0, enable_breakdowns=False, enable_rework=False)
+                             ct_cv=0.0, mttr_min=20.0, enable_breakdowns=False, enable_rework=False,
+                             enable_backorder=enable_backorder)
     return run_discrete_simulation(VsmGraph.model_validate(graph), customer_demand_per_day=demand,
                                    available_time_sec_per_day=AVAIL, config=cfg)
 
 
-def run_case(name, graph, demand):
+def print_backorder(r):
+    print("  [BACKORDER] mode=%s  final_delivery=%s%%  on_time=%s%% (basis=%s)" %
+          (r.backorder_mode, r.final_delivery_rate_pct, r.on_time_delivery_pct, r.on_time_delivery_basis))
+    if r.backorder_mode == "legacy":
+        return
+    print("      end=%s  peak=%s  avg=%s  fulfilled=%s  delay_avg=%s天  delay_p95=%s天" %
+          (r.backorder_end_units, r.backorder_peak_units, r.backorder_avg_units,
+           r.backorder_fulfilled_units, r.backorder_avg_delay_days, r.backorder_p95_delay_days))
+
+
+def run_case(name, graph, demand, **des_kwargs):
     print("=" * 70)
     print(name, "| demand =", demand)
     k = static(graph, demand)
@@ -83,10 +94,11 @@ def run_case(name, graph, demand):
               (p.label, p.daily_capacity, round(p.effective_cycle_sec, 2),
                round(p.load_ratio_pct, 2), p.bom_multiplier))
     try:
-        r = des(graph, demand)
+        r = des(graph, demand, **des_kwargs)
         print("  [DES] throughput=%s/day  shipments=%s/day  service_level=%s%%" %
               (round(r.avg_daily_throughput, 2), round(r.customer_daily_shipments, 2),
                round(r.service_level_pct, 2)))
+        print_backorder(r)
     except Exception as e:  # noqa: BLE001
         print("  [DES] error:", type(e).__name__, e)
 
@@ -125,3 +137,11 @@ if __name__ == "__main__":
                     edge("e6", "p2", "p3", bom=1.0),
                     edge("e7", "p3", "i_fg"), edge("e8", "i_fg", "c")]}
     run_case("Case C BOM 2:1 合流", gC, 200)
+
+    # 用例 G：欠交生命周期（产能 144/天 vs 需求 400/天），欠交补交开启 vs 缺货丢单对照
+    gG = {"nodes": [sup("s", "供应商"), inv("i1", "原料仓", 0), proc("p1", "P1-冲压", 200),
+                    inv("i2", "在制品", 0), proc("p2", "P2-焊接", 200), inv("i3", "成品仓", 0), cust("c", "客户")],
+          "edges": [edge("e1", "s", "i1"), edge("e2", "i1", "p1"), edge("e3", "p1", "i2"),
+                    edge("e4", "i2", "p2"), edge("e5", "p2", "i3"), edge("e6", "i3", "c")]}
+    run_case("Case G 欠交生命周期（欠交补交开启）", gG, 400, sim_days=12, warmup=2)
+    run_case("Case G 欠交生命周期（缺货丢单对照）", gG, 400, sim_days=12, warmup=2, enable_backorder=False)
