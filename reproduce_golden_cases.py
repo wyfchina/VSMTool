@@ -66,17 +66,27 @@ def run_case(name, graph, demand):
     print("=" * 70)
     print(name, "| demand =", demand)
     k = static(graph, demand)
-    print("  [STATIC] takt=%ss  capacity=%s/day  attainment=%s%%  VA=%ss" %
-          (round(k.takt_time_sec, 2), k.theoretical_daily_capacity,
-           round(k.takt_attainment_pct, 2), round(k.total_va_sec, 2)))
+    print("  [STATIC] takt=%ss  deliverable=%s/day (basis=%s)  diagnostic_capacity=%s/day  fill=%s%%  VA=%ss" %
+          (round(k.takt_time_sec, 2), k.theoretical_daily_capacity, k.capacity_basis,
+           k.unconstrained_daily_capacity, round(k.takt_attainment_pct, 2), round(k.total_va_sec, 2)))
+    for p in k.product_capacity:
+        if p.product_name == "__default__":  # 未建产品族时的占位品种，主指标已含需求满足率
+            continue
+        print("    品种 %-10s 需求=%s 可交付=%s 满足率=%s%% 缺口=%s 卡点=%s" %
+              (p.product_name, p.daily_demand, p.attainable, p.fill_rate_pct, p.gap,
+               "、".join(p.binding_labels) or "无"))
+    for c in k.bottleneck_constraints:
+        print("    瓶颈 %-10s 产能=%s 满载需求=%s 负荷=%s%% 品种=%s" %
+              (c.label, c.capacity_per_day, c.required_per_day, c.utilization_pct, "、".join(c.products)))
     for p in k.process_metrics:
         print("    %-10s cap=%s/day effCT=%ss load=%s%% bom=%s" %
               (p.label, p.daily_capacity, round(p.effective_cycle_sec, 2),
                round(p.load_ratio_pct, 2), p.bom_multiplier))
     try:
         r = des(graph, demand)
-        print("  [DES] throughput=%s/day  service_level=%s%%" %
-              (round(r.avg_daily_throughput, 2), round(r.service_level_pct, 2)))
+        print("  [DES] throughput=%s/day  shipments=%s/day  service_level=%s%%" %
+              (round(r.avg_daily_throughput, 2), round(r.customer_daily_shipments, 2),
+               round(r.service_level_pct, 2)))
     except Exception as e:  # noqa: BLE001
         print("  [DES] error:", type(e).__name__, e)
 
