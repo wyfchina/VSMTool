@@ -351,6 +351,11 @@ class _ProcessSim:
     is_assembly_type: bool = False
     bom_requirements: dict[int, float] = field(default_factory=dict)
     requires_all_inputs: bool = False
+    # 装配合流按品种确定齐料范围：品种下标 -> 该品种需齐料的输入缓冲下标
+    assembly_inputs: dict[int, list[int]] = field(default_factory=dict)
+    # 装配争用时按品种需求比例轮转：品种下标 -> 需求权重 / 已开工套数（不设品种优先级）
+    assembly_weights: dict[int, float] = field(default_factory=dict)
+    assembly_started: dict[int, float] = field(default_factory=dict)
 
 
 def _resolve_sim_node_accepted(
@@ -401,6 +406,7 @@ def _compile_topology(
     shift_calendars: dict[str, float] | None = None,
     product_keys: list[list[str]] | None = None,
     cum_weights: list[float] | None = None,
+    product_demands: list[float] | None = None,
 ) -> tuple[
     list[_ProcessSim],
     list[_BufferSim],
@@ -971,6 +977,50 @@ def _compile_topology(
             abs(q - 1.0) > 1e-9 for q in p.bom_requirements.values()
         )
 
+    # 品种可达性：某品种的工件能否出现在某缓冲 / 工序（沿物料流正向传播到不动点）。
+    # 缓冲自身声明的承接集合只说明「允许」，实际还要看上游是否可能送来该品种（专用支路只会送出它承接的品种）。
+    n_prod = max(1, len(p_keys))
+    all_prods = set(range(n_prod))
+    buf_can = [set(all_prods) if b.accepted_products is None else set(b.accepted_products) for b in buffers]
+    proc_can = [set(all_prods) if p.accepted_products is None else set(p.accepted_products) for p in processes]
+    for _ in range(len(buffers) + len(processes) + 2):
+        changed = False
+        for bi, b in enumerate(buffers):
+            if not b.upstream_proc_indices and not b.upstream_buf_indices:
+                continue
+            reach: set[int] = set()
+            for u in b.upstream_proc_indices:
+                reach |= proc_can[u]
+            for ub in b.upstream_buf_indices:
+                reach |= buf_can[ub]
+            new = buf_can[bi] & reach
+            if new != buf_can[bi]:
+                buf_can[bi] = new
+                changed = True
+        for pi, p in enumerate(processes):
+            if not p.in_buf_indices:
+                continue
+            reach = set()
+            for ib in p.in_buf_indices:
+                reach |= buf_can[ib]
+            new = proc_can[pi] & reach
+            if new != proc_can[pi]:
+                proc_can[pi] = new
+                changed = True
+        if not changed:
+            break
+
+    # 装配合流按品种确定齐料范围：每件产出只从「该品种可能出现的输入支路」按 BOM 取料，
+    # 与静态可交付量口径（各品种只能在承接它的支路上流转，合流按 BOM 配比取料）一致。
+    p_demands = product_demands or []
+    for p in processes:
+        if not p.requires_all_inputs:
+            continue
+        for q in sorted(proc_can[p.idx]):
+            p.assembly_inputs[q] = [ib for ib in p.in_buf_indices if q in buf_can[ib]]
+            w = p_demands[q] if 0 <= q < len(p_demands) and p_demands[q] > 0 else 1.0
+            p.assembly_weights[q] = w
+
     return (
         processes,
         buffers,
@@ -1028,6 +1078,7 @@ def _run_single_replication(
     disruption: DisruptionSpec | None = None,
     shift_calendars: dict[str, float] | None = None,
     product_keys: list[list[str]] | None = None,
+    product_demands: list[float] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[
     ReplicationSummaryOut,
@@ -1069,6 +1120,7 @@ def _run_single_replication(
         shift_calendars=shift_calendars,
         product_keys=p_keys,
         cum_weights=cum_weights,
+        product_demands=product_demands,
     )
     pool_available: dict[str, int] = dict(pool_capacity)
     pool_members: dict[str, list[int]] = {}
@@ -1395,54 +1447,84 @@ def _run_single_replication(
                     return False
         return True
 
-    def _can_start_assembly(p: _ProcessSim) -> bool:
-        """装配合流：所有输入支路均按 BOM 数量齐料时才可开工。"""
-        if not p.in_buf_indices:
-            return False
-        for ib in p.in_buf_indices:
-            qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
-            b = buffers[ib]
-            if ib not in infinite_entry_set:
-                if not b.has_enough_for(p.accepted_products, qty, strict_fifo=b.is_fifo_strict):
-                    return False
-                if len(b.downstream_proc_indices) >= 2 and b.exit_strategy == "start_with_1":
-                    my_pos = b.downstream_proc_indices.index(p.idx)
-                    for earlier_idx in b.downstream_proc_indices[:my_pos]:
-                        ep = processes[earlier_idx]
-                        if ep.forced_down or ep.shift_off or not _has_open_out_for_process(ep):
-                            continue
-                        if not b.has_enough_for(ep.accepted_products, max(1, int(round(ep.bom_requirements.get(ib, 1.0)))), strict_fifo=b.is_fifo_strict):
-                            continue
-                        if ep.worker_pool_id and pool_available.get(ep.worker_pool_id, 0) <= 0:
-                            continue
-                        if any(em.state == "starved" and em.current_item is None for em in ep.machines):
-                            return False
-        return True
+    def _assembly_pick_product(p: _ProcessSim) -> int | None:
+        """当前可开工的品种：齐料范围按品种确定；多品种同时可开工时取「已开工套数 ÷ 需求权重」最低者，不设品种优先级。"""
+        cands = p.assembly_inputs
+        if not cands:
+            return None
+        best_q: int | None = None
+        best_ratio = 0.0
+        for q in sorted(cands):
+            ins = cands[q]
+            if not ins:
+                continue
+            ok = True
+            for ib in ins:
+                if ib in infinite_entry_set:
+                    continue
+                b = buffers[ib]
+                qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
+                if not b.has_enough_for({q}, qty, strict_fifo=b.is_fifo_strict):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            ratio = p.assembly_started.get(q, 0.0) / max(p.assembly_weights.get(q, 1.0), 1e-9)
+            if best_q is None or ratio < best_ratio - 1e-9:
+                best_q, best_ratio = q, ratio
+        return best_q
 
-    def _pull_assembly(p: _ProcessSim, now: float) -> tuple[_Item | None, int | None]:
-        """按 BOM 从每个输入支路取料，返回代表装配产出的首件工件与首个来源缓冲。"""
+    def _can_start_assembly(p: _ProcessSim) -> int | None:
+        """装配合流：该品种需齐料的每条输入支路均按 BOM 数量齐料时才可开工；返回可开工的品种，否则 None。"""
+        if not p.in_buf_indices:
+            return None
+        q = _assembly_pick_product(p)
+        if q is None:
+            return None
+        for ib in p.assembly_inputs.get(q, []):
+            b = buffers[ib]
+            if ib in infinite_entry_set:
+                continue
+            if len(b.downstream_proc_indices) >= 2 and b.exit_strategy == "start_with_1":
+                my_pos = b.downstream_proc_indices.index(p.idx)
+                for earlier_idx in b.downstream_proc_indices[:my_pos]:
+                    ep = processes[earlier_idx]
+                    if ep.forced_down or ep.shift_off or not _has_open_out_for_process(ep):
+                        continue
+                    if not b.has_enough_for(ep.accepted_products, max(1, int(round(ep.bom_requirements.get(ib, 1.0)))), strict_fifo=b.is_fifo_strict):
+                        continue
+                    if ep.worker_pool_id and pool_available.get(ep.worker_pool_id, 0) <= 0:
+                        continue
+                    if any(em.state == "starved" and em.current_item is None for em in ep.machines):
+                        return None
+        return q
+
+    def _pull_assembly(p: _ProcessSim, now: float, prod_idx: int) -> tuple[_Item | None, int | None]:
+        """按 BOM 从该品种需齐料的每条输入支路取料，返回代表装配产出的首件工件与首个来源缓冲。"""
         first_item: _Item | None = None
         first_buf: int | None = None
-        for ib in p.in_buf_indices:
+        for ib in p.assembly_inputs.get(prod_idx, []):
             qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
             b = buffers[ib]
             for _ in range(qty):
                 if not b.queue and ib in infinite_entry_set:
                     b.push(
                         _Item(
-                            product_idx=_pick_prod_for_buf(b),
+                            product_idx=prod_idx,
                             entered_at=now,
                             measure_started_at=now if b.is_measure_start else None,
                         ),
                         now,
                         warmup_sec,
                     )
-                it = b.pop_for_products(p.accepted_products, now, warmup_sec, strict_fifo=b.is_fifo_strict)
+                it = b.pop_for_products({prod_idx}, now, warmup_sec, strict_fifo=b.is_fifo_strict)
                 if it is None:
                     break
                 if first_item is None:
                     first_item = it
                     first_buf = ib
+        if first_item is not None:
+            p.assembly_started[prod_idx] = p.assembly_started.get(prod_idx, 0.0) + 1.0
         if first_item is not None and first_buf is not None:
             fb = buffers[first_buf]
             if first_item.entered_at is None and not fb.upstream_proc_indices:
@@ -1465,8 +1547,11 @@ def _run_single_replication(
         if p.worker_pool_id and m.holding_worker_pool is None and pool_available.get(p.worker_pool_id, 0) <= 0:
             return
 
+        asm_prod: int | None = None
         if p.requires_all_inputs:
-            can_normal = _has_open_out_for_process(p) and _can_start_assembly(p)
+            if _has_open_out_for_process(p):
+                asm_prod = _can_start_assembly(p)
+            can_normal = asm_prod is not None
         else:
             can_normal = _has_open_out_for_process(p) and any(
                 _can_start_normal_from(p, ib) for ib in p.in_buf_indices
@@ -1490,8 +1575,8 @@ def _run_single_replication(
         pulled_buf_idx: int | None = None
         if take_foreign:
             item = p.foreign_queue.popleft()
-        elif p.requires_all_inputs:
-            item, pulled_buf_idx = _pull_assembly(p, now)
+        elif p.requires_all_inputs and asm_prod is not None:
+            item, pulled_buf_idx = _pull_assembly(p, now, asm_prod)
         else:
             search_order = (
                 [preferred_buf_idx] + [ib for ib in p.in_buf_indices if ib != preferred_buf_idx]
@@ -2359,6 +2444,7 @@ def run_discrete_simulation(
             shift_calendars=shift_calendars,
             product_keys=product_keys,
             cancel_check=cancel_check,
+            product_demands=product_target_demands,
         )
         if progress_cb:
             progress_cb(r + 1, config.replications)

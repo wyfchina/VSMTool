@@ -234,6 +234,26 @@ def graph_plan(shell_machines: int) -> dict:
     }
 
 
+def graph_combo(asm_ct: float = 45) -> dict:
+    """BOM 合流 + 多品种专用支路：PA-专用（仅 A，BOM 2）与 PB-专用（仅 B，BOM 1）合流到 ASM（承接 A/B）。
+
+    需求 A=300、B=200；PA 480 件/天（折算 240 件 A）、PB 960 件/天、ASM 28800/asm_ct 件/天。
+    """
+    return {
+        "nodes": [
+            _sup("sa", "供应商A"), _inv("ia", "A原料"), _proc("pa", "PA-专用", 60, ["A"]),
+            _sup("sb", "供应商B"), _inv("ib", "B原料"), _proc("pb", "PB-专用", 30, ["B"]),
+            _proc("asm", "ASM-装配", asm_ct, ["A", "B"], ntype="assembly_process"),
+            _inv("fg", "成品仓"), _cust(),
+        ],
+        "edges": [
+            _edge("e1", "sa", "ia"), _edge("e2", "ia", "pa"), _edge("e3", "pa", "asm", bom=2.0),
+            _edge("e4", "sb", "ib"), _edge("e5", "ib", "pb"), _edge("e6", "pb", "asm", bom=1.0),
+            _edge("e7", "asm", "fg"), _edge("e8", "fg", "c"),
+        ],
+    }
+
+
 def test_case_h_deliverable_is_not_overestimated():
     """案例 H：旧口径 300 高估 100%，可交付量应为 150 且不产生瓶颈约束。"""
     kpi = _static(graph_h(), 150.0, _products(100.0, 50.0))
@@ -379,6 +399,51 @@ def test_two_plans_ranking_matches_des():
     assert abs(base_res.customer_daily_shipments - 720.0) / 720.0 <= 0.05
     assert abs(improved_res.customer_daily_shipments - 780.0) / 780.0 <= 0.05
     assert improved_res.customer_daily_shipments > base_res.customer_daily_shipments
+
+
+def test_case_i_bom_merge_with_dedicated_branches():
+    """案例 I：装配的各输入支路承接不同品种时，静态与 DES 都按品种确定齐料范围。
+
+    A 只需 PA 支路 2 件、B 只需 PB 支路 1 件；静态可交付 440（A 240 受 PA 约束、B 200），
+    DES 实发量应贴合 440，且 B 不再被 A 的专用支路卡死。
+    """
+    products = _products(300.0, 200.0)
+    kpi = _static(graph_combo(), 500.0, products)
+
+    assert kpi.capacity_basis == "demand_constrained"
+    assert kpi.theoretical_daily_capacity == pytest.approx(440.0, rel=1e-3)
+    by_name = _by_name(kpi)
+    assert by_name["A"].attainable == pytest.approx(240.0, rel=1e-3)
+    assert by_name["A"].fill_rate_pct == pytest.approx(80.0, abs=0.1)
+    assert set(by_name["A"].binding_labels) == {"PA-专用"}
+    assert by_name["B"].attainable == pytest.approx(200.0, rel=1e-3)
+    assert by_name["B"].fill_rate_pct == pytest.approx(100.0)
+    assert by_name["B"].binding_labels == []
+
+    res = _des(graph_combo(), 500.0, products)
+    assert abs(res.customer_daily_shipments - 440.0) / 440.0 <= 0.05
+    sim_by_name = {m.product_name: m for m in res.product_metrics}
+    assert sim_by_name["A"].final_delivery_rate_pct == pytest.approx(80.0, abs=3.0)
+    assert sim_by_name["B"].final_delivery_rate_pct == pytest.approx(100.0, abs=3.0)
+
+
+def test_case_i_assembly_bottleneck_cuts_both_products_by_same_ratio():
+    """案例 I 变体：共享装配成为瓶颈（320 件/天）时，DES 按需求比例轮转，与静态同比例削减一致。"""
+    products = _products(300.0, 200.0)
+    kpi = _static(graph_combo(asm_ct=90), 500.0, products)
+
+    assert kpi.theoretical_daily_capacity == pytest.approx(320.0, rel=1e-3)
+    by_name = _by_name(kpi)
+    assert by_name["A"].attainable == pytest.approx(192.0, rel=1e-3)
+    assert by_name["B"].attainable == pytest.approx(128.0, rel=1e-3)
+    assert by_name["A"].fill_rate_pct == pytest.approx(64.0, abs=0.1)
+    assert by_name["B"].fill_rate_pct == pytest.approx(64.0, abs=0.1)
+
+    res = _des(graph_combo(asm_ct=90), 500.0, products)
+    assert abs(res.customer_daily_shipments - 320.0) / 320.0 <= 0.05
+    sim_by_name = {m.product_name: m for m in res.product_metrics}
+    assert sim_by_name["A"].final_delivery_rate_pct == pytest.approx(64.0, abs=3.0)
+    assert sim_by_name["B"].final_delivery_rate_pct == pytest.approx(64.0, abs=3.0)
 
 
 def test_deliverable_is_deterministic():

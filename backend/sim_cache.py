@@ -16,8 +16,9 @@ from sqlalchemy.orm import Session
 from backend.models import SimulationRun
 from backend.schemas import ProductOut, SimulationConfigIn, VsmGraph
 
-# 仿真语义版本：引擎口径发生变更（如 P0-1/P0-2 修复、P1-4 交付达成率口径修正、P2 欠交生命周期）时递增，使旧缓存自动失效。
-SIM_ENGINE_VERSION = "p2-backorder"
+# 仿真语义版本：引擎口径发生变更（如 P0-1/P0-2 修复、P1-4 交付达成率口径修正、P2 欠交生命周期、
+# 装配合流改为按品种齐料）时递增，使旧缓存自动失效。
+SIM_ENGINE_VERSION = "p2-backorder-asm-by-product"
 
 
 def build_sim_fingerprint(
