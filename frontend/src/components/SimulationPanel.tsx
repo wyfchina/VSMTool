@@ -235,7 +235,12 @@ export function SimulationPanel() {
 
   // 图 3：每日末欠交与当日缺货（仅欠交模型结果有数据）
   useEffect(() => {
-    if (!backlogChartRef.current) return;
+    if (!backlogChartRef.current) {
+      // 旧口径结果不渲染曲线区：释放上一条记录留下的图表实例
+      backlogChartInst.current?.dispose();
+      backlogChartInst.current = null;
+      return;
+    }
     if (backlogChartInst.current && backlogChartInst.current.getDom() !== backlogChartRef.current) {
       backlogChartInst.current.dispose();
       backlogChartInst.current = null;
@@ -756,16 +761,20 @@ export function SimulationPanel() {
                 </table>
               </div>
             )}
-            <div style={{ marginTop: 10 }}>
-              <div className="card-header">
-                <h3>每日末欠交与当日缺货</h3>
-                <span className="card-sub">均值聚合自 {res.replications} 次随机实验</span>
+            {!isLegacyBackorderMode(res.backorder_mode) && (
+              <div style={{ marginTop: 10 }}>
+                <div className="card-header">
+                  <h3>每日末欠交与当日缺货</h3>
+                  <span className="card-sub">均值聚合自 {res.replications} 次随机实验</span>
+                </div>
+                <div ref={backlogChartRef} className="chart-box" />
               </div>
-              <div ref={backlogChartRef} className="chart-box" />
-            </div>
-            <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
-              {BACKORDER_NOTE}
-            </p>
+            )}
+            {res.backorder_mode === 'backorder' && (
+              <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+                {BACKORDER_NOTE}
+              </p>
+            )}
           </div>
 
           {/* 两大可视化图表 */}
