@@ -5,6 +5,7 @@ import { useVsmStore } from '../store/useVsmStore';
 import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
 import {
   BASIS_INCOMPARABLE_NOTE,
+  BASIS_UNAVAILABLE_NOTE,
   DELIVERABLE_LABEL,
   capacityBasisHint,
   capacityBasisLabel,
@@ -33,11 +34,15 @@ export function ComparePanel() {
   const loadSimComparison = useVsmStore((s) => s.loadSimComparison);
   const selectAlternative = useVsmStore((s) => s.selectAlternative);
 
-  // 静态对比：各方案主指标口径不一致（含旧口径结果）时提示不可比
+  // 静态对比：各方案主指标口径不一致时提示不可比
+  // 静态对比始终实时重算，实际只会出现「按需求结构」与「不可用」两种口径；
+  // 只有接口返回旧口径或缺失口径时才沿用旧口径文案
+  const capacityBases = compareData ? compareData.items.map((i) => i.kpis.capacity_basis ?? 'unknown') : [];
   const capacityBasisMismatch =
-    mode === 'static' &&
-    !!compareData &&
-    new Set(compareData.items.map((i) => i.kpis.capacity_basis ?? 'unknown')).size > 1;
+    mode === 'static' && !!compareData && new Set(capacityBases).size > 1;
+  const capacityBasisNote = capacityBases.some(isLegacyCapacityBasis)
+    ? BASIS_INCOMPARABLE_NOTE
+    : BASIS_UNAVAILABLE_NOTE;
 
   // 仿真对比：各方案欠交口径不一致（含旧口径结果或关闭了欠交补交）时提示不可比
   const backorderMismatch =
@@ -284,7 +289,7 @@ export function ComparePanel() {
         <div className="card-block">
           {capacityBasisMismatch && (
             <div className="deviation-banner is-warning" style={{ marginBottom: 10 }}>
-              <span>{BASIS_INCOMPARABLE_NOTE}</span>
+              <span>{capacityBasisNote}</span>
             </div>
           )}
           <div className="table-scroll">
@@ -347,22 +352,34 @@ export function ComparePanel() {
                         {item.kpis.bottleneck_label ?? '-'} ({item.kpis.bottleneck_effective_ct_sec}s)
                       </td>
                       <td>
-                        {item.kpis.theoretical_daily_capacity} 件/天
-                        {capacityBasisLabel(item.kpis.capacity_basis) && (
+                        {item.kpis.capacity_basis === 'unavailable' ? (
+                          // 不可用时不显示数值与差值，避免被读成「0 件/天、比基线少多少」
                           <span
-                            className={`vsm-badge ${
-                              isLegacyCapacityBasis(item.kpis.capacity_basis) ? 'badge-warn' : 'badge-muted'
-                            }`}
+                            className="vsm-badge badge-muted"
                             title={capacityBasisHint(item.kpis.capacity_basis)}
                           >
-                            {capacityBasisLabel(item.kpis.capacity_basis)}
+                            不可用
                           </span>
-                        )}
-                        {!isBase && item.delta_capacity_per_day !== 0 && (
-                          <span className="delta-sub">
-                            ({item.delta_capacity_per_day > 0 ? '+' : ''}
-                            {item.delta_capacity_per_day})
-                          </span>
+                        ) : (
+                          <>
+                            {item.kpis.theoretical_daily_capacity} 件/天
+                            {capacityBasisLabel(item.kpis.capacity_basis) && (
+                              <span
+                                className={`vsm-badge ${
+                                  isLegacyCapacityBasis(item.kpis.capacity_basis) ? 'badge-warn' : 'badge-muted'
+                                }`}
+                                title={capacityBasisHint(item.kpis.capacity_basis)}
+                              >
+                                {capacityBasisLabel(item.kpis.capacity_basis)}
+                              </span>
+                            )}
+                            {!isBase && item.delta_capacity_per_day !== 0 && (
+                              <span className="delta-sub">
+                                ({item.delta_capacity_per_day > 0 ? '+' : ''}
+                                {item.delta_capacity_per_day})
+                              </span>
+                            )}
+                          </>
                         )}
                       </td>
                       <td>{item.kpis.total_operators} 人</td>
