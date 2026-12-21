@@ -743,10 +743,10 @@ export function ResiliencePanel() {
                     </small>
                   </div>
                   <div className="res-kpi-card">
-                    <span>欠交峰值 / 期末（受扰）</span>
+                    <span>欠交峰值 / 期末（受扰，件）</span>
                     <strong className={(activeRes.disrupted_backorder_peak_units ?? 0) > 0 ? 'is-warn' : ''}>
                       {fmtBackorder(activeRes.disrupted_backorder_peak_units)} /{' '}
-                      {fmtBackorder(activeRes.disrupted_backorder_end_units)} 件
+                      {fmtBackorder(activeRes.disrupted_backorder_end_units)}
                     </strong>
                     <small>
                       清零天数：
