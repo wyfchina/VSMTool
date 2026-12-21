@@ -249,10 +249,15 @@ def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
 
     P1-4 口径修复之前生成的结果没有 ``on_time_delivery_basis`` 字段，模型校验会默认填成
     ``fill_rate``；这里显式标记为 ``legacy``，避免前端把旧口径结果标注成新口径。
+    P0-5 之前的结果没有 ``static_capacity_basis`` 字段（校验默认填 ``network_max_flow``），
+    同样标记为 ``legacy``，避免与「可交付量」口径的结果并列比较。
     """
     res = SimulationResultOut.model_validate(raw)
-    if isinstance(raw, dict) and "on_time_delivery_basis" not in raw:
-        res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+    if isinstance(raw, dict):
+        if "on_time_delivery_basis" not in raw:
+            res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+        if "static_capacity_basis" not in raw:
+            res = res.model_copy(update={"static_capacity_basis": "legacy"})
     return res
 
 

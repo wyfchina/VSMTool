@@ -2372,7 +2372,7 @@ def run_discrete_simulation(
     des_deviations = _detect_des_formula_deviations(
         agg_procs=agg_procs,
         avg_tp=avg_tp,
-        static_daily_cap=static_kpis.theoretical_daily_capacity,
+        static_daily_cap=static_kpis.unconstrained_daily_capacity,
         avg_lt=avg_lt,
         p95_lt=p95_lt,
         static_lt=static_kpis.total_lead_time_days,
@@ -2457,7 +2457,7 @@ def _detect_des_formula_deviations(
                 code="des_severe_blocking",
                 severity="high" if worst_b.blocked_pct >= 25.0 else "warning",
                 title="DES 实测存在严重下游阻塞传播",
-                estimated_bias_range=f"仿真日均产出 ({avg_tp:.0f} 件) 较静态理论产能 ({static_daily_cap:.0f} 件) 折损约 {cap_gap_pct:.1f}%",
+                estimated_bias_range=f"仿真日均产出 ({avg_tp:.0f} 件) 较设备理论总产能 ({static_daily_cap:.0f} 件) 折损约 {cap_gap_pct:.1f}%",
                 trigger_reason=f"工序「{worst_b.label}」实测阻塞占比达 {worst_b.blocked_pct:.1f}%",
                 recommendation="优先扩大下游受阻缓冲容量，或提升下游慢速工位能力以打通流阻。",
             )

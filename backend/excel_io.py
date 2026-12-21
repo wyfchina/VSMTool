@@ -158,11 +158,27 @@ def export_alternative_to_xlsx(alt_name: str, graph: VsmGraph, kpis: VsmKpiOut) 
         ("总操作人数", kpis.total_operators, "人"),
         ("瓶颈工序", kpis.bottleneck_label or "-", "-"),
         ("瓶颈有效周期", kpis.bottleneck_effective_ct_sec, "秒/件"),
-        ("理论最大日产能", kpis.theoretical_daily_capacity, "件/天"),
+        ("可交付量（按当前需求结构）", kpis.theoretical_daily_capacity, "件/天"),
+        ("需求满足率", kpis.takt_attainment_pct, "%"),
+        ("设备理论总产能（诊断，不限品种）", kpis.unconstrained_daily_capacity, "件/天"),
         ("线平衡率", kpis.line_balance_efficiency_pct, "%"),
     ]
     for row in summary_rows:
         ws_kpi.append(list(row))
+    if kpis.product_capacity:
+        ws_kpi.append([])
+        ws_kpi.append(["品种", "日需求(件/天)", "可交付量(件/天)", "满足率(%)", "缺口(件/天)", "瓶颈节点"])
+        for p in kpis.product_capacity:
+            ws_kpi.append(
+                [
+                    p.product_name,
+                    p.daily_demand,
+                    p.attainable,
+                    p.fill_rate_pct,
+                    p.gap,
+                    "、".join(p.binding_labels) or (p.note or "-"),
+                ]
+            )
     _style_sheet(ws_kpi)
 
     # Sheet 2: 工序参数

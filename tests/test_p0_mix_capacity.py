@@ -1,17 +1,12 @@
-"""P0-4 回归：混线（多品种专用支路）下的静态系统产能口径。
+"""多品种 / 专用支路 / 合流 / lead_process 场景下的静态主指标回归。
 
-修复前的问题：
-- `_compute_split_network_capacity()` 只看节点产能与物料边，不看品种路径与需求比例，
-  专用支路的闲置产能会被计入系统产能（多产品分支模板 900/50/50：静态 1080，DES 实测约 580）；
-- `lead_process` 节点不进静态 `process_metrics`，在最大流网络中被当成无限容量。
+P0-5 起主指标统一为「按当前需求结构的可交付量」（`capacity_basis = demand_constrained`）：
+- 计入品种路径（显式承接声明）、合流 BOM 配比与共享节点争用，封顶于各品种日需求；
+- 产能不足时按瓶颈分组同比例削减（注水 / 最大最小公平）；
+- `unconstrained_daily_capacity` 为不限品种的设备理论总产能，仅作诊断参考；
+- 旧口径 `network_max_flow` / `mix_constrained` / `min_fallback` 仅保留在历史结果中。
 
-修复后的口径：
-- 无品种路径约束时保持原网络最大流（`capacity_basis = network_max_flow`）；
-- 存在专用支路（某节点显式只承接部分品种）时改用按品种路径 + 共享节点容量 + 需求上限的
-  最大可交付量（`capacity_basis = mix_constrained`），并给出分品种可达量与缺口；
-- `unconstrained_daily_capacity` 保留不限品种的设备理论总产能，仅供设备潜力参考；
-- BOM/合流或退化拓扑仍回退各工序最小值（`min_fallback`）；
-- `lead_process` 按 leadTime×并发折算后纳入静态网络（与 DES 口径一致）。
+对照基准：DES 的客户实发量（`customer_daily_shipments`），而非不受需求封顶的工序产出。
 """
 
 from __future__ import annotations
@@ -79,13 +74,13 @@ def _warning_codes(kpi) -> set[str]:
     return {w.code for w in kpi.warnings}
 
 
-def test_mix_constrained_capacity_matches_des_on_branch_template():
-    """900/50/50：静态约束口径 580（对照 DES 约 581），不限品种 1080。"""
+def test_branch_template_deliverable_matches_des():
+    """900/50/50：可交付量 580（对照 DES 实发量），设备理论总产能 1080 仅作诊断。"""
     graph = VsmGraph.model_validate(build_multiproduct_branch_graph())
     products = _mp_products(900.0, 50.0, 50.0)
     kpi = calculate_vsm_kpis(graph, 1000.0, AVAIL, products=products)
 
-    assert kpi.capacity_basis == "mix_constrained"
+    assert kpi.capacity_basis == "demand_constrained"
     assert kpi.theoretical_daily_capacity == pytest.approx(580.0, rel=1e-3)
     assert kpi.unconstrained_daily_capacity == pytest.approx(1080.0, rel=1e-3)
     assert kpi.takt_attainment_pct == pytest.approx(58.0, abs=0.5)
@@ -95,13 +90,15 @@ def test_mix_constrained_capacity_matches_des_on_branch_template():
     assert by_name["Raw_A"].daily_demand == pytest.approx(900.0)
     assert by_name["Raw_A"].attainable == pytest.approx(480.0)
     assert by_name["Raw_A"].gap == pytest.approx(420.0)
+    assert by_name["Raw_A"].fill_rate_pct == pytest.approx(53.33, abs=0.1)
     assert by_name["Raw_A"].restricted is True
+    assert by_name["Raw_A"].binding_labels
     assert by_name["Raw_B"].attainable == pytest.approx(50.0)
     assert by_name["Raw_C"].attainable == pytest.approx(50.0)
     assert by_name["Raw_B"].gap == pytest.approx(0.0)
 
     codes = _warning_codes(kpi)
-    assert "mix_constrained_capacity" in codes
+    assert "demand_constrained_capacity" in codes
     assert "mix_capacity_shortfall" in codes
 
     res = run_discrete_simulation(
@@ -119,28 +116,28 @@ def test_mix_constrained_capacity_matches_des_on_branch_template():
         ),
         products=products,
     )
-    assert res.static_capacity_basis == "mix_constrained"
+    assert res.static_capacity_basis == "demand_constrained"
     assert res.static_daily_capacity == pytest.approx(580.0, rel=1e-3)
     assert res.static_unconstrained_daily_capacity == pytest.approx(1080.0, rel=1e-3)
-    # 约束口径与 DES 实测的差距应在 5% 以内（修复前静态 1080 相对 DES 高估约 86%）
-    assert abs(res.avg_daily_throughput - kpi.theoretical_daily_capacity) / kpi.theoretical_daily_capacity <= 0.05
+    # 可交付量与 DES 客户实发量的差距应在 5% 以内（修复前静态 1080 相对 DES 高估约 86%）
+    assert abs(res.customer_daily_shipments - kpi.theoretical_daily_capacity) / kpi.theoretical_daily_capacity <= 0.05
 
 
-def test_mix_constrained_without_shortfall_when_capacity_sufficient():
+def test_branch_template_without_shortfall_when_capacity_sufficient():
     """模板默认 400/300/300：各品种需求均可满足，无缺口告警。"""
     graph = VsmGraph.model_validate(build_multiproduct_branch_graph())
     kpi = calculate_vsm_kpis(graph, 1000.0, AVAIL, products=_mp_products(400.0, 300.0, 300.0))
 
-    assert kpi.capacity_basis == "mix_constrained"
+    assert kpi.capacity_basis == "demand_constrained"
     assert kpi.theoretical_daily_capacity == pytest.approx(1000.0, rel=1e-3)
     assert kpi.unconstrained_daily_capacity == pytest.approx(1080.0, rel=1e-3)
     assert all(p.gap == pytest.approx(0.0) for p in kpi.product_capacity)
     assert "mix_capacity_shortfall" not in _warning_codes(kpi)
-    assert "mix_constrained_capacity" in _warning_codes(kpi)
+    assert "demand_constrained_capacity" in _warning_codes(kpi)
 
 
-def test_single_product_keeps_network_max_flow():
-    """单品种串行线：口径与数值保持不变（黄金案例 A 口径）。"""
+def test_single_product_capped_by_demand():
+    """单品种串行线：可交付量封顶于需求 240，设备理论总产能 480 仅作诊断。"""
     graph = VsmGraph.model_validate(
         {
             "nodes": [_sup(), _proc("p1", 60.0), _cust(demand=240.0)],
@@ -148,15 +145,16 @@ def test_single_product_keeps_network_max_flow():
         }
     )
     kpi = calculate_vsm_kpis(graph, 240.0, AVAIL)
-    assert kpi.capacity_basis == "network_max_flow"
-    assert kpi.theoretical_daily_capacity == pytest.approx(480.0)
+    assert kpi.capacity_basis == "demand_constrained"
+    assert kpi.theoretical_daily_capacity == pytest.approx(240.0)
     assert kpi.unconstrained_daily_capacity == pytest.approx(480.0)
-    assert kpi.product_capacity == []
-    assert "mix_constrained_capacity" not in _warning_codes(kpi)
+    assert len(kpi.product_capacity) == 1
+    assert kpi.product_capacity[0].attainable == pytest.approx(240.0)
+    assert "mix_capacity_shortfall" not in _warning_codes(kpi)
 
 
-def test_multi_product_without_path_restrictions_keeps_network_max_flow():
-    """多品种但无专用支路（节点未声明品种子集）：仍取设备网络最大流。"""
+def test_multi_product_without_path_restrictions_capped_by_demand():
+    """多品种但无专用支路（节点未声明品种子集）：可交付量等于需求合计 400。"""
     graph = VsmGraph.model_validate(
         {
             "nodes": [_sup(), _proc("p1", 60.0), _cust(demand=400.0)],
@@ -168,14 +166,14 @@ def test_multi_product_without_path_restrictions_keeps_network_max_flow():
         ProductOut(id="p-b", project_id="x", name="B", sku_code="B", daily_demand=200.0, mix_ratio=0.5),
     ]
     kpi = calculate_vsm_kpis(graph, 400.0, AVAIL, products=products)
-    assert kpi.capacity_basis == "network_max_flow"
-    assert kpi.theoretical_daily_capacity == pytest.approx(480.0)
+    assert kpi.capacity_basis == "demand_constrained"
+    assert kpi.theoretical_daily_capacity == pytest.approx(400.0)
     assert kpi.unconstrained_daily_capacity == pytest.approx(480.0)
-    assert kpi.product_capacity == []
+    assert {p.product_name: p.attainable for p in kpi.product_capacity} == {"A": 200.0, "B": 200.0}
 
 
-def test_bom_merge_keeps_min_fallback():
-    """含装配合流：仍回退各工序最小值，不做混线约束。"""
+def test_bom_merge_deliverable_capped_by_demand():
+    """含装配合流（默认 2:1）：可交付量封顶于需求 200，诊断值取各工序 BOM 折算产能最小值。"""
     graph = VsmGraph.model_validate(
         {
             "nodes": [
@@ -210,15 +208,16 @@ def test_bom_merge_keeps_min_fallback():
         }
     )
     kpi = calculate_vsm_kpis(graph, 200.0, AVAIL)
-    assert kpi.capacity_basis == "min_fallback"
+    assert kpi.capacity_basis == "demand_constrained"
+    assert kpi.theoretical_daily_capacity == pytest.approx(200.0, rel=1e-3)
     expected = min(m.daily_capacity for m in kpi.process_metrics)
-    assert kpi.theoretical_daily_capacity == pytest.approx(expected, rel=1e-6)
     assert kpi.unconstrained_daily_capacity == pytest.approx(expected, rel=1e-6)
-    assert kpi.product_capacity == []
+    assert len(kpi.product_capacity) == 1
+    assert kpi.product_capacity[0].attainable == pytest.approx(200.0)
 
 
 def test_shared_bottleneck_contention_never_overestimates():
-    """两品种共用瓶颈：约束口径总量受共享产能限制，且不超过不限品种口径。"""
+    """两品种共用瓶颈：可交付量受共享产能限制，且不超过设备理论总产能。"""
     graph = VsmGraph.model_validate(
         {
             "nodes": [
@@ -250,17 +249,18 @@ def test_shared_bottleneck_contention_never_overestimates():
     ]
     kpi = calculate_vsm_kpis(graph, 400.0, AVAIL, products=products)
 
-    assert kpi.capacity_basis == "mix_constrained"
+    assert kpi.capacity_basis == "demand_constrained"
     assert kpi.unconstrained_daily_capacity == pytest.approx(300.0, rel=1e-3)
     assert kpi.theoretical_daily_capacity == pytest.approx(300.0, rel=1e-3)
     assert kpi.theoretical_daily_capacity <= kpi.unconstrained_daily_capacity + 1e-6
     total = sum(p.attainable for p in kpi.product_capacity)
     assert total == pytest.approx(300.0, rel=1e-3)
     assert all(p.attainable <= p.daily_demand + 1e-6 for p in kpi.product_capacity)
+    assert all(p.fill_rate_pct == pytest.approx(75.0, abs=0.1) for p in kpi.product_capacity)
 
 
-def test_lead_process_capacity_constrains_static_network():
-    """lead_process 瓶颈纳入静态网络（修复前被当成无限容量）。"""
+def test_lead_process_capacity_constrains_deliverable():
+    """lead_process 瓶颈纳入可交付量计算（28800s / 600s × 1 = 48 件/天）。"""
     graph = VsmGraph.model_validate(
         {
             "nodes": [
@@ -278,13 +278,15 @@ def test_lead_process_capacity_constrains_static_network():
         }
     )
     kpi = calculate_vsm_kpis(graph, 100.0, AVAIL)
-    assert kpi.capacity_basis == "network_max_flow"
-    # 28800s / 600s × 1 = 48 件/天；工序 p1 产能 1000 件/天不构成约束
+    assert kpi.capacity_basis == "demand_constrained"
+    # 工序 p1 产能 1000 件/天不构成约束
     assert kpi.theoretical_daily_capacity == pytest.approx(48.0, rel=1e-3)
     assert kpi.unconstrained_daily_capacity == pytest.approx(48.0, rel=1e-3)
+    assert kpi.product_capacity[0].fill_rate_pct == pytest.approx(48.0, abs=0.1)
+    assert kpi.product_capacity[0].binding_labels == ["隧道炉"]
 
 
-def test_mix_capacity_is_deterministic():
+def test_deliverable_is_deterministic():
     graph = VsmGraph.model_validate(build_multiproduct_branch_graph())
     products = _mp_products(900.0, 50.0, 50.0)
     first = calculate_vsm_kpis(graph, 1000.0, AVAIL, products=products)

@@ -957,7 +957,7 @@ def tool_query_simulation_summary(args: QuerySimulationSummaryIn) -> dict[str, A
             "metric_definitions": {
                 "scrap_units_vs_rework_units": "scrap_units 为报废不可恢复件数；rework_units 为返工回流件数",
                 "working_pct_vs_foreign_working_pct": "working_pct 含外部共享订单在内；本线加工为 internal_working_pct",
-                "capacity_vs_throughput": "static_daily_capacity 为静态理论产能；avg_daily_throughput 为仿真产出；customer_daily_shipments 为客户实发量",
+                "capacity_vs_throughput": "static_daily_capacity 为按当前需求结构的可交付量（静态口径，封顶于需求）；avg_daily_throughput 为仿真工序产出（不受需求封顶）；customer_daily_shipments 为客户实发量",
             },
             "sorted_by": args.sort_processes_by,
             "process_loss_ranking": proc_ranking,

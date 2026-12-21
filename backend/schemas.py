@@ -262,13 +262,34 @@ class ValidationWarningOut(BaseModel):
 
 
 class ProductCapacityOut(BaseModel):
-    """混线约束下各品种的静态可达量与缺口（件/天）。"""
+    """按当前需求结构下各品种的可交付量、满足率与缺口（件/天）。"""
 
     product_name: str
     daily_demand: float
     attainable: float
     gap: float
     restricted: bool = False
+    # 需求满足率（%）：可交付量 / 日需求
+    fill_rate_pct: float = 100.0
+    # 卡住该品种的瓶颈节点标签（按瓶颈分组同比例削减时给出）
+    binding_labels: list[str] = Field(default_factory=list)
+    # 补充说明（如"无可行路径"）
+    note: str = ""
+
+
+class CapacityConstraintOut(BaseModel):
+    """可交付量计算中的瓶颈约束：某节点产能把一组品种压到了同一满足率。"""
+
+    node_id: str
+    label: str
+    node_type: str
+    # 节点自身单位的日产能与满载需求下需要承担的日流量
+    capacity_per_day: float
+    required_per_day: float
+    utilization_pct: float
+    # 被该约束同时卡住的品种，以及它们被压到的满足率（%）
+    products: list[str] = Field(default_factory=list)
+    fill_rate_pct: float = 100.0
 
 
 class TimelineSegmentOut(BaseModel):
@@ -338,11 +359,14 @@ class VsmKpiOut(BaseModel):
     line_balance_efficiency_pct: float
     theoretical_daily_capacity: float
     takt_attainment_pct: float
-    # 系统日产能口径：network_max_flow（无品种路径约束）/ mix_constrained（按品种路径+需求上限约束）/ min_fallback（BOM/合流或退化）/ unavailable
+    # 主指标口径：demand_constrained（按当前需求结构的可交付量，P0-5 起为默认口径）/
+    # network_max_flow、mix_constrained、min_fallback（旧结果遗留口径）/ unavailable
     capacity_basis: str = "network_max_flow"
-    # 不限品种的设备理论总产能（件/天），仅供设备潜力参考，不用于混线决策
+    # 不限品种的设备理论总产能（件/天），仅供诊断参考，不用于交付决策
     unconstrained_daily_capacity: float = 0.0
     product_capacity: list[ProductCapacityOut] = Field(default_factory=list)
+    # 可交付量计算中的瓶颈约束（节点 × 被卡住的品种）
+    bottleneck_constraints: list[CapacityConstraintOut] = Field(default_factory=list)
     static_flow_grade: float = 0.0
     measurement_range_label: str | None = None
     process_metrics: list[ProcessMetricOut]

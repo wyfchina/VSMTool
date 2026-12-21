@@ -1,10 +1,10 @@
 """黄金案例回归测试：锁定 VSMTool 静态 KPI 与 DES 的正确计算口径。
 
-对应文档：C:\\AI\\GPT\\VSMTool\\VSMTool-业务黄金案例-2026-12-20.md
+对应文档：C:\\AI\\GPT\\VSMTool\\docs\\VSMTool-业务黄金案例-2026-12-20.md
 
-- 用例 A：单线基准，期望与当前实现一致（应通过）。
-- 用例 B：并行分流，静态系统产能应取网络最大流（应通过）。
-- 用例 C：BOM 2:1 合流，静态倍率按支路施加、DES 按 BOM 消耗（应通过）。
+- 用例 A：单线基准，主指标为按当前需求结构的可交付量（封顶于需求）。
+- 用例 B：并行分流，可交付量与设备理论总产能同为 960。
+- 用例 C：BOM 2:1 合流，静态倍率按支路施加、DES 按 BOM 消耗。
 """
 import pytest
 
@@ -100,7 +100,10 @@ def test_case_a_baseline():
     assert k.total_nva_sec == pytest.approx(28800.0)
     assert k.total_lead_time_sec == pytest.approx(28920.0)
     assert k.va_ratio_pct == pytest.approx(0.415, abs=0.01)
-    assert k.theoretical_daily_capacity == pytest.approx(480.0)
+    # 主指标：按当前需求结构的可交付量（封顶于需求 240）；设备理论总产能 480 仅作诊断
+    assert k.capacity_basis == "demand_constrained"
+    assert k.theoretical_daily_capacity == pytest.approx(240.0)
+    assert k.unconstrained_daily_capacity == pytest.approx(480.0)
     by_label = {p.label: p for p in k.process_metrics}
     assert by_label["P1"].load_ratio_pct == pytest.approx(50.0)
     assert by_label["P2"].load_ratio_pct == pytest.approx(50.0)
@@ -108,8 +111,10 @@ def test_case_a_baseline():
 
 def test_case_b_parallel_system_capacity():
     k = static(graph_b(), 960)
-    # 正确口径：min(P0=960, B1+B2=960, P3=960) = 960 件/天
+    # 设备理论总产能 min(P0=960, B1+B2=960, P3=960) = 960 件/天；需求 960 可全额满足
+    assert k.capacity_basis == "demand_constrained"
     assert k.theoretical_daily_capacity == pytest.approx(960.0)
+    assert k.unconstrained_daily_capacity == pytest.approx(960.0)
     by_label = {p.label: p for p in k.process_metrics}
     # 每条支路各承担一半需求 480 件/天，负荷应为 100%
     assert by_label["B1"].load_ratio_pct == pytest.approx(100.0, abs=0.5)
@@ -124,7 +129,11 @@ def test_case_c_bom_merge_semantics():
     assert by_label["阀体"].bom_multiplier == pytest.approx(1.0)
     assert by_label["壳体"].load_ratio_pct == pytest.approx(83.33, abs=0.5)
     assert by_label["阀体"].load_ratio_pct == pytest.approx(41.67, abs=0.5)
-    assert k.theoretical_daily_capacity == pytest.approx(240.0)
-    # DES 应按 2:1 消耗壳体，产出受壳体约束为 240 件/天
+    # 主指标封顶于需求 200；设备理论总产能 240（BOM 折算后各工序最小值）仅作诊断
+    assert k.capacity_basis == "demand_constrained"
+    assert k.theoretical_daily_capacity == pytest.approx(200.0)
+    assert k.unconstrained_daily_capacity == pytest.approx(240.0)
+    # DES 应按 2:1 消耗壳体，工序产出受壳体约束为 240 件/天，客户实发量贴合需求 200
     r = des(graph_c(), 200)
     assert r.avg_daily_throughput == pytest.approx(240.0, abs=5.0)
+    assert r.customer_daily_shipments == pytest.approx(200.0, abs=10.0)
