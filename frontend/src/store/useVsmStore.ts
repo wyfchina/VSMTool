@@ -1427,6 +1427,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
             mttr_min: 20,
             enable_breakdowns: true,
             enable_rework: false,
+            enable_backorder: true,
           },
         });
         set({ simCompareData: res });

@@ -12,6 +12,14 @@ import {
 } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import type { DisruptionType, ResilienceRequest } from '../types/vsm';
+import {
+  BACKORDER_RESILIENCE_NOTE,
+  BACKORDER_TOGGLE_HINT,
+  backorderModeHint,
+  backorderModeLabel,
+  fmtBackorder,
+  isLegacyBackorderMode,
+} from '../utils/backorderBasis';
 import { InputSnapshotBar } from './InputSnapshotBar';
 
 const DISRUPTION_TYPE_LABELS: Record<DisruptionType, string> = {
@@ -26,6 +34,8 @@ export function ResiliencePanel() {
   const chartInst = useRef<echarts.ECharts | null>(null);
   const compareChartRef = useRef<HTMLDivElement>(null);
   const compareChartInst = useRef<echarts.ECharts | null>(null);
+  const backlogChartRef = useRef<HTMLDivElement>(null);
+  const backlogChartInst = useRef<echarts.ECharts | null>(null);
 
   const projects = useVsmStore((s) => s.projects);
   const currentProjectId = useVsmStore((s) => s.currentProjectId);
@@ -65,6 +75,7 @@ export function ResiliencePanel() {
   const [warmupDays, setWarmupDays] = useState(3);
   const [replications, setReplications] = useState(5);
   const [shiftCalendarId, setShiftCalendarId] = useState<string>('');
+  const [enableBackorder, setEnableBackorder] = useState(true);
 
   useEffect(() => {
     if (activeAlternativeId) {
@@ -130,6 +141,7 @@ export function ResiliencePanel() {
       replications,
       base_seed: 42,
       shift_calendar_id: shiftCalendarId || null,
+      enable_backorder: enableBackorder,
     };
     await runResilience(payload);
   };
@@ -150,6 +162,7 @@ export function ResiliencePanel() {
       replications: Math.min(3, replications),
       base_seed: 42,
       shift_calendar_id: shiftCalendarId || null,
+      enable_backorder: enableBackorder,
     });
   };
 
@@ -249,6 +262,66 @@ export function ResiliencePanel() {
     };
   }, [activeRes, activeSpec, startDay, durationDays]);
 
+  // 欠交恢复轨迹：基线 vs 扰动的每日末欠交（仅欠交模型结果有数据）
+  useEffect(() => {
+    if (!backlogChartRef.current) return;
+    if (backlogChartInst.current && backlogChartInst.current.getDom() !== backlogChartRef.current) {
+      backlogChartInst.current.dispose();
+      backlogChartInst.current = null;
+    }
+    if (!backlogChartInst.current) {
+      backlogChartInst.current = echarts.init(backlogChartRef.current);
+    }
+    const chart = backlogChartInst.current;
+    const series = activeRes?.recovery_series ?? [];
+    const hasBackorder = series.some(
+      (d) =>
+        typeof d.disrupted_backorder_units === 'number' ||
+        typeof d.baseline_backorder_units === 'number',
+    );
+    if (!activeRes || series.length === 0 || !hasBackorder) {
+      chart.clear();
+      return;
+    }
+
+    const days = series.map((d) => `第${d.day}天`);
+    chart.setOption(
+      {
+        tooltip: { trigger: 'axis' },
+        legend: { top: 4, data: ['基线每日末欠交', '扰动每日末欠交'] },
+        grid: { left: 56, right: 24, top: 44, bottom: 32 },
+        xAxis: { type: 'category', data: days },
+        yAxis: { type: 'value', name: '件' },
+        series: [
+          {
+            name: '基线每日末欠交',
+            type: 'line',
+            data: series.map((d) => d.baseline_backorder_units ?? 0),
+            smooth: 0.15,
+            lineStyle: { type: 'dashed', width: 2, color: '#64748b' },
+            itemStyle: { color: '#64748b' },
+            symbol: 'none',
+          },
+          {
+            name: '扰动每日末欠交',
+            type: 'line',
+            data: series.map((d) => d.disrupted_backorder_units ?? 0),
+            smooth: 0.15,
+            lineStyle: { width: 2.5, color: '#dc2626' },
+            itemStyle: { color: '#dc2626' },
+            areaStyle: { color: 'rgba(220, 38, 38, 0.08)' },
+            symbol: 'none',
+          },
+        ],
+      },
+      true,
+    );
+
+    const handleResize = () => chart.resize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [activeRes]);
+
   useEffect(() => {
     if (!compareChartRef.current) return;
     if (!compareChartInst.current) {
@@ -307,6 +380,8 @@ export function ResiliencePanel() {
       chartInst.current = null;
       compareChartInst.current?.dispose();
       compareChartInst.current = null;
+      backlogChartInst.current?.dispose();
+      backlogChartInst.current = null;
     };
   }, []);
 
@@ -487,6 +562,21 @@ export function ResiliencePanel() {
                 </select>
               </label>
             </div>
+
+            <div
+              style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+              title={BACKORDER_TOGGLE_HINT}
+            >
+              <input
+                type="checkbox"
+                id="res-enable-backorder"
+                checked={enableBackorder}
+                onChange={(e) => setEnableBackorder(e.target.checked)}
+              />
+              <label htmlFor="res-enable-backorder" style={{ fontSize: 12 }}>
+                欠交补交（缺货入队，到货优先补交）
+              </label>
+            </div>
           </div>
 
           <button
@@ -583,6 +673,17 @@ export function ResiliencePanel() {
                       {(activeRes.disruption_clipped_days ?? 0) > 0 &&
                         ` · 扰动窗口超出仿真期末，已截断 ${activeRes.disruption_clipped_days} 天`}
                     </span>
+                    {backorderModeLabel(activeRes.backorder_mode) && (
+                      <span
+                        className={`vsm-badge ${
+                          isLegacyBackorderMode(activeRes.backorder_mode) ? 'badge-warn' : 'badge-muted'
+                        }`}
+                        title={backorderModeHint(activeRes.backorder_mode)}
+                        style={{ marginLeft: 8 }}
+                      >
+                        {backorderModeLabel(activeRes.backorder_mode)}
+                      </span>
+                    )}
                   </div>
                   <span className={`risk-badge ${riskBadgeClass}`}>
                     {activeRes.risk_level === '低风险' ? (
@@ -621,13 +722,39 @@ export function ResiliencePanel() {
                     </small>
                   </div>
                   <div className="res-kpi-card">
-                    <span>服务水平变化</span>
+                    <span>按期满足率变化（受扰）</span>
                     <strong className={activeRes.service_level_drop_pct > 15 ? 'is-bad' : ''}>
                       {activeRes.disrupted_service_level_pct.toFixed(1)}%
                     </strong>
                     <small>
                       基线 {activeRes.baseline_service_level_pct.toFixed(1)}% (降幅{' '}
                       {activeRes.service_level_drop_pct.toFixed(1)}%)
+                    </small>
+                  </div>
+                  <div className="res-kpi-card">
+                    <span>最终交付率（受扰）</span>
+                    <strong
+                      className={(activeRes.disrupted_final_delivery_rate_pct ?? 100) < 95 ? 'is-bad' : ''}
+                    >
+                      {fmtBackorder(activeRes.disrupted_final_delivery_rate_pct, 1, '%')}
+                    </strong>
+                    <small>
+                      基线 {fmtBackorder(activeRes.baseline_final_delivery_rate_pct, 1, '%')} · 按期＋补交
+                    </small>
+                  </div>
+                  <div className="res-kpi-card">
+                    <span>欠交峰值 / 期末（受扰）</span>
+                    <strong className={(activeRes.disrupted_backorder_peak_units ?? 0) > 0 ? 'is-warn' : ''}>
+                      {fmtBackorder(activeRes.disrupted_backorder_peak_units)} /{' '}
+                      {fmtBackorder(activeRes.disrupted_backorder_end_units)} 件
+                    </strong>
+                    <small>
+                      清零天数：
+                      {typeof activeRes.backorder_clear_day === 'number'
+                        ? `${activeRes.backorder_clear_day.toFixed(1)} 天`
+                        : isLegacyBackorderMode(activeRes.backorder_mode)
+                          ? '—'
+                          : '未清零'}
                     </small>
                   </div>
                 </div>
@@ -673,6 +800,16 @@ export function ResiliencePanel() {
                     <Activity size={15} /> 基线 vs 扰动日产出与在制品 (WIP) 恢复轨迹
                   </div>
                   <div ref={chartRef} className="resilience-echarts-box" />
+                </div>
+
+                <div className="resilience-chart-card">
+                  <div className="resilience-chart-title">
+                    <Activity size={15} /> 基线 vs 扰动每日末欠交恢复轨迹
+                  </div>
+                  <div ref={backlogChartRef} className="resilience-echarts-box" />
+                  <p className="muted-note" style={{ maxWidth: 'none', marginTop: 8 }}>
+                    {BACKORDER_RESILIENCE_NOTE}
+                  </p>
                 </div>
               </>
             )}

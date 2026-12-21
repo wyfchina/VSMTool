@@ -9,13 +9,23 @@ import {
   capacityBasisLabel,
   isLegacyCapacityBasis,
 } from '../utils/capacityBasis';
+import {
+  BACKORDER_MODE_HINTS,
+  BACKORDER_NOTE,
+  BACKORDER_TOGGLE_HINT,
+  backorderModeLabel,
+  fmtBackorder,
+  isLegacyBackorderMode,
+} from '../utils/backorderBasis';
 import { InputSnapshotBar } from './InputSnapshotBar';
 
 export function SimulationPanel() {
   const statesChartRef = useRef<HTMLDivElement>(null);
   const wipChartRef = useRef<HTMLDivElement>(null);
+  const backlogChartRef = useRef<HTMLDivElement>(null);
   const statesChartInst = useRef<echarts.ECharts | null>(null);
   const wipChartInst = useRef<echarts.ECharts | null>(null);
+  const backlogChartInst = useRef<echarts.ECharts | null>(null);
 
   const projects = useVsmStore((s) => s.projects);
   const currentProjectId = useVsmStore((s) => s.currentProjectId);
@@ -45,6 +55,7 @@ export function SimulationPanel() {
     mttr_min: 20,
     enable_breakdowns: true,
     enable_rework: false,
+    enable_backorder: true,
     shift_calendar_id: null,
   });
 
@@ -222,12 +233,68 @@ export function SimulationPanel() {
     return () => window.removeEventListener('resize', handleResize);
   }, [res]);
 
+  // 图 3：每日末欠交与当日缺货（仅欠交模型结果有数据）
+  useEffect(() => {
+    if (!backlogChartRef.current) return;
+    if (backlogChartInst.current && backlogChartInst.current.getDom() !== backlogChartRef.current) {
+      backlogChartInst.current.dispose();
+      backlogChartInst.current = null;
+    }
+    if (!backlogChartInst.current) {
+      backlogChartInst.current = echarts.init(backlogChartRef.current);
+    }
+    const chart = backlogChartInst.current;
+    const series = res?.daily_series ?? [];
+    const hasBackorder = series.some((p) => typeof p.backorder_units === 'number');
+    if (!res || series.length === 0 || !hasBackorder) {
+      chart.clear();
+      return;
+    }
+
+    const days = series.map((p) => `第${p.day}天`);
+    chart.setOption(
+      {
+        tooltip: { trigger: 'axis' },
+        legend: { top: 4, data: ['每日末欠交', '当日缺货'] },
+        grid: { left: 56, right: 24, top: 44, bottom: 32 },
+        xAxis: { type: 'category', data: days },
+        yAxis: { type: 'value', name: '件' },
+        series: [
+          {
+            name: '每日末欠交',
+            type: 'line',
+            smooth: true,
+            showSymbol: false,
+            lineStyle: { width: 2.5, color: '#dc2626' },
+            itemStyle: { color: '#dc2626' },
+            areaStyle: { color: 'rgba(220, 38, 38, 0.08)' },
+            data: series.map((p) => p.backorder_units ?? 0),
+          },
+          {
+            name: '当日缺货',
+            type: 'bar',
+            barMaxWidth: 18,
+            itemStyle: { color: '#f59e0b' },
+            data: series.map((p) => p.stockout_units),
+          },
+        ],
+      },
+      true,
+    );
+
+    const handleResize = () => chart.resize();
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [res]);
+
   useEffect(() => {
     return () => {
       statesChartInst.current?.dispose();
       statesChartInst.current = null;
       wipChartInst.current?.dispose();
       wipChartInst.current = null;
+      backlogChartInst.current?.dispose();
+      backlogChartInst.current = null;
     };
   }, []);
 
@@ -362,6 +429,14 @@ export function SimulationPanel() {
                 onChange={(e) => setConfig((c) => ({ ...c, enable_rework: e.target.checked }))}
               />
               <span>不良品返工（否则报废）</span>
+            </label>
+            <label className="field-check" title={BACKORDER_TOGGLE_HINT}>
+              <input
+                type="checkbox"
+                checked={config.enable_backorder ?? true}
+                onChange={(e) => setConfig((c) => ({ ...c, enable_backorder: e.target.checked }))}
+              />
+              <span>欠交补交（缺货入队，到货优先补交）</span>
             </label>
           </div>
         </div>
@@ -571,12 +646,13 @@ export function SimulationPanel() {
               </small>
             </div>
             <div className="card-block sim-stat-card">
-              <span>客户需求满足率（服务水平）</span>
+              <span>按期满足率（当期货物满足）</span>
               <strong className={res.service_level_pct < 95 ? 'text-danger' : 'text-ok'}>
                 {res.service_level_pct.toFixed(1)}%
               </strong>
               <small>
-                累计完工 {res.total_completed_units} 件 · 报废 {res.total_scrap_units} 件
+                最终交付率 {fmtBackorder(res.final_delivery_rate_pct, 1, '%')} · 累计完工{' '}
+                {res.total_completed_units} 件 · 报废 {res.total_scrap_units} 件
               </small>
             </div>
             <div className="card-block sim-stat-card">
@@ -628,6 +704,70 @@ export function SimulationPanel() {
             </div>
           )}
 
+          {/* 欠交与补交（P2：欠交入队、到货优先补交） */}
+          <div className="card-block">
+            <div className="card-header">
+              <h3>欠交与补交</h3>
+              {backorderModeLabel(res.backorder_mode) && (
+                <span
+                  className={`vsm-badge ${
+                    isLegacyBackorderMode(res.backorder_mode) ? 'badge-warn' : 'badge-muted'
+                  }`}
+                  title={BACKORDER_MODE_HINTS[res.backorder_mode ?? 'legacy']}
+                >
+                  {backorderModeLabel(res.backorder_mode)}
+                </span>
+              )}
+            </div>
+            {isLegacyBackorderMode(res.backorder_mode) ? (
+              <p className="muted-note" style={{ maxWidth: 'none' }}>
+                该结果生成于欠交模型上线之前，不含欠交与最终交付率指标；请重新运行仿真后再查看。
+              </p>
+            ) : (
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>期末欠交</th>
+                      <th>峰值欠交</th>
+                      <th>平均欠交</th>
+                      <th>累计补交</th>
+                      <th>补交延迟 均值 / P95</th>
+                      <th>最终交付率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td>
+                        <strong>{fmtBackorder(res.backorder_end_units)}</strong> 件
+                      </td>
+                      <td>{fmtBackorder(res.backorder_peak_units)} 件</td>
+                      <td>{fmtBackorder(res.backorder_avg_units)} 件</td>
+                      <td>{fmtBackorder(res.backorder_fulfilled_units)} 件</td>
+                      <td>
+                        {fmtBackorder(res.backorder_avg_delay_days, 2)} /{' '}
+                        {fmtBackorder(res.backorder_p95_delay_days, 2)} 天
+                      </td>
+                      <td className={(res.final_delivery_rate_pct ?? 100) < 95 ? 'text-danger' : 'text-ok'}>
+                        <strong>{fmtBackorder(res.final_delivery_rate_pct, 1, '%')}</strong>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <div style={{ marginTop: 10 }}>
+              <div className="card-header">
+                <h3>每日末欠交与当日缺货</h3>
+                <span className="card-sub">均值聚合自 {res.replications} 次随机实验</span>
+              </div>
+              <div ref={backlogChartRef} className="chart-box" />
+            </div>
+            <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+              {BACKORDER_NOTE}
+            </p>
+          </div>
+
           {/* 两大可视化图表 */}
           <div className="analytics-grid">
             <div className="card-block">
@@ -664,7 +804,7 @@ export function SimulationPanel() {
                       <th>累计完工</th>
                       <th>平均前置期</th>
                       <th>P95 前置期</th>
-                      <th>需求满足率</th>
+                      <th>按期满足率</th>
                       <th>
                         准交率 OTD
                         {otdBasisLabel(res.on_time_delivery_basis) && (
@@ -676,6 +816,8 @@ export function SimulationPanel() {
                           </span>
                         )}
                       </th>
+                      <th>最终交付率</th>
+                      <th>期末欠交</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -693,6 +835,10 @@ export function SimulationPanel() {
                           {pm.service_level_pct.toFixed(1)}%
                         </td>
                         <td>{pm.on_time_delivery_pct.toFixed(1)}%</td>
+                        <td className={(pm.final_delivery_rate_pct ?? 100) < 95 ? 'text-danger' : 'text-ok'}>
+                          {fmtBackorder(pm.final_delivery_rate_pct, 1, '%')}
+                        </td>
+                        <td>{fmtBackorder(pm.backorder_end_units)} 件</td>
                       </tr>
                     ))}
                   </tbody>

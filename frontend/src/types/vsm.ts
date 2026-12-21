@@ -442,6 +442,8 @@ export interface SimulationConfig {
   mttr_min: number;
   enable_breakdowns: boolean;
   enable_rework: boolean;
+  /** 欠交补交开关：缺货需求进入欠交队列，成品到货优先补交；关闭即回到「缺货即丢单」 */
+  enable_backorder?: boolean;
   shift_calendar_id?: string | null;
 }
 
@@ -471,6 +473,10 @@ export interface ProductSimMetric {
   p95_lead_time_days: number;
   service_level_pct: number;
   on_time_delivery_pct: number;
+  /** 最终交付率＝（按期＋补交）/ 全部需求；旧结果无此字段 */
+  final_delivery_rate_pct?: number | null;
+  /** 期末仍未交付的欠交件数；旧结果无此字段 */
+  backorder_end_units?: number | null;
 }
 
 export interface BufferSimMetric {
@@ -507,6 +513,22 @@ export type OnTimeDeliveryBasis =
   | 'no_demand'
   | 'legacy';
 
+/**
+ * 欠交模型口径：backorder＝欠交入队、到货优先补交；lost_sales＝缺货即丢单；
+ * legacy 表示欠交模型上线之前生成的历史结果（无欠交与最终交付率指标）
+ */
+export type BackorderMode = 'backorder' | 'lost_sales' | 'legacy';
+
+/** 仿真每日序列点（均值聚合自各次复制） */
+export interface DailySimPoint {
+  day: number;
+  output_units: number;
+  stockout_units: number;
+  avg_wip: number;
+  /** 每日末欠交件数；欠交模型上线之前的结果无此字段 */
+  backorder_units?: number | null;
+}
+
 export interface SimulationResult {
   avg_daily_throughput: number;
   target_daily_demand: number;
@@ -541,6 +563,19 @@ export interface SimulationResult {
   bottleneck_daily_output?: number;
   customer_daily_shipments?: number;
   warmup_warning?: string | null;
+  /** 每日序列（均值聚合）；旧结果可能缺失 */
+  daily_series?: DailySimPoint[];
+  /** 欠交模型口径；缺省视为 legacy（欠交模型上线之前的结果） */
+  backorder_mode?: BackorderMode;
+  /** 最终交付率＝（按期＋补交）/ 全部需求 */
+  final_delivery_rate_pct?: number | null;
+  backorder_end_units?: number | null;
+  /** 各次复制期末欠交的均值 */
+  backorder_peak_units?: number | null;
+  backorder_avg_units?: number | null;
+  backorder_fulfilled_units?: number | null;
+  backorder_avg_delay_days?: number | null;
+  backorder_p95_delay_days?: number | null;
 }
 
 export interface SimCompareRequest {
@@ -720,6 +755,8 @@ export interface ResilienceRequest {
   mttr_min?: number;
   enable_breakdowns?: boolean;
   enable_rework?: boolean;
+  /** 欠交补交开关（默认开启）；关闭即回到「缺货即丢单」 */
+  enable_backorder?: boolean;
 }
 
 export interface ResilienceDayPoint {
@@ -729,6 +766,9 @@ export interface ResilienceDayPoint {
   baseline_wip: number;
   disrupted_wip: number;
   disrupted_stockouts: number;
+  /** 每日末欠交件数；欠交模型上线之前的结果无此字段 */
+  baseline_backorder_units?: number | null;
+  disrupted_backorder_units?: number | null;
 }
 
 export interface ResilienceScoreFactor {
@@ -760,6 +800,15 @@ export interface ResilienceResult {
   score_breakdown?: ResilienceScoreFactor[];
   /** 扰动窗口超出仿真期末时被截断的天数（0 表示未截断） */
   disruption_clipped_days?: number;
+  /** 欠交模型口径；缺省视为 legacy */
+  backorder_mode?: BackorderMode;
+  baseline_final_delivery_rate_pct?: number | null;
+  disrupted_final_delivery_rate_pct?: number | null;
+  /** 受扰情景各次复制欠交峰值的均值 */
+  disrupted_backorder_peak_units?: number | null;
+  disrupted_backorder_end_units?: number | null;
+  /** 扰动开始后受扰欠交首次回到 0 所经过的天数；未清零为 null */
+  backorder_clear_day?: number | null;
 }
 
 export interface ResilienceScenarioOut {
@@ -795,6 +844,8 @@ export interface ResilienceCompareRequest {
   mttr_min?: number;
   enable_breakdowns?: boolean;
   enable_rework?: boolean;
+  /** 欠交补交开关（默认开启）；关闭即回到「缺货即丢单」 */
+  enable_backorder?: boolean;
 }
 
 export interface ResilienceStrategyItem {
