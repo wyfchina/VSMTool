@@ -1,7 +1,7 @@
 import { X } from 'lucide-react';
 import { useUiStore } from '../../store/useUiStore';
 import { useVsmStore } from '../../store/useVsmStore';
-import { capacityBasisHint, capacityBasisLabel } from '../../utils/capacityBasis';
+import { UNCONSTRAINED_HINT, capacityBasisHint, capacityBasisLabel } from '../../utils/capacityBasis';
 
 export function DiagnosticsDrawer() {
   const open = useUiStore((s) => s.diagnosticsOpen);
@@ -42,7 +42,7 @@ export function DiagnosticsDrawer() {
             <div className="diag-mini-grid">
               <div className="diag-mini-card">
                 <div className="diag-mini-label">
-                  系统日产能
+                  可交付量
                   {capacityBasisLabel(kpis.capacity_basis) && (
                     <span className="vsm-badge badge-muted" title={capacityBasisHint(kpis.capacity_basis)}>
                       {capacityBasisLabel(kpis.capacity_basis)}
@@ -53,6 +53,14 @@ export function DiagnosticsDrawer() {
                   {kpis.theoretical_daily_capacity} <span>件/天</span>
                 </div>
               </div>
+              {(kpis.unconstrained_daily_capacity ?? 0) > 0 && (
+                <div className="diag-mini-card" title={UNCONSTRAINED_HINT}>
+                  <div className="diag-mini-label">设备理论总产能（诊断）</div>
+                  <div className="diag-mini-val">
+                    {kpis.unconstrained_daily_capacity} <span>件/天</span>
+                  </div>
+                </div>
+              )}
               <div className="diag-mini-card">
                 <div className="diag-mini-label">产线平衡率</div>
                 <div className="diag-mini-val">{kpis.line_balance_efficiency_pct.toFixed(1)}%</div>

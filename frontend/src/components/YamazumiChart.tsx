@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { useVsmStore } from '../store/useVsmStore';
 import {
-  CAPACITY_MIX_FOOTNOTE,
+  DELIVERABLE_LABEL,
+  DELIVERABLE_NOTE,
   capacityBasisHint,
   capacityBasisLabel,
 } from '../utils/capacityBasis';
@@ -451,6 +452,9 @@ export function YamazumiChart() {
   const loading = useVsmStore((s) => s.loading);
   const nodeCount = useVsmStore((s) => s.nodes.length);
 
+  // 单品种（未建产品族）时后端用占位品种名 __default__，明细表不展示（主指标已含需求满足率）
+  const productRows = (kpis?.product_capacity ?? []).filter((p) => p.product_name !== '__default__');
+
   if (!kpis) {
     if (loading || nodeCount > 0) {
       return (
@@ -535,47 +539,91 @@ export function YamazumiChart() {
           <div className="card-header">
             <h3>工序负荷与产能明细</h3>
             <span className="card-sub">
-              系统日产能 <strong>{kpis.theoretical_daily_capacity} 件/天</strong>
+              {DELIVERABLE_LABEL} <strong>{kpis.theoretical_daily_capacity} 件/天</strong>
               {capacityBasisLabel(kpis.capacity_basis) && (
                 <span className="vsm-badge badge-muted" title={capacityBasisHint(kpis.capacity_basis)}>
                   {capacityBasisLabel(kpis.capacity_basis)}
                 </span>
               )}
-              （节拍达成率 {kpis.takt_attainment_pct.toFixed(1)}%）
-              {kpis.capacity_basis === 'mix_constrained' && (kpis.unconstrained_daily_capacity ?? 0) > 0 && (
-                <span
-                  className="delta-sub"
-                  title="不限品种的设备理论总产能，仅供设备潜力参考，不用于混线决策"
-                >
-                  设备理论总产能 {kpis.unconstrained_daily_capacity} 件/天
-                </span>
-              )}
+              （需求满足率 {kpis.takt_attainment_pct.toFixed(1)}%）
             </span>
           </div>
-          {kpis.capacity_basis === 'mix_constrained' && (kpis.product_capacity?.length ?? 0) > 0 && (
+          <div className="capacity-mix-foot">{DELIVERABLE_NOTE}</div>
+          {productRows.length > 0 && (
             <div className="capacity-mix-block">
-              <div className="capacity-mix-title">混线约束：分品种可达量与缺口（件/天）</div>
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>品种</th>
-                    <th>日需求</th>
-                    <th>可达</th>
-                    <th>缺口</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {kpis.product_capacity!.map((p) => (
-                    <tr key={p.product_name} className={p.gap > 0 ? 'row-danger' : ''}>
-                      <td>{p.product_name}</td>
-                      <td>{p.daily_demand}</td>
-                      <td>{p.attainable}</td>
-                      <td>{p.gap > 0 ? `-${p.gap}` : '0'}</td>
+              <div className="capacity-mix-title">分品种可交付量与缺口（件/天）</div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>品种</th>
+                      <th>日需求</th>
+                      <th>可交付</th>
+                      <th>满足率</th>
+                      <th>缺口</th>
+                      <th>卡点</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-              <div className="capacity-mix-foot">{CAPACITY_MIX_FOOTNOTE}</div>
+                  </thead>
+                  <tbody>
+                    {productRows.map((p) => (
+                      <tr key={p.product_name} className={p.gap > 0 ? 'row-danger' : ''}>
+                        <td>{p.product_name}</td>
+                        <td>{p.daily_demand}</td>
+                        <td>{p.attainable}</td>
+                        <td>
+                          {typeof p.fill_rate_pct === 'number'
+                            ? `${p.fill_rate_pct.toFixed(1)}%`
+                            : '-'}
+                        </td>
+                        <td>{p.gap > 0 ? `-${p.gap}` : '0'}</td>
+                        <td>
+                          {(p.binding_labels?.length ?? 0) > 0 ? (
+                            p.binding_labels!.join('、')
+                          ) : p.note ? (
+                            <span className="text-danger">{p.note}</span>
+                          ) : (
+                            <span className="text-muted">无</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+          {(kpis.bottleneck_constraints?.length ?? 0) > 0 && (
+            <div className="capacity-mix-block">
+              <div className="capacity-mix-title">瓶颈约束：满载需求超过日产能的节点（件/天）</div>
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>节点</th>
+                      <th>日产能</th>
+                      <th>满载需求</th>
+                      <th>负荷率</th>
+                      <th>涉及品种</th>
+                      <th>满足率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {kpis.bottleneck_constraints!.map((c) => (
+                      <tr key={c.node_id}>
+                        <td>
+                          {c.label}
+                          <span className="text-muted">（{c.node_type}）</span>
+                        </td>
+                        <td>{c.capacity_per_day}</td>
+                        <td>{c.required_per_day}</td>
+                        <td>{c.utilization_pct.toFixed(1)}%</td>
+                        <td>{c.products.join('、')}</td>
+                        <td>{c.fill_rate_pct.toFixed(1)}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
           <div className="table-scroll">

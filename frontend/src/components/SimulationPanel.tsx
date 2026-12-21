@@ -4,7 +4,11 @@ import { AlertTriangle, CalendarClock, PackagePlus, Play, Square, Trash2 } from 
 import { useVsmStore } from '../store/useVsmStore';
 import type { SimulationConfig } from '../types/vsm';
 import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
-import { capacityBasisHint, capacityBasisLabel } from '../utils/capacityBasis';
+import {
+  capacityBasisHint,
+  capacityBasisLabel,
+  isLegacyCapacityBasis,
+} from '../utils/capacityBasis';
 import { InputSnapshotBar } from './InputSnapshotBar';
 
 export function SimulationPanel() {
@@ -545,18 +549,19 @@ export function SimulationPanel() {
                 {res.avg_daily_throughput} / {res.target_daily_demand} 件/天
               </strong>
               <small>
-                静态系统产能：{res.static_daily_capacity} 件/天
+                静态可交付量：{res.static_daily_capacity} 件/天
                 {capacityBasisLabel(res.static_capacity_basis) && (
                   <span
-                    className="vsm-badge badge-muted"
+                    className={`vsm-badge ${
+                      isLegacyCapacityBasis(res.static_capacity_basis) ? 'badge-warn' : 'badge-muted'
+                    }`}
                     title={capacityBasisHint(res.static_capacity_basis)}
                   >
                     {capacityBasisLabel(res.static_capacity_basis)}
                   </span>
                 )}
-                {res.static_capacity_basis === 'mix_constrained' &&
-                  (res.static_unconstrained_daily_capacity ?? 0) > 0 &&
-                  ` · 不限品种 ${res.static_unconstrained_daily_capacity} 件/天`}
+                {(res.static_unconstrained_daily_capacity ?? 0) > 0 &&
+                  ` · 设备理论总产能（诊断）${res.static_unconstrained_daily_capacity} 件/天`}
                 {typeof res.bottleneck_daily_output === 'number' && res.bottleneck_daily_output > 0
                   ? ` · 瓶颈产出 ${res.bottleneck_daily_output}`
                   : ''}

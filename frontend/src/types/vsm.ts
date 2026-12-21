@@ -347,6 +347,7 @@ export interface WorkerPoolMetric {
 }
 
 export type CapacityBasis =
+  | 'demand_constrained'
   | 'network_max_flow'
   | 'mix_constrained'
   | 'min_fallback'
@@ -359,6 +360,20 @@ export interface ProductCapacity {
   attainable: number;
   gap: number;
   restricted: boolean;
+  fill_rate_pct?: number;
+  binding_labels?: string[];
+  note?: string;
+}
+
+export interface CapacityConstraint {
+  node_id: string;
+  label: string;
+  node_type: string;
+  capacity_per_day: number;
+  required_per_day: number;
+  utilization_pct: number;
+  products: string[];
+  fill_rate_pct: number;
 }
 
 export interface VsmKpiResult {
@@ -383,6 +398,7 @@ export interface VsmKpiResult {
   capacity_basis?: CapacityBasis;
   unconstrained_daily_capacity?: number;
   product_capacity?: ProductCapacity[];
+  bottleneck_constraints?: CapacityConstraint[];
   static_flow_grade?: number;
   measurement_range_label?: string | null;
   process_metrics: ProcessMetric[];

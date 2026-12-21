@@ -1,30 +1,51 @@
 import type { CapacityBasis } from '../types/vsm';
 
-/** 系统日产能口径的短标签，用于静态指标区与对比表标注 */
+/** 主指标名称：静态指标区、对比表、仿真对照统一使用 */
+export const DELIVERABLE_LABEL = '可交付量';
+
+/**
+ * 主指标固定说明文案（P0-5 锁定口径，与指标同批展示）。
+ * 内容同时写明模型边界：不含供应商日供能力、换型波动、缓冲与在制品、欠交补交。
+ */
+export const DELIVERABLE_NOTE =
+  '按当前需求结构计算：各品种只能在承接它的支路上流转，合流按 BOM 配比取料，共享节点按产能争用；' +
+  '产能不足时按瓶颈分组同比例削减，不保主品种。' +
+  '不含供应商日供能力、换型波动、缓冲与在制品、欠交补交。';
+
+/** 设备理论总产能（诊断信息）说明 */
+export const UNCONSTRAINED_HINT =
+  '不限品种、未按需求结构约束的设备理论总产能，仅供判断设备潜力；' +
+  '含合流/装配的图按各工序日产能最小值估算，通常高于实际可交付量。不用于交付决策。';
+
+/** 对比表中出现口径不一致时的提示 */
+export const BASIS_INCOMPARABLE_NOTE =
+  '各方案的可交付量口径不一致（含旧口径结果），数值不可直接比较；请重新计算静态指标后再对比。';
+
+/** 主指标口径的短标签，用于静态指标区与对比表标注 */
 export const CAPACITY_BASIS_LABELS: Record<CapacityBasis, string> = {
-  network_max_flow: '网络最大流',
-  mix_constrained: '混线约束',
-  min_fallback: '工序最小值',
+  demand_constrained: '按需求结构',
+  network_max_flow: '旧口径 · 网络最大流',
+  mix_constrained: '旧口径 · 混线约束',
+  min_fallback: '旧口径 · 工序最小值',
   unavailable: '不可用',
   legacy: '旧口径结果',
 };
 
 /** 口径说明，鼠标悬停时展示 */
 export const CAPACITY_BASIS_HINTS: Record<CapacityBasis, string> = {
-  network_max_flow:
-    '无品种路径约束：系统日产能取物料流网络最大流（工序产能按节点拆分计入）。',
-  mix_constrained:
-    '存在专用支路（某节点只承接部分品种）：按品种路径 + 共享节点产能 + 各品种需求上限计算最大可交付量；' +
-    '不限品种的设备理论总产能仅供设备潜力参考，混线决策请以仿真结果为准。',
-  min_fallback: '含 BOM/装配合流或拓扑退化：系统日产能回退为各工序日产能的最小值。',
-  unavailable: '图谱中没有可统计的工序，无法计算系统日产能。',
-  legacy: '该结果生成于混线产能口径修复之前，建议重新计算静态指标。',
+  demand_constrained: DELIVERABLE_NOTE,
+  network_max_flow: '该结果生成于「可交付量」口径之前（无品种路径约束的网络最大流），数值不可与新结果直接比较；请重新计算静态指标。',
+  mix_constrained: '该结果生成于「可交付量」口径之前（混线约束旧算法），数值不可与新结果直接比较；请重新计算静态指标。',
+  min_fallback: '该结果生成于「可交付量」口径之前（各工序日产能最小值），数值不可与新结果直接比较；请重新计算静态指标。',
+  unavailable: '图谱中没有可统计的工序，无法计算可交付量。',
+  legacy: '该结果生成于「可交付量」口径之前，数值不可与新结果直接比较；请重新计算静态指标。',
 };
 
-/** 分品种明细下方的说明脚注 */
-export const CAPACITY_MIX_FOOTNOTE =
-  '混线约束口径：各品种只能在承接它的支路上流转，且受共享节点产能与自身需求上限约束；' +
-  '因此专用支路的闲置产能不会被计入系统产能。设备理论总产能（不限品种）仅供潜力参考。';
+/** 是否为「可交付量」口径之前的旧结果（口径不可比） */
+export function isLegacyCapacityBasis(basis?: string | null): boolean {
+  if (!basis) return false;
+  return basis !== 'demand_constrained' && basis !== 'unavailable';
+}
 
 export function capacityBasisLabel(basis?: string | null): string | null {
   if (!basis) return null;

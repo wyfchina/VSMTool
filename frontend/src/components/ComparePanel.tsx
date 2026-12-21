@@ -3,7 +3,13 @@ import * as echarts from 'echarts';
 import { Activity, BarChart3, Play, RefreshCw } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
 import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
-import { capacityBasisHint, capacityBasisLabel } from '../utils/capacityBasis';
+import {
+  BASIS_INCOMPARABLE_NOTE,
+  DELIVERABLE_LABEL,
+  capacityBasisHint,
+  capacityBasisLabel,
+  isLegacyCapacityBasis,
+} from '../utils/capacityBasis';
 
 export function ComparePanel() {
   const chartRef = useRef<HTMLDivElement>(null);
@@ -18,6 +24,12 @@ export function ComparePanel() {
   const loadComparison = useVsmStore((s) => s.loadComparison);
   const loadSimComparison = useVsmStore((s) => s.loadSimComparison);
   const selectAlternative = useVsmStore((s) => s.selectAlternative);
+
+  // 静态对比：各方案主指标口径不一致（含旧口径结果）时提示不可比
+  const capacityBasisMismatch =
+    mode === 'static' &&
+    !!compareData &&
+    new Set(compareData.items.map((i) => i.kpis.capacity_basis ?? 'unknown')).size > 1;
 
   useEffect(() => {
     void loadComparison();
@@ -256,6 +268,11 @@ export function ComparePanel() {
 
       {mode === 'static' && compareData && (
         <div className="card-block">
+          {capacityBasisMismatch && (
+            <div className="deviation-banner is-warning" style={{ marginBottom: 10 }}>
+              <span>{BASIS_INCOMPARABLE_NOTE}</span>
+            </div>
+          )}
           <div className="table-scroll">
             <table className="data-table">
               <thead>
@@ -267,7 +284,7 @@ export function ComparePanel() {
                   <th>总在制品 WIP</th>
                   <th>WIP 压缩</th>
                   <th>瓶颈工序 / 周期</th>
-                  <th>系统日产能</th>
+                  <th>{DELIVERABLE_LABEL}</th>
                   <th>总人数</th>
                   <th>操作</th>
                 </tr>
@@ -319,21 +336,14 @@ export function ComparePanel() {
                         {item.kpis.theoretical_daily_capacity} 件/天
                         {capacityBasisLabel(item.kpis.capacity_basis) && (
                           <span
-                            className="vsm-badge badge-muted"
+                            className={`vsm-badge ${
+                              isLegacyCapacityBasis(item.kpis.capacity_basis) ? 'badge-warn' : 'badge-muted'
+                            }`}
                             title={capacityBasisHint(item.kpis.capacity_basis)}
                           >
                             {capacityBasisLabel(item.kpis.capacity_basis)}
                           </span>
                         )}
-                        {item.kpis.capacity_basis === 'mix_constrained' &&
-                          (item.kpis.unconstrained_daily_capacity ?? 0) > 0 && (
-                            <span
-                              className="delta-sub"
-                              title="不限品种的设备理论总产能，仅供设备潜力参考，不用于混线决策"
-                            >
-                              不限品种 {item.kpis.unconstrained_daily_capacity}
-                            </span>
-                          )}
                         {!isBase && item.delta_capacity_per_day !== 0 && (
                           <span className="delta-sub">
                             ({item.delta_capacity_per_day > 0 ? '+' : ''}
