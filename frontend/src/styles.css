@@ -1138,6 +1138,8 @@ body,
   flex-direction: column;
   gap: 6px;
   padding-bottom: 4px;
+  /* 占两列：避免「欠交补交（缺货入队，到货优先补交）」在单列宽度下折行 */
+  grid-column: span 2;
 }
 
 .sim-actions-row {
