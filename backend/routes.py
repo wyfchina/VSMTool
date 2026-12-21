@@ -268,8 +268,11 @@ def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
 def _load_stored_resilience_result(raw: Any) -> ResilienceResultOut:
     """读取历史/导入的韧性结果，口径缺失时同样标记为 ``legacy``。"""
     res = ResilienceResultOut.model_validate(raw)
-    if isinstance(raw, dict) and "on_time_delivery_basis" not in raw:
-        res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+    if isinstance(raw, dict):
+        if "on_time_delivery_basis" not in raw:
+            res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+        if "backorder_mode" not in raw:
+            res = res.model_copy(update={"backorder_mode": "legacy"})
     return res
 
 

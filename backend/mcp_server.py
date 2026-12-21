@@ -467,6 +467,7 @@ class RunResilienceAnalysisIn(BaseModel):
     mttr_min: float = Field(default=20.0, ge=1.0, le=480.0, description="平均修复时间（分钟，默认 20）")
     enable_breakdowns: bool = Field(default=True, description="是否启用设备故障")
     enable_rework: bool = Field(default=False, description="是否启用返修")
+    enable_backorder: bool = Field(default=True, description="是否启用欠交补交（缺货入队、到货优先补交）")
     compare_strategies: bool = Field(default=False, description="是否同时横向对比四类默认抗风险缓解对策")
     save_scenario: bool = Field(default=True, description="是否将单情景韧性结果持久化到数据库")
 
@@ -1175,6 +1176,7 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
             mttr_min=args.mttr_min,
             enable_breakdowns=args.enable_breakdowns,
             enable_rework=args.enable_rework,
+            enable_backorder=args.enable_backorder,
         )
         res = engine_run_resilience(
             graph=graph,
@@ -1223,6 +1225,7 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
                 mttr_min=args.mttr_min,
                 enable_breakdowns=args.enable_breakdowns,
                 enable_rework=args.enable_rework,
+                enable_backorder=args.enable_backorder,
             )
             cmp_res = compare_resilience_strategies(
                 alternative_id=alt.id,

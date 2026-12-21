@@ -741,6 +741,8 @@ class ResilienceRequest(BaseModel):
     mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
     enable_breakdowns: bool = True
     enable_rework: bool = False
+    # P2 欠交生命周期：默认开启；关闭即回到「缺货即丢单」，既有韧性数值不变
+    enable_backorder: bool = True
 
 
 class ResilienceDayPointOut(BaseModel):
@@ -750,6 +752,9 @@ class ResilienceDayPointOut(BaseModel):
     baseline_wip: float
     disrupted_wip: float
     disrupted_stockouts: float
+    # P2：当日末欠交件数；历史结果（无欠交模型）缺失时为 None
+    baseline_backorder_units: float | None = None
+    disrupted_backorder_units: float | None = None
 
 
 class ResilienceScoreFactorOut(BaseModel):
@@ -781,6 +786,14 @@ class ResilienceResultOut(BaseModel):
     score_breakdown: list[ResilienceScoreFactorOut] = Field(default_factory=list)
     # 扰动窗口超出仿真期末时被截断的天数（0 表示未截断）
     disruption_clipped_days: float = 0.0
+    # P2 欠交生命周期：backorder / lost_sales / legacy（历史结果）
+    backorder_mode: str = "legacy"
+    baseline_final_delivery_rate_pct: float | None = None
+    disrupted_final_delivery_rate_pct: float | None = None
+    disrupted_backorder_peak_units: float | None = None
+    disrupted_backorder_end_units: float | None = None
+    # 扰动开始后欠交首次清零所经过的天数；0 = 全程无欠交；None = 仿真期内未清零
+    backorder_clear_day: float | None = None
 
 
 class ResilienceScenarioOut(BaseModel):
@@ -826,6 +839,7 @@ class ResilienceCompareRequest(BaseModel):
     mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
     enable_breakdowns: bool = True
     enable_rework: bool = False
+    enable_backorder: bool = True
     strategies: list[ResilienceStrategySpec] = Field(default_factory=_default_resilience_strategies)
 
 

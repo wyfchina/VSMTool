@@ -145,6 +145,8 @@ def _evaluate_disruption_against_baseline(
         d_wip = dp.avg_wip if dp else 0.0
         b_so = bp.stockout_units if bp else 0.0
         d_so = dp.stockout_units if dp else 0.0
+        b_bo = bp.backorder_units if bp else None
+        d_bo = dp.backorder_units if dp else None
 
         recovery_series.append(
             ResilienceDayPointOut(
@@ -154,6 +156,8 @@ def _evaluate_disruption_against_baseline(
                 baseline_wip=b_wip,
                 disrupted_wip=d_wip,
                 disrupted_stockouts=d_so,
+                baseline_backorder_units=b_bo,
+                disrupted_backorder_units=d_bo,
             )
         )
 
@@ -252,6 +256,25 @@ def _evaluate_disruption_against_baseline(
     else:
         target_label = "全局供应链"
 
+    # P2 欠交清零天数：扰动开始后，受扰欠交首次回到 0 所经过的天数；
+    # 0 = 扰动开始后全程无欠交；None = 仿真期内未清零
+    backorder_clear_day: float | None = 0.0
+    if (disrupted.backorder_peak_units or 0.0) > 0.0:
+        seen_backlog = False
+        backorder_clear_day = None
+        for d in all_days:
+            if d < start_day_idx:
+                continue
+            dp = dis_daily.get(d)
+            units = (dp.backorder_units or 0.0) if dp else 0.0
+            if units > 0.0:
+                seen_backlog = True
+            elif seen_backlog:
+                backorder_clear_day = float(d - start_day_idx)
+                break
+        if not seen_backlog:
+            backorder_clear_day = 0.0
+
     return ResilienceResultOut(
         baseline_daily_throughput=baseline.avg_daily_throughput,
         disrupted_daily_throughput=disrupted.avg_daily_throughput,
@@ -271,6 +294,12 @@ def _evaluate_disruption_against_baseline(
         recovery_series=recovery_series,
         score_breakdown=score_breakdown,
         disruption_clipped_days=round(clipped_days, 2),
+        backorder_mode=disrupted.backorder_mode,
+        baseline_final_delivery_rate_pct=baseline.final_delivery_rate_pct,
+        disrupted_final_delivery_rate_pct=disrupted.final_delivery_rate_pct,
+        disrupted_backorder_peak_units=disrupted.backorder_peak_units,
+        disrupted_backorder_end_units=disrupted.backorder_end_units,
+        backorder_clear_day=backorder_clear_day,
     )
 
 
@@ -296,6 +325,7 @@ def run_resilience_analysis(
         mttr_min=request.mttr_min,
         enable_breakdowns=request.enable_breakdowns,
         enable_rework=request.enable_rework,
+        enable_backorder=request.enable_backorder,
         shift_calendar_id=request.shift_calendar_id,
     )
 
@@ -353,6 +383,7 @@ def compare_resilience_strategies(
         mttr_min=request.mttr_min,
         enable_breakdowns=request.enable_breakdowns,
         enable_rework=request.enable_rework,
+        enable_backorder=request.enable_backorder,
         shift_calendar_id=request.shift_calendar_id,
     )
 
