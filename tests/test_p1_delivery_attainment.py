@@ -11,6 +11,9 @@
 - `on_time_delivery_basis` 显式标注 lead_time_threshold / fill_rate / no_demand；
 - `service_level_pct`（即时满足率）语义与数值保持不变；
 - 韧性评分的「交付保持度」改用 OTD 降幅（由 SERVICE_RETENTION_METRIC 常量控制，便于回退）。
+
+本文件固定关闭欠交模型（`enable_backorder=False`），验证「缺货即丢单」模型下的 OTD 口径；
+P2 欠交模型（默认开启）下的 OTD / 最终交付率口径见 `tests/test_p2_backorder.py`。
 """
 
 from __future__ import annotations
@@ -113,6 +116,8 @@ def run(graph: dict, demand: float = DEMAND, products: list[ProductOut] | None =
         mttr_min=20.0,
         enable_breakdowns=False,
         enable_rework=False,
+        # 锁定「缺货即丢单」口径；欠交模型下的 OTD 口径见 test_p2_backorder.py
+        enable_backorder=False,
     )
     return run_discrete_simulation(
         graph=VsmGraph.model_validate(graph),
@@ -197,6 +202,7 @@ def test_resilience_retention_uses_otd():
         ct_cv=0.0,
         enable_breakdowns=False,
         enable_rework=False,
+        enable_backorder=False,
     )
     res = run_resilience_analysis(
         graph=graph,

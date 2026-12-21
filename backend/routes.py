@@ -251,6 +251,8 @@ def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
     ``fill_rate``；这里显式标记为 ``legacy``，避免前端把旧口径结果标注成新口径。
     P0-5 之前的结果没有 ``static_capacity_basis`` 字段（校验默认填 ``network_max_flow``），
     同样标记为 ``legacy``，避免与「可交付量」口径的结果并列比较。
+    P2 之前的结果没有 ``backorder_mode`` 字段（校验默认填 ``legacy``），这里显式再标记一次，
+    与上面两项保持同一写法。
     """
     res = SimulationResultOut.model_validate(raw)
     if isinstance(raw, dict):
@@ -258,6 +260,8 @@ def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
             res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
         if "static_capacity_basis" not in raw:
             res = res.model_copy(update={"static_capacity_basis": "legacy"})
+        if "backorder_mode" not in raw:
+            res = res.model_copy(update={"backorder_mode": "legacy"})
     return res
 
 

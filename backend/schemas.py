@@ -426,6 +426,8 @@ class SimulationConfigIn(BaseModel):
     mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
     enable_breakdowns: bool = True
     enable_rework: bool = False
+    # P2 欠交生命周期：缺货需求入队、成品到货优先补交；关闭即回到「缺货即丢单」模型
+    enable_backorder: bool = True
     shift_calendar_id: str | None = None
 
 
@@ -478,6 +480,8 @@ class DailySimPointOut(BaseModel):
     output_units: float
     stockout_units: float
     avg_wip: float
+    # P2：当日末欠交件数；历史结果（无欠交模型）缺失该字段时为 None
+    backorder_units: float | None = None
 
 
 class ProductSimMetricOut(BaseModel):
@@ -489,6 +493,9 @@ class ProductSimMetricOut(BaseModel):
     p95_lead_time_days: float
     service_level_pct: float
     on_time_delivery_pct: float
+    # P2：最终交付率（按期 + 补交）/ 期末欠交；历史结果缺失时为 None
+    final_delivery_rate_pct: float | None = None
+    backorder_end_units: float | None = None
 
 
 class SimulationResultOut(BaseModel):
@@ -527,6 +534,16 @@ class SimulationResultOut(BaseModel):
     bottleneck_daily_output: float = 0.0
     customer_daily_shipments: float = 0.0
     warmup_warning: str | None = None
+    # P2 欠交生命周期：backorder（欠交入队 + 到货优先补交）/ lost_sales（缺货即丢单）/ legacy（历史结果）
+    backorder_mode: str = "legacy"
+    # 最终交付率 =（按期满足 + 补交）/ 全部需求事件；与「期末欠交率」互补
+    final_delivery_rate_pct: float | None = None
+    backorder_end_units: float | None = None
+    backorder_peak_units: float | None = None
+    backorder_avg_units: float | None = None
+    backorder_fulfilled_units: float | None = None
+    backorder_avg_delay_days: float | None = None
+    backorder_p95_delay_days: float | None = None
 
 
 class SimCompareRequest(BaseModel):

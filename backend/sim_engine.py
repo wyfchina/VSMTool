@@ -74,6 +74,82 @@ class _Item:
 
 
 @dataclass
+class _BackorderBook:
+    """欠交订单簿（P2）：按品种 FIFO 记录「需求发生但无现货」的时刻。
+
+    到货优先补交：成品到货时先冲抵该品种最早的一笔欠交，再进入成品缓冲。
+    仅在 ``SimulationConfigIn.enable_backorder`` 开启时创建；关闭时不创建对象，
+    行为与历史「缺货即丢单」模型逐位一致。
+    """
+
+    avail_sec: float
+    queues: dict[int, deque[float]] = field(default_factory=dict)
+    total: int = 0
+    peak: int = 0
+    area_sec: float = 0.0
+    last_t: float = 0.0
+    created: int = 0
+    fulfilled: int = 0
+    delays_days: list[float] = field(default_factory=list)
+    prod_created: dict[int, int] = field(default_factory=dict)
+    prod_fulfilled: dict[int, int] = field(default_factory=dict)
+
+    def _touch(self, now: float) -> None:
+        if now > self.last_t:
+            self.area_sec += self.total * (now - self.last_t)
+            self.last_t = now
+
+    def enqueue(self, prod_idx: int, now: float) -> None:
+        self._touch(now)
+        self.queues.setdefault(prod_idx, deque()).append(now)
+        self.total += 1
+        self.created += 1
+        self.prod_created[prod_idx] = self.prod_created.get(prod_idx, 0) + 1
+        if self.total > self.peak:
+            self.peak = self.total
+
+    def has(self, prod_idx: int) -> bool:
+        q = self.queues.get(prod_idx)
+        return bool(q)
+
+    def fulfill(self, prod_idx: int, now: float) -> float | None:
+        """冲抵该品种最早一笔欠交，返回客户等待天数（原需求时刻 → 补交时刻）；无欠交返回 None。"""
+        q = self.queues.get(prod_idx)
+        if not q:
+            return None
+        self._touch(now)
+        demand_t = q.popleft()
+        self.total -= 1
+        self.fulfilled += 1
+        self.prod_fulfilled[prod_idx] = self.prod_fulfilled.get(prod_idx, 0) + 1
+        wait_days = (now - demand_t) / self.avail_sec
+        self.delays_days.append(wait_days)
+        return wait_days
+
+    def close(self, now: float) -> None:
+        self._touch(now)
+
+    def end_units_by_product(self) -> dict[int, int]:
+        return {pi: len(q) for pi, q in self.queues.items() if q}
+
+
+@dataclass
+class _BackorderRepStats:
+    """单次复制的欠交统计（关闭欠交模型时各项恒为 0）。"""
+
+    created: int
+    fulfilled: int
+    end_units: int
+    peak_units: int
+    avg_units: float
+    delays_days: list[float]
+    prod_created: dict[int, int]
+    prod_fulfilled: dict[int, int]
+    prod_end_units: dict[int, int]
+    daily_end_units: list[float]
+
+
+@dataclass
 class _BufferSim:
     node_id: str
     label: str
@@ -970,6 +1046,7 @@ def _run_single_replication(
     int,
     int,
     dict[int, int],
+    _BackorderRepStats,
 ]:
     rng = random.Random(seed)
     p_keys = product_keys or []
@@ -1039,6 +1116,8 @@ def _run_single_replication(
     daily_stockouts = [0.0] * n_days
     daily_wip_sum = [0.0] * n_days
     daily_wip_cnt = [0] * n_days
+    daily_backlog_end = [0.0] * n_days
+    fg_buf_set = set(fg_buf_indices)
 
     def day_index(t_sec: float) -> int:
         return min(n_days - 1, max(0, int(t_sec // avail_sec)))
@@ -1099,6 +1178,10 @@ def _run_single_replication(
         push_ev(t_samp, "SAMPLE_WIP", 0, 0)
         t_samp += sample_step
 
+    # 每日末记录欠交件数（用于欠交曲线与韧性清零天数）；仅在开启欠交模型时有意义
+    for d_i in range(n_days):
+        push_ev((d_i + 1) * avail_sec, "DAY_END", 0, 0)
+
     lead_times_days: list[float] = []
     prod_lt_samples: dict[int, list[float]] = {i: [] for i in range(n_products)}
     prod_completed: dict[int, int] = {i: 0 for i in range(n_products)}
@@ -1110,6 +1193,10 @@ def _run_single_replication(
     on_time_events = 0
     total_completed_fg = 0
     wip_points: list[WipTimePointOut] = []
+    # P2 欠交订单簿：关闭开关时不创建，缺货需求按历史行为直接丢弃
+    backorder_book: _BackorderBook | None = (
+        _BackorderBook(avail_sec=avail_sec, last_t=warmup_sec) if config.enable_backorder else None
+    )
 
     # 交付达成率口径：客户节点配置 leadTimeThresholdHours 时按「满足且前置期达标」判定，
     # 未配置时按「即时满足即视为按期」（即填充率口径）。缺货需求一律计入分母。
@@ -1184,7 +1271,34 @@ def _run_single_replication(
             for ob in p.out_buf_indices
         )
 
+    def _try_ship_backorder(buf_idx: int, item: _Item, now: float) -> bool:
+        """到货优先补交：末端成品缓冲到货时先冲抵该品种最早的欠交。
+
+        返回 True 表示该工件已直接发运给欠交客户，不再进入缓冲。
+        补交一律不计入「按期满足率」；仅当客户节点配置了交期阈值、且客户等待
+        （原需求时刻 → 补交时刻）不超过阈值时，才计入交付达成率分子。
+        """
+        nonlocal on_time_events
+        if backorder_book is None or buf_idx not in fg_buf_set or now < warmup_sec:
+            return False
+        prod_idx = item.product_idx
+        if prod_idx < 0 or not backorder_book.has(prod_idx):
+            return False
+        wait_days = backorder_book.fulfill(prod_idx, now)
+        if wait_days is None:
+            return False
+        if not has_measure_range and item.entered_at is not None and item.entered_at >= 0:
+            lt_d = (now - item.entered_at) / avail_sec
+            lead_times_days.append(lt_d)
+            prod_lt_samples.setdefault(prod_idx, []).append(lt_d)
+        if lt_threshold_days > 0.0 and wait_days <= lt_threshold_days:
+            on_time_events += 1
+            prod_on_time[prod_idx] = prod_on_time.get(prod_idx, 0) + 1
+        return True
+
     def _push_buf_and_forward(buf_idx: int, item: _Item, now: float) -> None:
+        if _try_ship_backorder(buf_idx, item, now):
+            return
         b = buffers[buf_idx]
         if b.downstream_buf_indices and not b.downstream_proc_indices:
             elig_b = [
@@ -1206,6 +1320,9 @@ def _run_single_replication(
                 it = ub.pop_for_products(tb.accepted_products, now, warmup_sec, strict_fifo=ub.is_fifo_strict)
                 if it is None:
                     break
+                if _try_ship_backorder(target_buf_idx, it, now):
+                    try_release_blocked(ub_idx, now)
+                    continue
                 tb.push(it, now, warmup_sec)
                 try_release_blocked(ub_idx, now)
 
@@ -1939,6 +2056,9 @@ def _run_single_replication(
                 try_release_blocked(popped_buf_idx, now)
             else:
                 daily_stockouts[day_index(now)] += 1.0
+                # P2：缺货需求进入欠交队列（仅统计期内入队；预热期缺货按历史行为丢弃）
+                if backorder_book is not None and now >= warmup_sec:
+                    backorder_book.enqueue(req_prod, now)
 
             next_takt = takt_sec
             if (
@@ -1966,12 +2086,20 @@ def _run_single_replication(
                 )
             )
 
+        elif kind == "DAY_END":
+            if backorder_book is not None:
+                end_idx = min(n_days - 1, max(0, int(round(now / avail_sec)) - 1))
+                daily_backlog_end[end_idx] = float(backorder_book.total)
+
     # 仿真结束时收尾计时
     for p in processes:
         for m in p.machines:
             m.transition(m.state, total_sec, warmup_sec)
     for b in buffers:
         b.record_wip(total_sec, warmup_sec)
+    if backorder_book is not None:
+        backorder_book.close(total_sec)
+        daily_backlog_end[n_days - 1] = float(backorder_book.total)
 
     # 汇总工序五态占比（含外部工单加工占比）
     proc_metrics: list[ProcessSimMetricOut] = []
@@ -2051,12 +2179,41 @@ def _run_single_replication(
             output_units=round(daily_output[i], 1),
             stockout_units=round(daily_stockouts[i], 1),
             avg_wip=round(daily_wip_sum[i] / daily_wip_cnt[i], 1) if daily_wip_cnt[i] > 0 else 0.0,
+            backorder_units=round(daily_backlog_end[i], 1),
         )
         for i in range(n_days)
     ]
 
-    customer_ship_daily = float(fulfilled_demand) / max(measure_days, 1e-6)
+    bo_fulfilled = backorder_book.fulfilled if backorder_book is not None else 0
+    customer_ship_daily = float(fulfilled_demand + bo_fulfilled) / max(measure_days, 1e-6)
     total_scrap = float(sum(p.scrap_units for p in processes))
+
+    if backorder_book is not None:
+        bo_stats = _BackorderRepStats(
+            created=backorder_book.created,
+            fulfilled=backorder_book.fulfilled,
+            end_units=backorder_book.total,
+            peak_units=backorder_book.peak,
+            avg_units=backorder_book.area_sec / measure_sec,
+            delays_days=list(backorder_book.delays_days),
+            prod_created=dict(backorder_book.prod_created),
+            prod_fulfilled=dict(backorder_book.prod_fulfilled),
+            prod_end_units=backorder_book.end_units_by_product(),
+            daily_end_units=[float(x) for x in daily_backlog_end],
+        )
+    else:
+        bo_stats = _BackorderRepStats(
+            created=0,
+            fulfilled=0,
+            end_units=0,
+            peak_units=0,
+            avg_units=0.0,
+            delays_days=[],
+            prod_created={},
+            prod_fulfilled={},
+            prod_end_units={},
+            daily_end_units=[0.0] * n_days,
+        )
     return (
         rep_summary,
         proc_metrics,
@@ -2074,6 +2231,7 @@ def _run_single_replication(
         total_demand_events,
         on_time_events,
         prod_on_time,
+        bo_stats,
     )
 
 
@@ -2159,6 +2317,14 @@ def run_discrete_simulation(
     agg_prod_on_time: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
     agg_total_demand = 0
     agg_on_time = 0
+    # P2 欠交聚合（跨复制取均值；补交延迟样本合并后求均值/P95）
+    agg_bo_fulfilled = 0
+    agg_bo_end = 0.0
+    agg_bo_peak = 0.0
+    agg_bo_avg = 0.0
+    agg_bo_delays: list[float] = []
+    agg_prod_bo_fulfilled: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_prod_bo_end: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
 
     for r in range(config.replications):
         if cancel_check and cancel_check():
@@ -2181,6 +2347,7 @@ def run_discrete_simulation(
             rep_demand_events,
             rep_on_time,
             p_on_time,
+            bo_stats,
         ) = _run_single_replication(
             graph=graph,
             demand=demand,
@@ -2212,6 +2379,14 @@ def run_discrete_simulation(
             agg_prod_dem[pi] += int(p_dem.get(pi, 0))
             agg_prod_ful[pi] += int(p_ful.get(pi, 0))
             agg_prod_on_time[pi] += int(p_on_time.get(pi, 0))
+        agg_bo_fulfilled += int(bo_stats.fulfilled)
+        agg_bo_end += float(bo_stats.end_units)
+        agg_bo_peak += float(bo_stats.peak_units)
+        agg_bo_avg += float(bo_stats.avg_units)
+        agg_bo_delays.extend(bo_stats.delays_days)
+        for pi in range(len(cum_weights)):
+            agg_prod_bo_fulfilled[pi] += int(bo_stats.prod_fulfilled.get(pi, 0))
+            agg_prod_bo_end[pi] += float(bo_stats.prod_end_units.get(pi, 0))
 
     n_rep = max(1, len(rep_summaries))
 
@@ -2304,6 +2479,7 @@ def run_discrete_simulation(
                     output_units=round(sum(p.output_units for p in pts) / n_rep, 1),
                     stockout_units=round(sum(p.stockout_units for p in pts) / n_rep, 1),
                     avg_wip=round(sum(p.avg_wip for p in pts) / n_rep, 1),
+                    backorder_units=round(sum((p.backorder_units or 0.0) for p in pts) / n_rep, 1),
                 )
             )
 
@@ -2337,6 +2513,12 @@ def run_discrete_simulation(
         otd_basis = "fill_rate"
         otd_pct = agg_on_time / agg_total_demand * 100.0
 
+    # 最终交付率（P2）：（按期满足 + 补交）/ 全部需求事件；与「期末欠交率」互补
+    agg_fulfilled = sum(agg_prod_ful.values())
+    final_delivery_rate = (
+        (agg_fulfilled + agg_bo_fulfilled) / agg_total_demand * 100.0 if agg_total_demand > 0 else 100.0
+    )
+
     # 聚合多产品离散仿真 KPI 明细
     agg_product_metrics: list[ProductSimMetricOut] = []
     if len(product_names) >= 2:
@@ -2350,6 +2532,9 @@ def run_discrete_simulation(
             p_srv = (p_ful_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
             p_on_time_ev = agg_prod_on_time.get(pi, 0)
             p_otd = (p_on_time_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            p_bo_ful = agg_prod_bo_fulfilled.get(pi, 0)
+            p_fdr = ((p_ful_ev + p_bo_ful) / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            p_bo_end = agg_prod_bo_end.get(pi, 0.0) / n_rep
             if p_lts:
                 p_avg_lt = _mean(p_lts)
                 p_p95_lt = _percentile(p_lts, 95.0)
@@ -2366,6 +2551,8 @@ def run_discrete_simulation(
                     p95_lead_time_days=round(p_p95_lt, 3),
                     service_level_pct=round(p_srv, 2),
                     on_time_delivery_pct=round(p_otd, 2),
+                    final_delivery_rate_pct=round(p_fdr, 2),
+                    backorder_end_units=round(p_bo_end, 1),
                 )
             )
 
@@ -2430,6 +2617,14 @@ def run_discrete_simulation(
         bottleneck_daily_output=round(bn_daily_out, 1),
         customer_daily_shipments=round(cust_daily_ship, 1),
         warmup_warning=warmup_warn,
+        backorder_mode="backorder" if config.enable_backorder else "lost_sales",
+        final_delivery_rate_pct=round(final_delivery_rate, 2),
+        backorder_end_units=round(agg_bo_end / n_rep, 1),
+        backorder_peak_units=round(agg_bo_peak / n_rep, 1),
+        backorder_avg_units=round(agg_bo_avg / n_rep, 1),
+        backorder_fulfilled_units=round(agg_bo_fulfilled / n_rep, 1),
+        backorder_avg_delay_days=round(_mean(agg_bo_delays), 3),
+        backorder_p95_delay_days=round(_percentile(agg_bo_delays, 95.0), 3),
     )
 
 

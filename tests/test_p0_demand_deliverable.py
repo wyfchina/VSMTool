@@ -284,8 +284,9 @@ def test_case_l_deliverable_and_bottleneck_attribution():
     res = _des(graph_l(), 950.0, _products(900.0, 50.0))
     assert abs(res.customer_daily_shipments - 530.0) / 530.0 <= 0.05
     sim_by_name = {m.product_name: m for m in res.product_metrics}
-    assert sim_by_name["A"].service_level_pct == pytest.approx(53.33, abs=3.0)
-    assert sim_by_name["B"].service_level_pct == pytest.approx(100.0, abs=3.0)
+    # 欠交模型下按期满足率会被旧欠交挤占（到货优先补交），分品种对拍改用最终交付率
+    assert sim_by_name["A"].final_delivery_rate_pct == pytest.approx(53.33, abs=3.0)
+    assert sim_by_name["B"].final_delivery_rate_pct == pytest.approx(100.0, abs=3.0)
 
 
 def test_case_c_bom_merge_deliverable_capped_by_demand():
