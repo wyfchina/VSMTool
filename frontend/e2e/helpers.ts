@@ -43,8 +43,8 @@ export function paletteItem(page: Page, label: string): Locator {
 export async function openApp(page: Page): Promise<void> {
   await page.goto('/');
   await expect(toolbar(page)).toBeVisible();
-  // 始终先打开示例项目并等图谱载入：应用若以空画布启动，首次放置节点会触发
-  // React Flow 的初始「适应画布」，把画布放大到 200% 并把节点居中。
+  // 始终先打开示例项目并等图谱载入，保证各用例起点一致。
+  // （空画布启动时放置首个节点不再触发自动缩放，见 canvas.spec.ts 的回归用例）
   const onSeed = (await breadcrumbProject(page).innerText()).includes(SEED_PROJECT);
   if (onSeed) {
     await expect(nodes(page)).toHaveCount(SEED_AS_IS_NODES);

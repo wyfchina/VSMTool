@@ -119,4 +119,78 @@ test.describe('画布交互', () => {
     await nodeInspector(page).getByRole('tab', { name: '产能与换型' }).click();
     await expect(nodeInspector(page).getByLabel('周期 CT (秒)')).toHaveValue('45');
   });
+
+  test('空白项目启动后放置首个节点，画布保持 100% 且节点落在落点', async ({ page }) => {
+    const projectName = (await breadcrumbProject(page).innerText()).trim();
+
+    // 以空画布重新启动应用：修复前首个节点会被挂起的初始「适应画布」放大到 200% 并居中
+    await page.reload();
+    await expect(toolbar(page)).toBeVisible();
+    await expect(breadcrumbProject(page)).toContainText(projectName);
+    await expect(nodes(page)).toHaveCount(0);
+
+    const paneBox = await pane(page).boundingBox();
+    if (!paneBox) throw new Error('画布不可见');
+    const drop = { x: 700, y: 200 }; // 空白画布中央有空状态提示卡片，落点避开它
+    await addNodeAt(page, '库存/缓冲', drop);
+
+    // 等节点测量完成，确认没有触发自动适配
+    await page.waitForTimeout(600);
+    await expect(toolbar(page).getByTitle('点击重置缩放至 100%')).toHaveText('100%');
+
+    const box = await nodes(page).first().boundingBox();
+    if (!box) throw new Error('节点不可见');
+    expect(Math.abs(box.x - paneBox.x - drop.x)).toBeLessThan(15);
+    expect(Math.abs(box.y - paneBox.y - drop.y)).toBeLessThan(15);
+  });
+
+  test('以非空项目启动时自动适配画布，所有节点都在可视区内', async ({ page }) => {
+    const projectName = (await breadcrumbProject(page).innerText()).trim();
+
+    // 以空画布重新启动后放置节点：此时视口为初始状态，落点即画布坐标
+    await page.reload();
+    await expect(toolbar(page)).toBeVisible();
+    await expect(breadcrumbProject(page)).toContainText(projectName);
+    await expect(nodes(page)).toHaveCount(0);
+
+    const firstPane = await pane(page).boundingBox();
+    if (!firstPane) throw new Error('画布不可见');
+    await addNodeAt(page, '库存/缓冲', {
+      x: Math.round(firstPane.width * 0.3),
+      y: Math.round(firstPane.height * 0.25),
+    });
+    // 第二个节点贴近右缘：100% 缩放下会有一半在可视区外，必须自动适配才能全部看到
+    await addNodeAt(page, '库存/缓冲', {
+      x: firstPane.width - 30,
+      y: Math.round(firstPane.height * 0.45),
+    });
+    await save(page);
+
+    await page.reload();
+    await expect(toolbar(page)).toBeVisible();
+    await expect(breadcrumbProject(page)).toContainText(projectName);
+    await expect(nodes(page)).toHaveCount(2);
+
+    const paneBox = await pane(page).boundingBox();
+    if (!paneBox) throw new Error('画布不可见');
+    const allInside = async () => {
+      const boxes = await nodes(page).evaluateAll((els) =>
+        els.map((el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        }),
+      );
+      return (
+        boxes.length === 2 &&
+        boxes.every(
+          (b) =>
+            b.left >= paneBox.x - 1 &&
+            b.top >= paneBox.y - 1 &&
+            b.right <= paneBox.x + paneBox.width + 1 &&
+            b.bottom <= paneBox.y + paneBox.height + 1,
+        )
+      );
+    };
+    await expect.poll(allInside, { timeout: 5000 }).toBe(true);
+  });
 });

@@ -104,6 +104,8 @@ export interface VsmState {
   future: GraphSnapshot[];
   dirty: boolean;
   loading: boolean;
+  /** 整图被加载动作替换的次数（切换项目/方案、导入图谱或 Excel），供画布在加载后做一次性适配 */
+  graphLoadSeq: number;
   saving: boolean;
   error: string | null;
   toast: string | null;
@@ -528,6 +530,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
     future: [],
     dirty: false,
     loading: false,
+    graphLoadSeq: 0,
     saving: false,
     error: null,
     toast: null,
@@ -582,6 +585,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
         }
         set({
           currentAlternative: alt,
+          graphLoadSeq: get().graphLoadSeq + 1,
           nodes,
           edges,
           edgeRouting: meta.edgeRouting,
@@ -1450,6 +1454,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
           available_time_sec_per_day:
             payload.available_time_sec_per_day ?? cur.available_time_sec_per_day,
         },
+        graphLoadSeq: get().graphLoadSeq + 1,
         nodes,
         edges,
         edgeRouting: meta.edgeRouting,
@@ -1471,6 +1476,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
         const { nodes, edges } = fromGraphDto(updated.graph);
         set({
           currentAlternative: updated,
+          graphLoadSeq: get().graphLoadSeq + 1,
           nodes,
           edges,
           dirty: false,

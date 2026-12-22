@@ -7,6 +7,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   SelectionMode,
+  useNodesInitialized,
   useReactFlow,
   type Edge,
   type Node,
@@ -35,6 +36,7 @@ function CanvasInner() {
   const [contextMenu, setContextMenu] = useState<ContextMenuTarget>(null);
   const [showMiniMap, setShowMiniMap] = useState(true);
   const { screenToFlowPosition, fitView } = useReactFlow();
+  const nodesInitialized = useNodesInitialized();
 
   const canvasTool = useUiStore((s) => s.canvasTool);
   const setCanvasTool = useUiStore((s) => s.setCanvasTool);
@@ -43,6 +45,7 @@ function CanvasInner() {
   const togglePalette = useUiStore((s) => s.togglePalette);
 
   const loading = useVsmStore((s) => s.loading);
+  const graphLoadSeq = useVsmStore((s) => s.graphLoadSeq);
   const currentAlternative = useVsmStore((s) => s.currentAlternative);
   const nodes = useVsmStore((s) => s.nodes);
   const edges = useVsmStore((s) => s.edges);
@@ -72,6 +75,24 @@ function CanvasInner() {
   const handleFitView = useCallback(() => {
     void fitView({ padding: 0.14, duration: 250 });
   }, [fitView]);
+
+  // 整图加载完成后适配一次画布。这里不用 <ReactFlow fitView>：以空画布启动时它会一直排队，
+  // 等用户放下第一个节点才触发，把画布放大到最大缩放并把节点居中。
+  // 规则：仅当加载动作替换了整图、图非空且节点已测量时适配；空图与用户手动加节点不缩放。
+  const handledLoadSeqRef = useRef(-1);
+  const didInitialFitRef = useRef(false);
+  useEffect(() => {
+    if (didInitialFitRef.current || loading) return;
+    if (graphLoadSeq === handledLoadSeqRef.current) return;
+    if (nodes.length === 0) {
+      handledLoadSeqRef.current = graphLoadSeq;
+      return;
+    }
+    if (!nodesInitialized) return;
+    handledLoadSeqRef.current = graphLoadSeq;
+    didInitialFitRef.current = true;
+    void fitView({ padding: 0.14 });
+  }, [fitView, graphLoadSeq, loading, nodes.length, nodesInitialized]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -309,8 +330,6 @@ function CanvasInner() {
             setContextMenu({ kind: 'pane', flowPos, x: e.clientX, y: e.clientY });
           }}
           onMoveStart={() => setContextMenu(null)}
-          fitView
-          fitViewOptions={{ padding: 0.14 }}
           deleteKeyCode={null}
         >
           <Background variant={BackgroundVariant.Dots} gap={18} size={1} color="#cbd5e1" />
