@@ -9,3 +9,4 @@
 | [data-dictionary.md](./data-dictionary.md) | SQLite 表结构、图谱 JSON Schema、14 项仅记录字段、KPI 与仿真/韧性接口数据字典 |
 | [ui-modernization-plan.md](./ui-modernization-plan.md) | UI 现代化改版规划方案 |
 | [code-review-findings.md](./code-review-findings.md) | 阶段性代码检查与整改记录 |
+| [VSMTool-E2E-回归测试说明-2026-12-22.md](./VSMTool-E2E-回归测试说明-2026-12-22.md) | 前端 Playwright E2E 回归测试的交付内容、覆盖范围、运行方式与发现的产品问题 |
