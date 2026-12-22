@@ -12,7 +12,7 @@ import heapq
 import math
 import random
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 from backend.kpi_engine import (
@@ -149,6 +149,122 @@ class _BackorderRepStats:
     daily_end_units: list[float]
 
 
+class _ItemQueue:
+    """缓冲内的工件队列：按入队顺序存放，并维护按品种的索引。
+
+    对外用法与 ``deque`` 一致（``append`` / ``popleft`` / ``len`` / 布尔判断 / 按序迭代），
+    另提供按品种计数与「取该品种最早一件」。原先每次开工判断都要扫描整个队列
+    （``has_item_for`` / ``has_enough_for`` / ``pop_for_products`` / 下游分派），
+    在十万级批量 + 多品种图上近似二次复杂度；改为索引后这些操作均为 O(品种数)。
+    """
+
+    __slots__ = ("_items", "_order", "_by_product", "_counts", "_seq")
+
+    def __init__(self) -> None:
+        self._items: dict[int, _Item] = {}
+        # 入队序号（升序）；已取出的序号成为墓碑，访问队首时惰性跳过，墓碑过多时整体压实
+        self._order: deque[int] = deque()
+        self._by_product: dict[int, deque[int]] = {}
+        self._counts: dict[int, int] = {}
+        self._seq = 0
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+    def __iter__(self) -> Iterator[_Item]:
+        items = self._items
+        for key in self._order:
+            it = items.get(key)
+            if it is not None:
+                yield it
+
+    def _head_key(self) -> int:
+        items = self._items
+        order = self._order
+        while order:
+            if order[0] in items:
+                return order[0]
+            order.popleft()
+        raise IndexError("pop from an empty _ItemQueue")
+
+    def head(self) -> _Item:
+        return self._items[self._head_key()]
+
+    def append(self, item: _Item) -> None:
+        self._seq += 1
+        key = self._seq
+        self._items[key] = item
+        self._order.append(key)
+        q = self._by_product.get(item.product_idx)
+        if q is None:
+            q = self._by_product[item.product_idx] = deque()
+        q.append(key)
+        self._counts[item.product_idx] = self._counts.get(item.product_idx, 0) + 1
+
+    def _take(self, key: int) -> _Item:
+        """取出序号为 key 的工件；key 必须是队首或该品种最早的存活件。"""
+        item = self._items.pop(key)
+        pi = item.product_idx
+        self._counts[pi] -= 1
+        if self._counts[pi] <= 0:
+            del self._counts[pi]
+        q = self._by_product[pi]
+        if q[0] == key:
+            q.popleft()
+        else:  # 理论上不会发生：key 总是该品种最早的存活件
+            q.remove(key)
+        if not q:
+            del self._by_product[pi]
+        if len(self._order) > 2 * len(self._items) + 64:
+            live = self._items
+            self._order = deque(k for k in self._order if k in live)
+        return item
+
+    def popleft(self) -> _Item:
+        return self._take(self._head_key())
+
+    def has_for(self, accepted: set[int]) -> bool:
+        counts = self._counts
+        return any(counts.get(pi, 0) > 0 for pi in accepted)
+
+    def count_for(self, accepted: set[int]) -> int:
+        counts = self._counts
+        return sum(counts.get(pi, 0) for pi in accepted)
+
+    def strict_count_for(self, accepted: set[int], limit: int) -> int:
+        """严格 FIFO：从队首起连续属于 accepted 的件数，最多统计 limit 件。"""
+        cnt = 0
+        for it in self:
+            if it.product_idx not in accepted:
+                break
+            cnt += 1
+            if cnt >= limit:
+                break
+        return cnt
+
+    def first_key_for(self, accepted: set[int]) -> int | None:
+        """这些品种中最早入队的一件的序号（无则 None）。"""
+        best: int | None = None
+        for pi in accepted:
+            q = self._by_product.get(pi)
+            if q is not None and (best is None or q[0] < best):
+                best = q[0]
+        return best
+
+    def pop_first_for(self, accepted: set[int]) -> _Item | None:
+        key = self.first_key_for(accepted)
+        if key is None:
+            return None
+        return self._take(key)
+
+    def distinct_products_in_order(self) -> list[int]:
+        """队列中出现的品种，按各自最早一件的入队先后排序（每个品种只出现一次）。"""
+        return sorted(self._by_product, key=lambda pi: self._by_product[pi][0])
+
+
 @dataclass
 class _BufferSim:
     node_id: str
@@ -158,7 +274,7 @@ class _BufferSim:
     max_cap: float
     reorder_point: float
     is_supermarket: bool
-    queue: deque[_Item] = field(default_factory=deque)
+    queue: _ItemQueue = field(default_factory=_ItemQueue)
     kanban_open: bool = True
     kanban_triggers: int = 0
     delay_sec: float = 0.0
@@ -214,32 +330,27 @@ class _BufferSim:
         return item
 
     def has_item_for(self, accepted: set[int] | None, strict_fifo: bool = False) -> bool:
-        if not self.queue:
+        q = self.queue
+        if not q:
             return False
         if accepted is None:
             return True
         if strict_fifo:
-            return self.queue[0].product_idx in accepted
-        return any(it.product_idx in accepted for it in self.queue)
+            return q.head().product_idx in accepted
+        return q.has_for(accepted)
 
     def has_enough_for(self, accepted: set[int] | None, qty: int, strict_fifo: bool = False) -> bool:
         """是否至少有 qty 件可被本工序取用的在制品（装配合流按 BOM 数量取料用）。"""
         if qty <= 0:
             return True
-        if not self.queue:
+        q = self.queue
+        if not q:
             return False
         if accepted is None:
-            return len(self.queue) >= qty
+            return len(q) >= qty
         if strict_fifo:
-            cnt = 0
-            for it in self.queue:
-                if it.product_idx not in accepted:
-                    break
-                cnt += 1
-                if cnt >= qty:
-                    return True
-            return False
-        return sum(1 for it in self.queue if it.product_idx in accepted) >= qty
+            return q.strict_count_for(accepted, qty) >= qty
+        return q.count_for(accepted) >= qty
 
     def pop_for_products(
         self,
@@ -248,25 +359,23 @@ class _BufferSim:
         warmup_sec: float,
         strict_fifo: bool = False,
     ) -> _Item | None:
-        if not self.queue:
+        q = self.queue
+        if not q:
             return None
         if accepted is None:
             return self.pop(now, warmup_sec)
         if strict_fifo:
-            if self.queue[0].product_idx not in accepted:
+            if q.head().product_idx not in accepted:
                 return None
             return self.pop(now, warmup_sec)
-        for idx, it in enumerate(self.queue):
-            if it.product_idx in accepted:
-                self.record_wip(now, warmup_sec)
-                if idx == 0:
-                    item = self.queue.popleft()
-                else:
-                    item = it
-                    del self.queue[idx]
-                self._on_popped(now, warmup_sec)
-                return item
-        return None
+        if q.first_key_for(accepted) is None:
+            return None
+        self.record_wip(now, warmup_sec)
+        item = q.pop_first_for(accepted)
+        if item is None:
+            return None
+        self._on_popped(now, warmup_sec)
+        return item
 
 
 @dataclass
@@ -1738,12 +1847,15 @@ def _run_single_replication(
         max_dispatch = len(b.queue)
         dispatched = 0
         while b.queue and dispatched < max_dispatch:
-            # 找出当前可被某个就绪下游承接的工件与可选目标工序（同一产品类型只评估一次）
-            iter_items = (b.queue[0],) if b.is_fifo_strict else b.queue
+            # 找出当前可被某个就绪下游承接的品种与可选目标工序（每个品种只评估一次，按最早入队顺序）
+            iter_prods = (
+                (b.queue.head().product_idx,)
+                if b.is_fifo_strict
+                else b.queue.distinct_products_in_order()
+            )
             chosen_target: tuple[int, int] | None = None
             checked_prods: set[int] = set()
-            for it in iter_items:
-                pi = it.product_idx
+            for pi in iter_prods:
                 if pi in checked_prods:
                     continue
                 checked_prods.add(pi)
