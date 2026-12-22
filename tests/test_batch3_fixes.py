@@ -244,10 +244,10 @@ def test_resilience_score_breakdown_and_readonly_gets(client: TestClient):
 
 
 def test_health_version_and_static_des_steady_consistency(client: TestClient):
-    # #30 健康检查同时保留 phase="3" 并给出 version="0.3.0"
+    # #30 健康检查同时保留 phase="3" 并给出 version="1.0.0"
     health = client.get("/api/health").json()
     assert health["phase"] == "3"
-    assert health["version"] == "0.3.0"
+    assert health["version"] == "1.0.0"
 
     # #29 静态理论产能与无波动稳态 DES 瓶颈日产出一致性测试（偏差 <= 8%）
     demand = 400.0

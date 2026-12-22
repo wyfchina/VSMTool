@@ -28,7 +28,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="VSMTool",
         description="本地 Web 价值流图（VSM）分析、山积图与多方案对比平台",
-        version="0.3.0",
+        version="1.0.0",
         lifespan=lifespan,
     )
 

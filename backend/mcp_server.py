@@ -65,7 +65,7 @@ from backend.sim_cache import build_sim_fingerprint, find_reusable_run
 from backend.sim_engine import run_discrete_simulation as engine_run_discrete_simulation
 
 MCP_PROTOCOL_DEFAULT = "2024-11-05"
-SERVER_INFO = {"name": "vsmtool", "version": "0.1.0"}
+SERVER_INFO = {"name": "vsmtool", "version": "1.0.0"}
 
 
 def _log(msg: str) -> None:

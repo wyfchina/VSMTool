@@ -1,6 +1,6 @@
 [project]
 name = "vsmtool"
-version = "0.1.0"
+version = "1.0.0"
 description = "VSMTool：本地 Web 价值流图（VSM）分析、多方案对比与仿真平台"
 requires-python = ">=3.12"
 dependencies = [
