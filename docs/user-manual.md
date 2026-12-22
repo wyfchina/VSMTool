@@ -1,7 +1,7 @@
 # VSMTool 用户手册
 
 **版本适用范围**：VSMTool 本地 Web 平台（`new_faceplate` 分支，涵盖 Phase 1–3 核心分析模块及 Phase 4 零依赖本地 MCP Server）  
-**参照基准**：SimVSM 3.22 核心业务模型与分析逻辑（全开源离线实现）
+
 
 ---
 
