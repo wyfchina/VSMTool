@@ -329,8 +329,10 @@ def test_health_version_and_static_des_steady_consistency(client: TestClient):
 
     static_res = calculate_vsm_kpis(g, demand, avail_sec)
     assert static_res.bottleneck_node_id == "p2"
-    # P2 CT=60s，8h=28800s，理论产能 = 480 件/天
-    assert static_res.theoretical_daily_capacity == pytest.approx(480.0, rel=1e-3)
+    # P2 CT=60s，8h=28800s，设备理论总产能 = 480 件/天；主指标按当前需求结构封顶于需求
+    assert static_res.capacity_basis == "demand_constrained"
+    assert static_res.theoretical_daily_capacity == pytest.approx(demand, rel=1e-3)
+    assert static_res.unconstrained_daily_capacity == pytest.approx(480.0, rel=1e-3)
 
     des_res = run_discrete_simulation(
         graph=g,
@@ -346,7 +348,7 @@ def test_health_version_and_static_des_steady_consistency(client: TestClient):
             enable_rework=False,
         ),
     )
-    # 推式稳态下瓶颈实际日产出与静态理论日产能一致（<= 5%），且客户日发货贴合客户日需求（<= 5%）
-    assert abs(des_res.bottleneck_daily_output - static_res.theoretical_daily_capacity) / static_res.theoretical_daily_capacity <= 0.05
-    assert abs(des_res.avg_daily_throughput - static_res.theoretical_daily_capacity) / static_res.theoretical_daily_capacity <= 0.05
+    # 推式稳态下瓶颈实际日产出与设备理论总产能一致（<= 5%），且客户日发货贴合客户日需求（<= 5%）
+    assert abs(des_res.bottleneck_daily_output - static_res.unconstrained_daily_capacity) / static_res.unconstrained_daily_capacity <= 0.05
+    assert abs(des_res.avg_daily_throughput - static_res.unconstrained_daily_capacity) / static_res.unconstrained_daily_capacity <= 0.05
     assert abs(des_res.customer_daily_shipments - demand) / demand <= 0.05

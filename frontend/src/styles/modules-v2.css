@@ -554,6 +554,29 @@
   background: var(--color-bad-soft);
 }
 
+/* 混线约束产能：分品种可达量与缺口 */
+.capacity-mix-block {
+  margin: 8px 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-subtle);
+}
+
+.capacity-mix-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  margin-bottom: 6px;
+}
+
+.capacity-mix-foot {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--color-text-muted);
+}
+
 .tab-btn,
 .tl-mode-btn {
   border-radius: var(--radius-sm);
@@ -647,3 +670,85 @@
   color: #b91c1c;
   border-color: #fecaca;
 }
+
+/* B 档可追溯性：输入快照信息条与只读图谱预览 */
+.snapshot-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-basis: 100%;
+  padding-top: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.snapshot-bar .vsm-badge {
+  margin-left: 0;
+}
+
+.snapshot-bar-meta,
+.snapshot-bar-note {
+  color: var(--color-text-muted);
+}
+
+.snapshot-bar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.snapshot-error {
+  padding: 8px 0;
+  font-size: 12px;
+  color: #b91c1c;
+}
+
+.snapshot-section-title {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  color: var(--color-text);
+}
+
+.snapshot-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 6px 16px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.snapshot-meta-grid > div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.snapshot-meta-grid > div > span:first-child {
+  min-width: 84px;
+  color: var(--color-text-muted);
+}
+
+.snapshot-meta-grid code {
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.snapshot-graph-wrap {
+  max-height: 380px;
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-subtle);
+}
+
+.snapshot-graph-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 360px;
+}
+

@@ -138,11 +138,26 @@ def test_api_compare_simulations(client: TestClient):
     alt1_item = cmp1["items"][1]
     assert alt1_item["result"]["avg_daily_throughput"] >= base_item["result"]["avg_daily_throughput"]
 
-    # 第二轮：开启 use_latest_saved 应命中缓存
+    # 第二轮：开启 use_latest_saved 且配置与图谱均未变化 → 应命中缓存
     r2 = client.post(
         f"/api/projects/{proj_id}/compare-simulations",
-        json={"use_latest_saved": True},
+        json={
+            "use_latest_saved": True,
+            "config": {"sim_days": 5, "warmup_days": 1, "replications": 2, "base_seed": 42},
+        },
     )
     assert r2.status_code == 200
     cmp2 = r2.json()
     assert all(item["from_cache"] for item in cmp2["items"])
+
+    # 第三轮：仅改仿真配置 → 不得复用旧结果（缓存按输入指纹校验）
+    r3 = client.post(
+        f"/api/projects/{proj_id}/compare-simulations",
+        json={
+            "use_latest_saved": True,
+            "config": {"sim_days": 6, "warmup_days": 1, "replications": 2, "base_seed": 42},
+        },
+    )
+    assert r3.status_code == 200
+    cmp3 = r3.json()
+    assert all(not item["from_cache"] for item in cmp3["items"])

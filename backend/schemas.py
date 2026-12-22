@@ -261,6 +261,37 @@ class ValidationWarningOut(BaseModel):
     message: str
 
 
+class ProductCapacityOut(BaseModel):
+    """按当前需求结构下各品种的可交付量、满足率与缺口（件/天）。"""
+
+    product_name: str
+    daily_demand: float
+    attainable: float
+    gap: float
+    restricted: bool = False
+    # 需求满足率（%）：可交付量 / 日需求
+    fill_rate_pct: float = 100.0
+    # 卡住该品种的瓶颈节点标签（按瓶颈分组同比例削减时给出）
+    binding_labels: list[str] = Field(default_factory=list)
+    # 补充说明（如"无可行路径"）
+    note: str = ""
+
+
+class CapacityConstraintOut(BaseModel):
+    """可交付量计算中的瓶颈约束：某节点产能把一组品种压到了同一满足率。"""
+
+    node_id: str
+    label: str
+    node_type: str
+    # 节点自身单位的日产能与满载需求下需要承担的日流量
+    capacity_per_day: float
+    required_per_day: float
+    utilization_pct: float
+    # 被该约束同时卡住的品种，以及它们被压到的满足率（%）
+    products: list[str] = Field(default_factory=list)
+    fill_rate_pct: float = 100.0
+
+
 class TimelineSegmentOut(BaseModel):
     id: str
     label: str
@@ -328,6 +359,14 @@ class VsmKpiOut(BaseModel):
     line_balance_efficiency_pct: float
     theoretical_daily_capacity: float
     takt_attainment_pct: float
+    # 主指标口径：demand_constrained（按当前需求结构的可交付量，P0-5 起为默认口径）/
+    # network_max_flow、mix_constrained、min_fallback（旧结果遗留口径）/ unavailable
+    capacity_basis: str = "network_max_flow"
+    # 不限品种的设备理论总产能（件/天），仅供诊断参考，不用于交付决策
+    unconstrained_daily_capacity: float = 0.0
+    product_capacity: list[ProductCapacityOut] = Field(default_factory=list)
+    # 可交付量计算中的瓶颈约束（节点 × 被卡住的品种）
+    bottleneck_constraints: list[CapacityConstraintOut] = Field(default_factory=list)
     static_flow_grade: float = 0.0
     measurement_range_label: str | None = None
     process_metrics: list[ProcessMetricOut]
@@ -387,6 +426,8 @@ class SimulationConfigIn(BaseModel):
     mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
     enable_breakdowns: bool = True
     enable_rework: bool = False
+    # P2 欠交生命周期：缺货需求入队、成品到货优先补交；关闭即回到「缺货即丢单」模型
+    enable_backorder: bool = True
     shift_calendar_id: str | None = None
 
 
@@ -439,6 +480,8 @@ class DailySimPointOut(BaseModel):
     output_units: float
     stockout_units: float
     avg_wip: float
+    # P2：当日末欠交件数；历史结果（无欠交模型）缺失该字段时为 None
+    backorder_units: float | None = None
 
 
 class ProductSimMetricOut(BaseModel):
@@ -450,6 +493,9 @@ class ProductSimMetricOut(BaseModel):
     p95_lead_time_days: float
     service_level_pct: float
     on_time_delivery_pct: float
+    # P2：最终交付率（按期 + 补交）/ 期末欠交；历史结果缺失时为 None
+    final_delivery_rate_pct: float | None = None
+    backorder_end_units: float | None = None
 
 
 class SimulationResultOut(BaseModel):
@@ -468,6 +514,8 @@ class SimulationResultOut(BaseModel):
     sim_bottleneck_util_pct: float
     static_lead_time_days: float
     static_daily_capacity: float
+    static_capacity_basis: str = "network_max_flow"
+    static_unconstrained_daily_capacity: float = 0.0
     warmup_days: float
     sim_days: float
     replications: int
@@ -478,12 +526,24 @@ class SimulationResultOut(BaseModel):
     replication_summaries: list[ReplicationSummaryOut]
     daily_series: list[DailySimPointOut] = Field(default_factory=list)
     on_time_delivery_pct: float = 100.0
+    # 交付达成率口径：lead_time_threshold（按客户前置期阈值）/ fill_rate（即时满足即按期）/ no_demand（统计期无需求）
+    on_time_delivery_basis: str = "fill_rate"
     pps_disposition_hours: float = 0.0
     formula_deviations: list[FormulaDeviationNoticeOut] = Field(default_factory=list)
     product_metrics: list[ProductSimMetricOut] = Field(default_factory=list)
     bottleneck_daily_output: float = 0.0
     customer_daily_shipments: float = 0.0
     warmup_warning: str | None = None
+    # P2 欠交生命周期：backorder（欠交入队 + 到货优先补交）/ lost_sales（缺货即丢单）/ legacy（历史结果）
+    backorder_mode: str = "legacy"
+    # 最终交付率 =（按期满足 + 补交）/ 全部需求事件；与「期末欠交率」互补
+    final_delivery_rate_pct: float | None = None
+    backorder_end_units: float | None = None
+    backorder_peak_units: float | None = None
+    backorder_avg_units: float | None = None
+    backorder_fulfilled_units: float | None = None
+    backorder_avg_delay_days: float | None = None
+    backorder_p95_delay_days: float | None = None
 
 
 class SimCompareRequest(BaseModel):
@@ -514,6 +574,42 @@ class SimCompareResponse(BaseModel):
     items: list[SimCompareItem]
 
 
+class InputSnapshotBrief(BaseModel):
+    """输入快照摘要：用于在历史记录上展示"本结果基于何版本输入"。"""
+
+    id: str
+    input_hash: str
+    graph_hash: str
+    node_count: int
+    edge_count: int
+    product_count: int
+    created_at: datetime
+    # 当前画布图谱是否已与快照不同（改图后旧结果应被识别为"基于旧输入"）
+    graph_changed: bool = False
+
+
+class InputSnapshotOut(BaseModel):
+    """输入快照详情：可复算的全部输入（图谱 / 产品 / 班次 / 需求 / 工时 / 配置）。"""
+
+    id: str
+    alternative_id: str
+    input_hash: str
+    graph_hash: str
+    node_count: int
+    edge_count: int
+    product_count: int
+    customer_demand_per_day: float
+    available_time_sec_per_day: float
+    daily_working_sec_override: float | None = None
+    # 运行时使用的配置对象原样转储：仿真为 SimulationConfigIn，韧性为 ResilienceRequest
+    config: dict[str, Any] = Field(default_factory=dict)
+    products: list[ProductOut] = Field(default_factory=list)
+    shift_calendars: dict[str, float] = Field(default_factory=dict)
+    graph: VsmGraph
+    created_at: datetime
+    graph_changed: bool = False
+
+
 class SimulationRunOut(BaseModel):
     id: str
     alternative_id: str
@@ -521,6 +617,7 @@ class SimulationRunOut(BaseModel):
     config: SimulationConfigIn
     result: SimulationResultOut
     created_at: datetime
+    snapshot: InputSnapshotBrief | None = None
 
 
 class SimJobOut(BaseModel):
@@ -639,6 +736,13 @@ class ResilienceRequest(BaseModel):
     replications: int = Field(default=3, ge=1, le=20)
     base_seed: int = Field(default=42, ge=0, le=1_000_000)
     shift_calendar_id: str | None = None
+    # 仿真内核参数：默认值保持韧性评估既有口径（ct_cv=0.08 / mttr_min=20 / 允许故障 / 不返修）
+    ct_cv: float = Field(default=0.08, ge=0.0, le=0.5)
+    mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
+    enable_breakdowns: bool = True
+    enable_rework: bool = False
+    # P2 欠交生命周期：默认开启；关闭即回到「缺货即丢单」，既有韧性数值不变
+    enable_backorder: bool = True
 
 
 class ResilienceDayPointOut(BaseModel):
@@ -648,6 +752,9 @@ class ResilienceDayPointOut(BaseModel):
     baseline_wip: float
     disrupted_wip: float
     disrupted_stockouts: float
+    # P2：当日末欠交件数；历史结果（无欠交模型）缺失时为 None
+    baseline_backorder_units: float | None = None
+    disrupted_backorder_units: float | None = None
 
 
 class ResilienceScoreFactorOut(BaseModel):
@@ -665,6 +772,10 @@ class ResilienceResultOut(BaseModel):
     baseline_service_level_pct: float
     disrupted_service_level_pct: float
     service_level_drop_pct: float
+    baseline_on_time_delivery_pct: float = 100.0
+    disrupted_on_time_delivery_pct: float = 100.0
+    on_time_delivery_drop_pct: float = 0.0
+    on_time_delivery_basis: str = "fill_rate"
     total_lost_units: float
     time_to_survive_days: float
     time_to_recover_days: float
@@ -673,6 +784,16 @@ class ResilienceResultOut(BaseModel):
     target_node_label: str
     recovery_series: list[ResilienceDayPointOut]
     score_breakdown: list[ResilienceScoreFactorOut] = Field(default_factory=list)
+    # 扰动窗口超出仿真期末时被截断的天数（0 表示未截断）
+    disruption_clipped_days: float = 0.0
+    # P2 欠交生命周期：backorder / lost_sales / legacy（历史结果）
+    backorder_mode: str = "legacy"
+    baseline_final_delivery_rate_pct: float | None = None
+    disrupted_final_delivery_rate_pct: float | None = None
+    disrupted_backorder_peak_units: float | None = None
+    disrupted_backorder_end_units: float | None = None
+    # 扰动开始后欠交首次清零所经过的天数；0 = 全程无欠交；None = 仿真期内未清零
+    backorder_clear_day: float | None = None
 
 
 class ResilienceScenarioOut(BaseModel):
@@ -681,6 +802,7 @@ class ResilienceScenarioOut(BaseModel):
     name: str
     disruption: DisruptionSpec
     result: ResilienceResultOut
+    snapshot: InputSnapshotBrief | None = None
 
 
 ResilienceStrategyKind = Literal[
@@ -713,6 +835,11 @@ class ResilienceCompareRequest(BaseModel):
     replications: int = Field(default=3, ge=1, le=20)
     base_seed: int = Field(default=42, ge=0, le=1_000_000)
     shift_calendar_id: str | None = None
+    ct_cv: float = Field(default=0.08, ge=0.0, le=0.5)
+    mttr_min: float = Field(default=20.0, ge=1.0, le=480.0)
+    enable_breakdowns: bool = True
+    enable_rework: bool = False
+    enable_backorder: bool = True
     strategies: list[ResilienceStrategySpec] = Field(default_factory=_default_resilience_strategies)
 
 

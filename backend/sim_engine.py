@@ -74,6 +74,82 @@ class _Item:
 
 
 @dataclass
+class _BackorderBook:
+    """欠交订单簿（P2）：按品种 FIFO 记录「需求发生但无现货」的时刻。
+
+    到货优先补交：成品到货时先冲抵该品种最早的一笔欠交，再进入成品缓冲。
+    仅在 ``SimulationConfigIn.enable_backorder`` 开启时创建；关闭时不创建对象，
+    行为与历史「缺货即丢单」模型逐位一致。
+    """
+
+    avail_sec: float
+    queues: dict[int, deque[float]] = field(default_factory=dict)
+    total: int = 0
+    peak: int = 0
+    area_sec: float = 0.0
+    last_t: float = 0.0
+    created: int = 0
+    fulfilled: int = 0
+    delays_days: list[float] = field(default_factory=list)
+    prod_created: dict[int, int] = field(default_factory=dict)
+    prod_fulfilled: dict[int, int] = field(default_factory=dict)
+
+    def _touch(self, now: float) -> None:
+        if now > self.last_t:
+            self.area_sec += self.total * (now - self.last_t)
+            self.last_t = now
+
+    def enqueue(self, prod_idx: int, now: float) -> None:
+        self._touch(now)
+        self.queues.setdefault(prod_idx, deque()).append(now)
+        self.total += 1
+        self.created += 1
+        self.prod_created[prod_idx] = self.prod_created.get(prod_idx, 0) + 1
+        if self.total > self.peak:
+            self.peak = self.total
+
+    def has(self, prod_idx: int) -> bool:
+        q = self.queues.get(prod_idx)
+        return bool(q)
+
+    def fulfill(self, prod_idx: int, now: float) -> float | None:
+        """冲抵该品种最早一笔欠交，返回客户等待天数（原需求时刻 → 补交时刻）；无欠交返回 None。"""
+        q = self.queues.get(prod_idx)
+        if not q:
+            return None
+        self._touch(now)
+        demand_t = q.popleft()
+        self.total -= 1
+        self.fulfilled += 1
+        self.prod_fulfilled[prod_idx] = self.prod_fulfilled.get(prod_idx, 0) + 1
+        wait_days = (now - demand_t) / self.avail_sec
+        self.delays_days.append(wait_days)
+        return wait_days
+
+    def close(self, now: float) -> None:
+        self._touch(now)
+
+    def end_units_by_product(self) -> dict[int, int]:
+        return {pi: len(q) for pi, q in self.queues.items() if q}
+
+
+@dataclass
+class _BackorderRepStats:
+    """单次复制的欠交统计（关闭欠交模型时各项恒为 0）。"""
+
+    created: int
+    fulfilled: int
+    end_units: int
+    peak_units: int
+    avg_units: float
+    delays_days: list[float]
+    prod_created: dict[int, int]
+    prod_fulfilled: dict[int, int]
+    prod_end_units: dict[int, int]
+    daily_end_units: list[float]
+
+
+@dataclass
 class _BufferSim:
     node_id: str
     label: str
@@ -104,6 +180,7 @@ class _BufferSim:
     upstream_buf_indices: list[int] = field(default_factory=list)
     downstream_buf_indices: list[int] = field(default_factory=list)
     downstream_buf_indices: list[int] = field(default_factory=list)
+    src_node_id: str | None = None
 
     def record_wip(self, now: float, warmup_sec: float) -> None:
         if now > self.last_change_t:
@@ -144,6 +221,25 @@ class _BufferSim:
         if strict_fifo:
             return self.queue[0].product_idx in accepted
         return any(it.product_idx in accepted for it in self.queue)
+
+    def has_enough_for(self, accepted: set[int] | None, qty: int, strict_fifo: bool = False) -> bool:
+        """是否至少有 qty 件可被本工序取用的在制品（装配合流按 BOM 数量取料用）。"""
+        if qty <= 0:
+            return True
+        if not self.queue:
+            return False
+        if accepted is None:
+            return len(self.queue) >= qty
+        if strict_fifo:
+            cnt = 0
+            for it in self.queue:
+                if it.product_idx not in accepted:
+                    break
+                cnt += 1
+                if cnt >= qty:
+                    return True
+            return False
+        return sum(1 for it in self.queue if it.product_idx in accepted) >= qty
 
     def pop_for_products(
         self,
@@ -251,6 +347,15 @@ class _ProcessSim:
     foreign_orders: list[tuple[str, float, float, float]] = field(default_factory=list)
     foreign_queue: deque[_Item] = field(default_factory=deque)
     foreign_completed_units: int = 0
+    input_bom_default: float = 1.0
+    is_assembly_type: bool = False
+    bom_requirements: dict[int, float] = field(default_factory=dict)
+    requires_all_inputs: bool = False
+    # 装配合流按品种确定齐料范围：品种下标 -> 该品种需齐料的输入缓冲下标
+    assembly_inputs: dict[int, list[int]] = field(default_factory=dict)
+    # 装配争用时按品种需求比例轮转：品种下标 -> 需求权重 / 已开工套数（不设品种优先级）
+    assembly_weights: dict[int, float] = field(default_factory=dict)
+    assembly_started: dict[int, float] = field(default_factory=dict)
 
 
 def _resolve_sim_node_accepted(
@@ -301,14 +406,16 @@ def _compile_topology(
     shift_calendars: dict[str, float] | None = None,
     product_keys: list[list[str]] | None = None,
     cum_weights: list[float] | None = None,
+    product_demands: list[float] | None = None,
 ) -> tuple[
     list[_ProcessSim],
     list[_BufferSim],
-    list[tuple[int, float, int]],
+    list[tuple[int, float, int, str]],
     list[int],
     list[int],
     bool,
     dict[str, int],
+    dict[str, set[str]],
 ]:
     """将 VSM 图谱物料流子图编译为支持多支路分流、溢出路由与外部占用的有向离散仿真网络。"""
     p_keys = product_keys or []
@@ -332,13 +439,24 @@ def _compile_topology(
 
     ordered = _order_material_nodes(graph)
     if not ordered:
-        return [], [], [], [], [], False, pool_capacity
+        return [], [], [], [], [], False, pool_capacity, {}
 
     node_map = {n.id: n for n in ordered}
+    # 连线级 BOM 倍率（支线覆盖优先，用于装配合流按 BOM 数量取料）
+    edge_bom: dict[tuple[str, str], float] = {}
+    for edge in graph.edges:
+        if str(edge.data.get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        if edge.source in node_map and edge.target in node_map and edge.source != edge.target:
+            rb = (edge.data or {}).get("bomMultiplier")
+            if rb is not None and rb != "":
+                parsed = _to_float(rb, -1.0)
+                if parsed > 0:
+                    edge_bom[(edge.source, edge.target)] = max(0.1, parsed)
     flow_types = {"process", "assembly_process", "lead_process", "inventory", "supermarket", "fifo_lane"}
     flow_nodes = [n for n in ordered if n.type in flow_types]
     if not flow_nodes:
-        return [], [], [], [], [], False, pool_capacity
+        return [], [], [], [], [], False, pool_capacity, {}
     flow_id_set = {n.id for n in flow_nodes}
 
     # 构建完整物料流有向邻接表，并穿透非流程节点（供应商/运输/客户）直连相邻流程节点
@@ -515,6 +633,7 @@ def _compile_topology(
             accepted_products=acc,
             exit_strategy=str(d.get("exitStrategy") or "first_free"),
             is_fifo_strict=bool(d.get("isFifo", False)) or is_fifo,
+            src_node_id=node.id,
         )
         for it in init_items:
             b.queue.append(it)
@@ -525,6 +644,10 @@ def _compile_topology(
 
     def _make_process(node: VsmNode) -> int:
         d = node.data or {}
+        input_bom_default = max(
+            0.1, _to_float(d.get("bomMultiplier"), 2.0 if node.type == "assembly_process" else 1.0)
+        )
+        is_assembly_type = node.type == "assembly_process"
         acc = _node_acc(node)
         product_ct_map: dict[str, float] = {}
         entries = d.get("productEntries")
@@ -666,6 +789,8 @@ def _compile_topology(
                 accepted_products=acc,
                 exit_strategy=str(d.get("exitStrategy") or "first_free"),
                 foreign_orders=foreign_specs,
+                input_bom_default=input_bom_default,
+                is_assembly_type=is_assembly_type,
             )
         )
         proc_idx_by_id[node.id] = proc_idx
@@ -716,6 +841,7 @@ def _compile_topology(
                         accepted_products=processes[pv].accepted_products,
                         upstream_proc_indices=[pu],
                         downstream_proc_indices=[pv],
+                        src_node_id=u_id,
                     )
                     buffers.append(mid_b)
                     mb_idx = len(buffers) - 1
@@ -724,7 +850,7 @@ def _compile_topology(
 
     # 识别供应商供料入口缓冲（每个显式供应商映射到它指向的入口流程节点/缓冲）
     supplier_nodes = [n for n in ordered if n.type == "supplier"]
-    supplier_schedules: list[tuple[int, float, int]] = []
+    supplier_schedules: list[tuple[int, float, int, str]] = []
     entry_buf_indices: list[int] = []
 
     def _ensure_entry_buf_for_flow(fid: str) -> int | None:
@@ -767,9 +893,22 @@ def _compile_topology(
         for tgt in targets:
             eb = _ensure_entry_buf_for_flow(tgt)
             if eb is not None:
-                supplier_schedules.append((eb, interval_sec, qty))
+                supplier_schedules.append((eb, interval_sec, qty, sup.id))
                 if eb not in entry_buf_indices:
                     entry_buf_indices.append(eb)
+
+    # 每个供应商沿物料流可达的全部节点（含自身），用于把扰动目标绑定到具体供应商/物流路径
+    supplier_reach: dict[str, set[str]] = {}
+    for sup in supplier_nodes:
+        seen: set[str] = {sup.id}
+        queue: deque[str] = deque([sup.id])
+        while queue:
+            curr = queue.popleft()
+            for nxt in raw_adj.get(curr, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(nxt)
+        supplier_reach[sup.id] = seen
 
     # 无上游工序也未绑定供应商的入口流程（包括直接以库存作为入口的拓扑），启用无限供料并补齐隐式入口队列
     if not supplier_schedules:
@@ -826,6 +965,62 @@ def _compile_topology(
             first_set = sets[0]
             b.is_fifo_strict = all(s == first_set for s in sets)
 
+    # 装配合流：解析每个工序各输入支路的 BOM 数量，并判定是否需集齐全部输入才能开工
+    for p in processes:
+        for ib in p.in_buf_indices:
+            src = buffers[ib].src_node_id
+            bom = edge_bom.get((src, p.node_id)) if src else None
+            if bom is None:
+                bom = p.input_bom_default
+            p.bom_requirements[ib] = bom
+        p.requires_all_inputs = p.is_assembly_type or any(
+            abs(q - 1.0) > 1e-9 for q in p.bom_requirements.values()
+        )
+
+    # 品种可达性：某品种的工件能否出现在某缓冲 / 工序（沿物料流正向传播到不动点）。
+    # 缓冲自身声明的承接集合只说明「允许」，实际还要看上游是否可能送来该品种（专用支路只会送出它承接的品种）。
+    n_prod = max(1, len(p_keys))
+    all_prods = set(range(n_prod))
+    buf_can = [set(all_prods) if b.accepted_products is None else set(b.accepted_products) for b in buffers]
+    proc_can = [set(all_prods) if p.accepted_products is None else set(p.accepted_products) for p in processes]
+    for _ in range(len(buffers) + len(processes) + 2):
+        changed = False
+        for bi, b in enumerate(buffers):
+            if not b.upstream_proc_indices and not b.upstream_buf_indices:
+                continue
+            reach: set[int] = set()
+            for u in b.upstream_proc_indices:
+                reach |= proc_can[u]
+            for ub in b.upstream_buf_indices:
+                reach |= buf_can[ub]
+            new = buf_can[bi] & reach
+            if new != buf_can[bi]:
+                buf_can[bi] = new
+                changed = True
+        for pi, p in enumerate(processes):
+            if not p.in_buf_indices:
+                continue
+            reach = set()
+            for ib in p.in_buf_indices:
+                reach |= buf_can[ib]
+            new = proc_can[pi] & reach
+            if new != proc_can[pi]:
+                proc_can[pi] = new
+                changed = True
+        if not changed:
+            break
+
+    # 装配合流按品种确定齐料范围：每件产出只从「该品种可能出现的输入支路」按 BOM 取料，
+    # 与静态可交付量口径（各品种只能在承接它的支路上流转，合流按 BOM 配比取料）一致。
+    p_demands = product_demands or []
+    for p in processes:
+        if not p.requires_all_inputs:
+            continue
+        for q in sorted(proc_can[p.idx]):
+            p.assembly_inputs[q] = [ib for ib in p.in_buf_indices if q in buf_can[ib]]
+            w = p_demands[q] if 0 <= q < len(p_demands) and p_demands[q] > 0 else 1.0
+            p.assembly_weights[q] = w
+
     return (
         processes,
         buffers,
@@ -834,6 +1029,7 @@ def _compile_topology(
         fg_buf_indices,
         has_measure_range,
         pool_capacity,
+        supplier_reach,
     )
 
 
@@ -882,6 +1078,7 @@ def _run_single_replication(
     disruption: DisruptionSpec | None = None,
     shift_calendars: dict[str, float] | None = None,
     product_keys: list[list[str]] | None = None,
+    product_demands: list[float] | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[
     ReplicationSummaryOut,
@@ -896,6 +1093,11 @@ def _run_single_replication(
     dict[int, int],
     dict[int, int],
     dict[int, int],
+    float,
+    int,
+    int,
+    dict[int, int],
+    _BackorderRepStats,
 ]:
     rng = random.Random(seed)
     p_keys = product_keys or []
@@ -908,6 +1110,7 @@ def _run_single_replication(
         fg_buf_indices,
         has_measure_range,
         pool_capacity,
+        supplier_reach,
     ) = _compile_topology(
         graph,
         demand,
@@ -917,6 +1120,7 @@ def _run_single_replication(
         shift_calendars=shift_calendars,
         product_keys=p_keys,
         cum_weights=cum_weights,
+        product_demands=product_demands,
     )
     pool_available: dict[str, int] = dict(pool_capacity)
     pool_members: dict[str, list[int]] = {}
@@ -939,11 +1143,33 @@ def _run_single_replication(
         else float("-inf")
     )
 
+    # 扰动目标绑定：supplier_outage / transport_delay 只作用于目标节点相关的供应商补货路径
+    # （target 为空时保持兼容：作用于全部供应商）
+    affected_supplier_idx: set[int] | None = None
+    if disruption and disruption.disruption_type in {"supplier_outage", "transport_delay"}:
+        target_id = (disruption.target_node_id or "").strip()
+        if target_id:
+            affected_supplier_idx = {
+                s_idx
+                for s_idx, sched in enumerate(supplier_schedules)
+                if sched[3] == target_id or target_id in supplier_reach.get(sched[3], set())
+            }
+            if not affected_supplier_idx:
+                raise ValueError(f"扰动目标节点「{target_id}」未匹配到任何供应商补货路径")
+    elif disruption and disruption.disruption_type == "demand_surge":
+        target_id = (disruption.target_node_id or "").strip()
+        if target_id:
+            node = next((n for n in graph.nodes if n.id == target_id), None)
+            if node is None or node.type != "customer":
+                raise ValueError("需求突增扰动的目标节点必须是客户节点")
+
     n_days = max(1, math.ceil(config.sim_days))
     daily_output = [0.0] * n_days
     daily_stockouts = [0.0] * n_days
     daily_wip_sum = [0.0] * n_days
     daily_wip_cnt = [0] * n_days
+    daily_backlog_end = [0.0] * n_days
+    fg_buf_set = set(fg_buf_indices)
 
     def day_index(t_sec: float) -> int:
         return min(n_days - 1, max(0, int(t_sec // avail_sec)))
@@ -961,7 +1187,7 @@ def _run_single_replication(
         return (p_idx << 12) | m_idx
 
     # 注册供应商补货调度
-    for s_idx, (_eb_idx, interval_sec, _qty) in enumerate(supplier_schedules):
+    for s_idx, (_eb_idx, interval_sec, _qty, _sup_id) in enumerate(supplier_schedules):
         push_ev(min(interval_sec * 0.5, total_sec * 0.25), "SUPPLIER_DELIVERY", s_idx, 0)
 
     # 注册共享设备外部订单到达
@@ -978,7 +1204,10 @@ def _run_single_replication(
 
     # 若为工序强制宕机扰动，注入起止事件
     if disruption and disruption.disruption_type == "machine_breakdown" and processes:
-        target_p = next((p for p in processes if p.node_id == disruption.target_node_id), None)
+        target_id = (disruption.target_node_id or "").strip()
+        target_p = next((p for p in processes if p.node_id == target_id), None) if target_id else None
+        if target_p is None and target_id:
+            raise ValueError(f"设备故障扰动的目标节点「{target_id}」不是工序节点")
         if target_p is None:
             target_p = max(processes, key=lambda pr: pr.ct_sec / max(1, len(pr.machines)))
         push_ev(disrupt_start_sec, "FORCED_BD_START", target_p.idx, 0)
@@ -1001,15 +1230,36 @@ def _run_single_replication(
         push_ev(t_samp, "SAMPLE_WIP", 0, 0)
         t_samp += sample_step
 
+    # 每日末记录欠交件数（用于欠交曲线与韧性清零天数）；仅在开启欠交模型时有意义
+    for d_i in range(n_days):
+        push_ev((d_i + 1) * avail_sec, "DAY_END", 0, 0)
+
     lead_times_days: list[float] = []
     prod_lt_samples: dict[int, list[float]] = {i: [] for i in range(n_products)}
     prod_completed: dict[int, int] = {i: 0 for i in range(n_products)}
     prod_demand_events: dict[int, int] = {i: 0 for i in range(n_products)}
     prod_fulfilled: dict[int, int] = {i: 0 for i in range(n_products)}
+    prod_on_time: dict[int, int] = {i: 0 for i in range(n_products)}
     fulfilled_demand = 0
     total_demand_events = 0
+    on_time_events = 0
     total_completed_fg = 0
     wip_points: list[WipTimePointOut] = []
+    # P2 欠交订单簿：关闭开关时不创建，缺货需求按历史行为直接丢弃
+    backorder_book: _BackorderBook | None = (
+        _BackorderBook(avail_sec=avail_sec, last_t=warmup_sec) if config.enable_backorder else None
+    )
+
+    # 交付达成率口径：客户节点配置 leadTimeThresholdHours 时按「满足且前置期达标」判定，
+    # 未配置时按「即时满足即视为按期」（即填充率口径）。缺货需求一律计入分母。
+    lt_threshold_hours = 0.0
+    for n in graph.nodes:
+        if n.type == "customer":
+            th = _to_float((n.data or {}).get("leadTimeThresholdHours"), 0.0)
+            if th > 0:
+                lt_threshold_hours = th
+                break
+    lt_threshold_days = (lt_threshold_hours * 3600.0) / avail_sec if lt_threshold_hours > 0 else 0.0
 
     def _pick_prod_for_buf(b: _BufferSim) -> int:
         if n_products <= 1:
@@ -1073,7 +1323,34 @@ def _run_single_replication(
             for ob in p.out_buf_indices
         )
 
+    def _try_ship_backorder(buf_idx: int, item: _Item, now: float) -> bool:
+        """到货优先补交：末端成品缓冲到货时先冲抵该品种最早的欠交。
+
+        返回 True 表示该工件已直接发运给欠交客户，不再进入缓冲。
+        补交一律不计入「按期满足率」；仅当客户节点配置了交期阈值、且客户等待
+        （原需求时刻 → 补交时刻）不超过阈值时，才计入交付达成率分子。
+        """
+        nonlocal on_time_events
+        if backorder_book is None or buf_idx not in fg_buf_set or now < warmup_sec:
+            return False
+        prod_idx = item.product_idx
+        if prod_idx < 0 or not backorder_book.has(prod_idx):
+            return False
+        wait_days = backorder_book.fulfill(prod_idx, now)
+        if wait_days is None:
+            return False
+        if not has_measure_range and item.entered_at is not None and item.entered_at >= 0:
+            lt_d = (now - item.entered_at) / avail_sec
+            lead_times_days.append(lt_d)
+            prod_lt_samples.setdefault(prod_idx, []).append(lt_d)
+        if lt_threshold_days > 0.0 and wait_days <= lt_threshold_days:
+            on_time_events += 1
+            prod_on_time[prod_idx] = prod_on_time.get(prod_idx, 0) + 1
+        return True
+
     def _push_buf_and_forward(buf_idx: int, item: _Item, now: float) -> None:
+        if _try_ship_backorder(buf_idx, item, now):
+            return
         b = buffers[buf_idx]
         if b.downstream_buf_indices and not b.downstream_proc_indices:
             elig_b = [
@@ -1095,6 +1372,9 @@ def _run_single_replication(
                 it = ub.pop_for_products(tb.accepted_products, now, warmup_sec, strict_fifo=ub.is_fifo_strict)
                 if it is None:
                     break
+                if _try_ship_backorder(target_buf_idx, it, now):
+                    try_release_blocked(ub_idx, now)
+                    continue
                 tb.push(it, now, warmup_sec)
                 try_release_blocked(ub_idx, now)
 
@@ -1167,6 +1447,94 @@ def _run_single_replication(
                     return False
         return True
 
+    def _assembly_pick_product(p: _ProcessSim) -> int | None:
+        """当前可开工的品种：齐料范围按品种确定；多品种同时可开工时取「已开工套数 ÷ 需求权重」最低者，不设品种优先级。"""
+        cands = p.assembly_inputs
+        if not cands:
+            return None
+        best_q: int | None = None
+        best_ratio = 0.0
+        for q in sorted(cands):
+            ins = cands[q]
+            if not ins:
+                continue
+            ok = True
+            for ib in ins:
+                if ib in infinite_entry_set:
+                    continue
+                b = buffers[ib]
+                qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
+                if not b.has_enough_for({q}, qty, strict_fifo=b.is_fifo_strict):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            ratio = p.assembly_started.get(q, 0.0) / max(p.assembly_weights.get(q, 1.0), 1e-9)
+            if best_q is None or ratio < best_ratio - 1e-9:
+                best_q, best_ratio = q, ratio
+        return best_q
+
+    def _can_start_assembly(p: _ProcessSim) -> int | None:
+        """装配合流：该品种需齐料的每条输入支路均按 BOM 数量齐料时才可开工；返回可开工的品种，否则 None。"""
+        if not p.in_buf_indices:
+            return None
+        q = _assembly_pick_product(p)
+        if q is None:
+            return None
+        for ib in p.assembly_inputs.get(q, []):
+            b = buffers[ib]
+            if ib in infinite_entry_set:
+                continue
+            if len(b.downstream_proc_indices) >= 2 and b.exit_strategy == "start_with_1":
+                my_pos = b.downstream_proc_indices.index(p.idx)
+                for earlier_idx in b.downstream_proc_indices[:my_pos]:
+                    ep = processes[earlier_idx]
+                    if ep.forced_down or ep.shift_off or not _has_open_out_for_process(ep):
+                        continue
+                    if not b.has_enough_for(ep.accepted_products, max(1, int(round(ep.bom_requirements.get(ib, 1.0)))), strict_fifo=b.is_fifo_strict):
+                        continue
+                    if ep.worker_pool_id and pool_available.get(ep.worker_pool_id, 0) <= 0:
+                        continue
+                    if any(em.state == "starved" and em.current_item is None for em in ep.machines):
+                        return None
+        return q
+
+    def _pull_assembly(p: _ProcessSim, now: float, prod_idx: int) -> tuple[_Item | None, int | None]:
+        """按 BOM 从该品种需齐料的每条输入支路取料，返回代表装配产出的首件工件与首个来源缓冲。"""
+        first_item: _Item | None = None
+        first_buf: int | None = None
+        for ib in p.assembly_inputs.get(prod_idx, []):
+            qty = max(1, int(round(p.bom_requirements.get(ib, 1.0))))
+            b = buffers[ib]
+            for _ in range(qty):
+                if not b.queue and ib in infinite_entry_set:
+                    b.push(
+                        _Item(
+                            product_idx=prod_idx,
+                            entered_at=now,
+                            measure_started_at=now if b.is_measure_start else None,
+                        ),
+                        now,
+                        warmup_sec,
+                    )
+                it = b.pop_for_products({prod_idx}, now, warmup_sec, strict_fifo=b.is_fifo_strict)
+                if it is None:
+                    break
+                if first_item is None:
+                    first_item = it
+                    first_buf = ib
+        if first_item is not None:
+            p.assembly_started[prod_idx] = p.assembly_started.get(prod_idx, 0.0) + 1.0
+        if first_item is not None and first_buf is not None:
+            fb = buffers[first_buf]
+            if first_item.entered_at is None and not fb.upstream_proc_indices:
+                first_item = _Item(
+                    product_idx=first_item.product_idx,
+                    entered_at=now,
+                    measure_started_at=first_item.measure_started_at,
+                )
+        return first_item, first_buf
+
     def try_start_machine(p_idx: int, m_idx: int, now: float, preferred_buf_idx: int | None = None) -> None:
         p = processes[p_idx]
         m = p.machines[m_idx]
@@ -1179,9 +1547,15 @@ def _run_single_replication(
         if p.worker_pool_id and m.holding_worker_pool is None and pool_available.get(p.worker_pool_id, 0) <= 0:
             return
 
-        can_normal = _has_open_out_for_process(p) and any(
-            _can_start_normal_from(p, ib) for ib in p.in_buf_indices
-        )
+        asm_prod: int | None = None
+        if p.requires_all_inputs:
+            if _has_open_out_for_process(p):
+                asm_prod = _can_start_assembly(p)
+            can_normal = asm_prod is not None
+        else:
+            can_normal = _has_open_out_for_process(p) and any(
+                _can_start_normal_from(p, ib) for ib in p.in_buf_indices
+            )
         can_foreign = bool(p.foreign_queue)
 
         # 当外部工单与本线在制品同时存在时交替服务，防止任何一方长期饿死
@@ -1201,6 +1575,8 @@ def _run_single_replication(
         pulled_buf_idx: int | None = None
         if take_foreign:
             item = p.foreign_queue.popleft()
+        elif p.requires_all_inputs and asm_prod is not None:
+            item, pulled_buf_idx = _pull_assembly(p, now, asm_prod)
         else:
             search_order = (
                 [preferred_buf_idx] + [ib for ib in p.in_buf_indices if ib != preferred_buf_idx]
@@ -1268,7 +1644,10 @@ def _run_single_replication(
         else:
             start_processing(p_idx, m_idx, now)
 
-        if pulled_buf_idx is not None:
+        if p.requires_all_inputs:
+            for ib in p.in_buf_indices:
+                try_release_blocked(ib, now)
+        elif pulled_buf_idx is not None:
             try_release_blocked(pulled_buf_idx, now)
 
     def start_processing(p_idx: int, m_idx: int, now: float) -> None:
@@ -1436,10 +1815,12 @@ def _run_single_replication(
 
         if kind == "SUPPLIER_DELIVERY":
             s_idx = a1
-            buf_idx, interval_sec, qty = supplier_schedules[s_idx]
+            buf_idx, interval_sec, qty, _sup_id = supplier_schedules[s_idx]
+            in_scope = affected_supplier_idx is None or s_idx in affected_supplier_idx
             if (
                 disruption
                 and disruption.disruption_type == "transport_delay"
+                and in_scope
                 and disrupt_start_sec <= now < disrupt_end_sec
             ):
                 delay_sec = disruption.duration_days * avail_sec * max(0.2, disruption.severity)
@@ -1451,6 +1832,7 @@ def _run_single_replication(
             if (
                 disruption
                 and disruption.disruption_type == "supplier_outage"
+                and in_scope
                 and disrupt_start_sec <= now < disrupt_end_sec
             ):
                 delivered_qty = int(round(qty * max(0.0, 1.0 - disruption.severity)))
@@ -1473,7 +1855,7 @@ def _run_single_replication(
 
         elif kind == "SUPPLIER_DELIVERY_DELAYED":
             s_idx = a1
-            buf_idx, _interval_sec, qty = supplier_schedules[s_idx]
+            buf_idx, _interval_sec, qty, _sup_id = supplier_schedules[s_idx]
             b = buffers[buf_idx]
             for _ in range(qty):
                 if len(b.queue) >= b.max_cap:
@@ -1745,9 +2127,23 @@ def _run_single_replication(
                         lt_d = (now - popped_item.entered_at) / avail_sec
                         lead_times_days.append(lt_d)
                         prod_lt_samples.setdefault(popped_item.product_idx, []).append(lt_d)
+                    # 交付达成率：阈值口径下需「满足 + 前置期达标」，填充率口径下满足即按期
+                    if lt_threshold_days > 0.0:
+                        lt_start = popped_item.measure_started_at if has_measure_range else None
+                        if lt_start is None or lt_start < 0:
+                            lt_start = popped_item.entered_at
+                        if lt_start is not None and lt_start >= 0 and (now - lt_start) / avail_sec <= lt_threshold_days:
+                            on_time_events += 1
+                            prod_on_time[req_prod] = prod_on_time.get(req_prod, 0) + 1
+                    else:
+                        on_time_events += 1
+                        prod_on_time[req_prod] = prod_on_time.get(req_prod, 0) + 1
                 try_release_blocked(popped_buf_idx, now)
             else:
                 daily_stockouts[day_index(now)] += 1.0
+                # P2：缺货需求进入欠交队列（仅统计期内入队；预热期缺货按历史行为丢弃）
+                if backorder_book is not None and now >= warmup_sec:
+                    backorder_book.enqueue(req_prod, now)
 
             next_takt = takt_sec
             if (
@@ -1775,12 +2171,20 @@ def _run_single_replication(
                 )
             )
 
+        elif kind == "DAY_END":
+            if backorder_book is not None:
+                end_idx = min(n_days - 1, max(0, int(round(now / avail_sec)) - 1))
+                daily_backlog_end[end_idx] = float(backorder_book.total)
+
     # 仿真结束时收尾计时
     for p in processes:
         for m in p.machines:
             m.transition(m.state, total_sec, warmup_sec)
     for b in buffers:
         b.record_wip(total_sec, warmup_sec)
+    if backorder_book is not None:
+        backorder_book.close(total_sec)
+        daily_backlog_end[n_days - 1] = float(backorder_book.total)
 
     # 汇总工序五态占比（含外部工单加工占比）
     proc_metrics: list[ProcessSimMetricOut] = []
@@ -1860,12 +2264,41 @@ def _run_single_replication(
             output_units=round(daily_output[i], 1),
             stockout_units=round(daily_stockouts[i], 1),
             avg_wip=round(daily_wip_sum[i] / daily_wip_cnt[i], 1) if daily_wip_cnt[i] > 0 else 0.0,
+            backorder_units=round(daily_backlog_end[i], 1),
         )
         for i in range(n_days)
     ]
 
-    customer_ship_daily = float(fulfilled_demand) / max(measure_days, 1e-6)
+    bo_fulfilled = backorder_book.fulfilled if backorder_book is not None else 0
+    customer_ship_daily = float(fulfilled_demand + bo_fulfilled) / max(measure_days, 1e-6)
     total_scrap = float(sum(p.scrap_units for p in processes))
+
+    if backorder_book is not None:
+        bo_stats = _BackorderRepStats(
+            created=backorder_book.created,
+            fulfilled=backorder_book.fulfilled,
+            end_units=backorder_book.total,
+            peak_units=backorder_book.peak,
+            avg_units=backorder_book.area_sec / measure_sec,
+            delays_days=list(backorder_book.delays_days),
+            prod_created=dict(backorder_book.prod_created),
+            prod_fulfilled=dict(backorder_book.prod_fulfilled),
+            prod_end_units=backorder_book.end_units_by_product(),
+            daily_end_units=[float(x) for x in daily_backlog_end],
+        )
+    else:
+        bo_stats = _BackorderRepStats(
+            created=0,
+            fulfilled=0,
+            end_units=0,
+            peak_units=0,
+            avg_units=0.0,
+            delays_days=[],
+            prod_created={},
+            prod_fulfilled={},
+            prod_end_units={},
+            daily_end_units=[0.0] * n_days,
+        )
     return (
         rep_summary,
         proc_metrics,
@@ -1880,6 +2313,10 @@ def _run_single_replication(
         prod_demand_events,
         prod_fulfilled,
         customer_ship_daily,
+        total_demand_events,
+        on_time_events,
+        prod_on_time,
+        bo_stats,
     )
 
 
@@ -1962,6 +2399,17 @@ def run_discrete_simulation(
     agg_prod_comp: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
     agg_prod_dem: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
     agg_prod_ful: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_prod_on_time: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_total_demand = 0
+    agg_on_time = 0
+    # P2 欠交聚合（跨复制取均值；补交延迟样本合并后求均值/P95）
+    agg_bo_fulfilled = 0
+    agg_bo_end = 0.0
+    agg_bo_peak = 0.0
+    agg_bo_avg = 0.0
+    agg_bo_delays: list[float] = []
+    agg_prod_bo_fulfilled: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
+    agg_prod_bo_end: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
 
     for r in range(config.replications):
         if cancel_check and cancel_check():
@@ -1981,6 +2429,10 @@ def run_discrete_simulation(
             p_dem,
             p_ful,
             c_ship_daily,
+            rep_demand_events,
+            rep_on_time,
+            p_on_time,
+            bo_stats,
         ) = _run_single_replication(
             graph=graph,
             demand=demand,
@@ -1992,6 +2444,7 @@ def run_discrete_simulation(
             shift_calendars=shift_calendars,
             product_keys=product_keys,
             cancel_check=cancel_check,
+            product_demands=product_target_demands,
         )
         if progress_cb:
             progress_cb(r + 1, config.replications)
@@ -2004,11 +2457,22 @@ def run_discrete_simulation(
         all_lt_samples.extend(lt_samples)
         all_daily.append(d_series)
         all_ship_daily.append(c_ship_daily)
+        agg_total_demand += int(rep_demand_events)
+        agg_on_time += int(rep_on_time)
         for pi in range(len(cum_weights)):
             agg_prod_lt[pi].extend(p_lt.get(pi, []))
             agg_prod_comp[pi] += float(p_comp.get(pi, 0))
             agg_prod_dem[pi] += int(p_dem.get(pi, 0))
             agg_prod_ful[pi] += int(p_ful.get(pi, 0))
+            agg_prod_on_time[pi] += int(p_on_time.get(pi, 0))
+        agg_bo_fulfilled += int(bo_stats.fulfilled)
+        agg_bo_end += float(bo_stats.end_units)
+        agg_bo_peak += float(bo_stats.peak_units)
+        agg_bo_avg += float(bo_stats.avg_units)
+        agg_bo_delays.extend(bo_stats.delays_days)
+        for pi in range(len(cum_weights)):
+            agg_prod_bo_fulfilled[pi] += int(bo_stats.prod_fulfilled.get(pi, 0))
+            agg_prod_bo_end[pi] += float(bo_stats.prod_end_units.get(pi, 0))
 
     n_rep = max(1, len(rep_summaries))
 
@@ -2101,6 +2565,7 @@ def run_discrete_simulation(
                     output_units=round(sum(p.output_units for p in pts) / n_rep, 1),
                     stockout_units=round(sum(p.stockout_units for p in pts) / n_rep, 1),
                     avg_wip=round(sum(p.avg_wip for p in pts) / n_rep, 1),
+                    backorder_units=round(sum((p.backorder_units or 0.0) for p in pts) / n_rep, 1),
                 )
             )
 
@@ -2120,11 +2585,25 @@ def run_discrete_simulation(
                 threshold_hours = th
                 break
 
-    if threshold_hours > 0 and all_lt_samples:
-        thresh_days = (threshold_hours * 3600.0) / avail_sec
-        otd_pct = (sum(1 for lt in all_lt_samples if lt <= thresh_days) / len(all_lt_samples)) * 100.0
+    # 交付达成率（OTD）：分母为全部客户需求事件（含缺货），分子为「按期交付」事件数。
+    # - 客户节点配置 leadTimeThresholdHours → 阈值口径：满足且前置期 ≤ 阈值才算按期；
+    # - 未配置阈值 → 填充率口径：即时满足即视为按期（此时 OTD = 填充率）；
+    # - 统计期内无需求事件 → 记 100% 并标注 no_demand，不再静默回退为服务水平均值。
+    if agg_total_demand <= 0:
+        otd_basis = "no_demand"
+        otd_pct = 100.0
+    elif threshold_hours > 0:
+        otd_basis = "lead_time_threshold"
+        otd_pct = agg_on_time / agg_total_demand * 100.0
     else:
-        otd_pct = avg_service
+        otd_basis = "fill_rate"
+        otd_pct = agg_on_time / agg_total_demand * 100.0
+
+    # 最终交付率（P2）：（按期满足 + 补交）/ 全部需求事件；与「期末欠交率」互补
+    agg_fulfilled = sum(agg_prod_ful.values())
+    final_delivery_rate = (
+        (agg_fulfilled + agg_bo_fulfilled) / agg_total_demand * 100.0 if agg_total_demand > 0 else 100.0
+    )
 
     # 聚合多产品离散仿真 KPI 明细
     agg_product_metrics: list[ProductSimMetricOut] = []
@@ -2137,18 +2616,17 @@ def run_discrete_simulation(
             p_dem_ev = agg_prod_dem.get(pi, 0)
             p_ful_ev = agg_prod_ful.get(pi, 0)
             p_srv = (p_ful_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            p_on_time_ev = agg_prod_on_time.get(pi, 0)
+            p_otd = (p_on_time_ev / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            p_bo_ful = agg_prod_bo_fulfilled.get(pi, 0)
+            p_fdr = ((p_ful_ev + p_bo_ful) / p_dem_ev * 100.0) if p_dem_ev > 0 else 100.0
+            p_bo_end = agg_prod_bo_end.get(pi, 0.0) / n_rep
             if p_lts:
                 p_avg_lt = _mean(p_lts)
                 p_p95_lt = _percentile(p_lts, 95.0)
-                if threshold_hours > 0:
-                    thresh_days = (threshold_hours * 3600.0) / avail_sec
-                    p_otd = (sum(1 for x in p_lts if x <= thresh_days) / len(p_lts)) * 100.0
-                else:
-                    p_otd = p_srv
             else:
                 p_avg_lt = 0.0
                 p_p95_lt = 0.0
-                p_otd = p_srv
             agg_product_metrics.append(
                 ProductSimMetricOut(
                     product_name=pname,
@@ -2159,13 +2637,15 @@ def run_discrete_simulation(
                     p95_lead_time_days=round(p_p95_lt, 3),
                     service_level_pct=round(p_srv, 2),
                     on_time_delivery_pct=round(p_otd, 2),
+                    final_delivery_rate_pct=round(p_fdr, 2),
+                    backorder_end_units=round(p_bo_end, 1),
                 )
             )
 
     des_deviations = _detect_des_formula_deviations(
         agg_procs=agg_procs,
         avg_tp=avg_tp,
-        static_daily_cap=static_kpis.theoretical_daily_capacity,
+        static_daily_cap=static_kpis.unconstrained_daily_capacity,
         avg_lt=avg_lt,
         p95_lt=p95_lt,
         static_lt=static_kpis.total_lead_time_days,
@@ -2204,6 +2684,8 @@ def run_discrete_simulation(
         sim_bottleneck_util_pct=round(bn.utilization_pct, 2) if bn else 0.0,
         static_lead_time_days=static_kpis.total_lead_time_days,
         static_daily_capacity=static_kpis.theoretical_daily_capacity,
+        static_capacity_basis=static_kpis.capacity_basis,
+        static_unconstrained_daily_capacity=static_kpis.unconstrained_daily_capacity,
         warmup_days=config.warmup_days,
         sim_days=config.sim_days,
         replications=config.replications,
@@ -2214,12 +2696,21 @@ def run_discrete_simulation(
         replication_summaries=rep_summaries,
         daily_series=agg_daily,
         on_time_delivery_pct=round(otd_pct, 2),
+        on_time_delivery_basis=otd_basis,
         pps_disposition_hours=round(pps_hours, 2),
         formula_deviations=des_deviations,
         product_metrics=agg_product_metrics,
         bottleneck_daily_output=round(bn_daily_out, 1),
         customer_daily_shipments=round(cust_daily_ship, 1),
         warmup_warning=warmup_warn,
+        backorder_mode="backorder" if config.enable_backorder else "lost_sales",
+        final_delivery_rate_pct=round(final_delivery_rate, 2),
+        backorder_end_units=round(agg_bo_end / n_rep, 1),
+        backorder_peak_units=round(agg_bo_peak / n_rep, 1),
+        backorder_avg_units=round(agg_bo_avg / n_rep, 1),
+        backorder_fulfilled_units=round(agg_bo_fulfilled / n_rep, 1),
+        backorder_avg_delay_days=round(_mean(agg_bo_delays), 3),
+        backorder_p95_delay_days=round(_percentile(agg_bo_delays, 95.0), 3),
     )
 
 
@@ -2247,7 +2738,7 @@ def _detect_des_formula_deviations(
                 code="des_severe_blocking",
                 severity="high" if worst_b.blocked_pct >= 25.0 else "warning",
                 title="DES 实测存在严重下游阻塞传播",
-                estimated_bias_range=f"仿真日均产出 ({avg_tp:.0f} 件) 较静态理论产能 ({static_daily_cap:.0f} 件) 折损约 {cap_gap_pct:.1f}%",
+                estimated_bias_range=f"仿真日均产出 ({avg_tp:.0f} 件) 较设备理论总产能 ({static_daily_cap:.0f} 件) 折损约 {cap_gap_pct:.1f}%",
                 trigger_reason=f"工序「{worst_b.label}」实测阻塞占比达 {worst_b.blocked_pct:.1f}%",
                 recommendation="优先扩大下游受阻缓冲容量，或提升下游慢速工位能力以打通流阻。",
             )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.db import Base
@@ -78,6 +78,9 @@ class Alternative(Base):
     field_evidences: Mapped[list[FieldEvidence]] = relationship(
         back_populates="alternative", cascade="all, delete-orphan"
     )
+    input_snapshots: Mapped[list[InputSnapshot]] = relationship(
+        back_populates="alternative", cascade="all, delete-orphan"
+    )
 
 
 class Product(Base):
@@ -124,6 +127,8 @@ class SimulationRun(Base):
     status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
     config_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     result_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     alternative: Mapped[Alternative] = relationship(back_populates="simulation_runs")
@@ -162,8 +167,45 @@ class ResilienceScenario(Base):
     duration_hours: Mapped[float] = mapped_column(Float, default=24.0, nullable=False)
     severity: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
     result_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    request_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
 
     alternative: Mapped[Alternative] = relationship(back_populates="resilience_scenarios")
+
+
+class InputSnapshot(Base):
+    """一次仿真/韧性分析当时的输入快照（按方案 + input_hash 去重）。
+
+    保存可复算的全部输入：图谱、产品、班次日历、需求、工时与仿真配置。
+    历史结果通过 ``simulation_runs.snapshot_id`` / ``resilience_scenarios.snapshot_id``
+    关联到具体输入版本，用于展示"本结果基于何版本输入"、查看当时图谱与按当时输入重跑。
+    """
+
+    __tablename__ = "input_snapshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    alternative_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("alternatives.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    graph_json: Mapped[str] = mapped_column(Text, default='{"nodes":[],"edges":[]}', nullable=False)
+    products_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    shift_calendars_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    config_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    customer_demand_per_day: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    available_time_sec_per_day: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    daily_working_sec_override: Mapped[float | None] = mapped_column(Float, nullable=True)
+    node_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    edge_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    product_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
+
+    alternative: Mapped[Alternative] = relationship(back_populates="input_snapshots")
+
+    __table_args__ = (
+        UniqueConstraint("alternative_id", "input_hash", name="uq_input_snapshots_alt_hash"),
+    )
 
 
 class FieldEvidence(Base):

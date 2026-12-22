@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import mimetypes
@@ -10,6 +11,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -30,11 +32,21 @@ from backend.field_capture import (
     export_verification_xlsx,
     parse_field_capture_bytes,
 )
+from backend.input_snapshot import (
+    build_input_payload,
+    canonical_json,
+    compute_input_hashes,
+    ensure_input_snapshot,
+    graph_hash_from_raw,
+    prune_orphan_snapshots,
+    snapshot_inputs,
+)
 from backend.kpi_engine import _split_product_tokens, calculate_vsm_kpis
 from backend.models import (
     Alternative,
     FieldEvidence,
     InformationFlowModel,
+    InputSnapshot,
     Product,
     Project,
     ResilienceScenario,
@@ -42,7 +54,12 @@ from backend.models import (
     SimulationRun,
     _utcnow,
 )
-from backend.resilience_engine import compare_resilience_strategies, run_resilience_analysis
+from backend.resilience_engine import (
+    compare_resilience_strategies,
+    run_resilience_analysis,
+    validate_disruption_target,
+    validate_resilience_request,
+)
 from backend.schemas import (
     AlternativeCloneRequest,
     AlternativeCreate,
@@ -54,6 +71,8 @@ from backend.schemas import (
     DisruptionSpec,
     FieldEvidenceOut,
     FieldImportResponse,
+    InputSnapshotBrief,
+    InputSnapshotOut,
     KpiCalculateRequest,
     ProductCreate,
     ProductOut,
@@ -87,6 +106,7 @@ from backend.seed import (
     create_simvsm_example_project,
     ensure_default_shift_calendars,
 )
+from backend.sim_cache import build_sim_fingerprint, find_reusable_run
 from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
 from backend.vsm4_engine import sync_and_score_vsm4
 
@@ -224,14 +244,81 @@ def _to_project_out(proj: Project) -> ProjectOut:
     )
 
 
-def _to_sim_run_out(run: SimulationRun) -> SimulationRunOut:
+def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
+    """读取历史/导入的仿真结果。
+
+    P1-4 口径修复之前生成的结果没有 ``on_time_delivery_basis`` 字段，模型校验会默认填成
+    ``fill_rate``；这里显式标记为 ``legacy``，避免前端把旧口径结果标注成新口径。
+    P0-5 之前的结果没有 ``static_capacity_basis`` 字段（校验默认填 ``network_max_flow``），
+    同样标记为 ``legacy``，避免与「可交付量」口径的结果并列比较。
+    P2 之前的结果没有 ``backorder_mode`` 字段（校验默认填 ``legacy``），这里显式再标记一次，
+    与上面两项保持同一写法。
+    """
+    res = SimulationResultOut.model_validate(raw)
+    if isinstance(raw, dict):
+        if "on_time_delivery_basis" not in raw:
+            res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+        if "static_capacity_basis" not in raw:
+            res = res.model_copy(update={"static_capacity_basis": "legacy"})
+        if "backorder_mode" not in raw:
+            res = res.model_copy(update={"backorder_mode": "legacy"})
+    return res
+
+
+def _load_stored_resilience_result(raw: Any) -> ResilienceResultOut:
+    """读取历史/导入的韧性结果，口径缺失时同样标记为 ``legacy``。"""
+    res = ResilienceResultOut.model_validate(raw)
+    if isinstance(raw, dict):
+        if "on_time_delivery_basis" not in raw:
+            res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
+        if "backorder_mode" not in raw:
+            res = res.model_copy(update={"backorder_mode": "legacy"})
+    return res
+
+
+def _snapshot_brief(
+    db: Session, snapshot_id: str | None, current_graph_hash: str | None
+) -> InputSnapshotBrief | None:
+    """把输入快照压成历史列表里展示的摘要；快照缺失（如早期记录）时返回 None。"""
+    if not snapshot_id:
+        return None
+    snap = db.get(InputSnapshot, snapshot_id)
+    if snap is None:
+        return None
+    return InputSnapshotBrief(
+        id=snap.id,
+        input_hash=snap.input_hash,
+        graph_hash=snap.graph_hash,
+        node_count=snap.node_count,
+        edge_count=snap.edge_count,
+        product_count=snap.product_count,
+        created_at=snap.created_at,
+        graph_changed=(current_graph_hash is not None and current_graph_hash != snap.graph_hash),
+    )
+
+
+def _alt_graph_hash(db: Session, alt_id: str) -> str | None:
+    """当前画布图谱的快照同口径哈希；方案不存在或图谱损坏时返回 None（不判定"已变更"）。"""
+    alt = db.get(Alternative, alt_id)
+    if alt is None:
+        return None
+    try:
+        return graph_hash_from_raw(alt.graph_json)
+    except (ValidationError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+def _to_sim_run_out(
+    db: Session, run: SimulationRun, current_graph_hash: str | None = None
+) -> SimulationRunOut:
     return SimulationRunOut(
         id=run.id,
         alternative_id=run.alternative_id,
         status=run.status,
         config=SimulationConfigIn.model_validate(json.loads(run.config_json)),
-        result=SimulationResultOut.model_validate(json.loads(run.result_json)),
+        result=_load_stored_sim_result(json.loads(run.result_json)),
         created_at=run.created_at,
+        snapshot=_snapshot_brief(db, run.snapshot_id, current_graph_hash),
     )
 
 
@@ -431,8 +518,483 @@ def duplicate_project(
     return _to_project_out(_get_project_or_404(db, new_proj.id))
 
 
+# ---------- 项目导出/导入（v2：附带仿真历史、韧性情景与现场证据；v3：附带输入快照） ----------
+
+# 单个证据文件与整包证据内容的体积上限（base64 内嵌，避免导出包过大）
+MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
+MAX_EVIDENCE_TOTAL_BYTES = 40 * 1024 * 1024
+MAX_IMPORT_SIMULATIONS = 50
+MAX_IMPORT_SCENARIOS = 50
+MAX_IMPORT_EVIDENCES = 200
+MAX_IMPORT_SNAPSHOTS = 200
+
+
+def _iso_or_none(dt: Any) -> str | None:
+    return dt.isoformat() if isinstance(dt, datetime) else None
+
+
+def _parse_iso_datetime(raw: Any) -> datetime | None:
+    """宽松解析导出包中的 ISO 时间戳；无法解析时返回 None（由数据库默认值接管）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _decode_import_base64(raw: Any) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("内容为空")
+    cleaned = raw.strip()
+    if cleaned.startswith("data:") and "," in cleaned:
+        cleaned = cleaned.split(",", 1)[1]
+    return base64.b64decode(cleaned, validate=True)
+
+
+def _snapshot_hash_map(db: Session, alt_id: str) -> dict[str, str]:
+    """方案下 {快照 id: input_hash}，导出时用于让历史结果引用快照。"""
+    rows = db.scalars(select(InputSnapshot).where(InputSnapshot.alternative_id == alt_id)).all()
+    return {snap.id: snap.input_hash for snap in rows}
+
+
+def _snapshot_config_kind(config: Any) -> str:
+    """区分快照里的配置对象：韧性请求（含 disruption）与仿真配置。"""
+    return "resilience" if isinstance(config, dict) and "disruption" in config else "simulation"
+
+
+def _export_input_snapshots(db: Session, alt_id: str) -> list[dict[str, Any]]:
+    """导出该方案被历史结果引用的输入快照（含可复算输入），供导入后查看当时图谱与重跑。"""
+    referenced = {
+        sid
+        for sid in db.scalars(
+            select(SimulationRun.snapshot_id).where(SimulationRun.alternative_id == alt_id)
+        ).all()
+        if sid
+    }
+    referenced |= {
+        sid
+        for sid in db.scalars(
+            select(ResilienceScenario.snapshot_id).where(ResilienceScenario.alternative_id == alt_id)
+        ).all()
+        if sid
+    }
+    if not referenced:
+        return []
+
+    rows = db.scalars(
+        select(InputSnapshot)
+        .where(InputSnapshot.id.in_(referenced))
+        .order_by(InputSnapshot.created_at.asc(), InputSnapshot.id.asc())
+    ).all()
+    items: list[dict[str, Any]] = []
+    for snap in rows:
+        try:
+            graph = json.loads(snap.graph_json or "{}")
+            products = json.loads(snap.products_json or "[]")
+            shift_calendars = json.loads(snap.shift_calendars_json or "{}")
+            config = json.loads(snap.config_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if (
+            not isinstance(graph, dict)
+            or not isinstance(products, list)
+            or not isinstance(shift_calendars, dict)
+            or not isinstance(config, dict)
+        ):
+            continue
+        items.append(
+            {
+                "input_hash": snap.input_hash,
+                "graph_hash": snap.graph_hash,
+                "graph": graph,
+                "products": products,
+                "shift_calendars": shift_calendars,
+                "config": config,
+                "config_kind": _snapshot_config_kind(config),
+                "customer_demand_per_day": snap.customer_demand_per_day,
+                "available_time_sec_per_day": snap.available_time_sec_per_day,
+                "daily_working_sec_override": snap.daily_working_sec_override,
+                "node_count": snap.node_count,
+                "edge_count": snap.edge_count,
+                "product_count": snap.product_count,
+                "created_at": _iso_or_none(snap.created_at),
+            }
+        )
+    return items
+
+
+def _export_simulations(db: Session, alt_id: str) -> list[dict[str, Any]]:
+    """导出已完成仿真的配置与结果（不含 fingerprint，避免跨库误复用）。"""
+    rows = db.scalars(
+        select(SimulationRun)
+        .where(SimulationRun.alternative_id == alt_id, SimulationRun.status == "completed")
+        .order_by(SimulationRun.created_at.asc(), SimulationRun.id.asc())
+    ).all()
+    snap_hashes = _snapshot_hash_map(db, alt_id)
+    items: list[dict[str, Any]] = []
+    for run in rows:
+        try:
+            cfg = json.loads(run.config_json or "{}")
+            res = json.loads(run.result_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(cfg, dict) or not isinstance(res, dict):
+            continue
+        items.append(
+            {
+                "status": run.status,
+                "config": cfg,
+                "result": res,
+                "snapshot_input_hash": snap_hashes.get(run.snapshot_id) if run.snapshot_id else None,
+                "created_at": _iso_or_none(run.created_at),
+            }
+        )
+    return items
+
+
+def _export_resilience_scenarios(db: Session, alt_id: str) -> list[dict[str, Any]]:
+    rows = db.scalars(
+        select(ResilienceScenario)
+        .where(ResilienceScenario.alternative_id == alt_id)
+        .order_by(ResilienceScenario.id.asc())
+    ).all()
+    snap_hashes = _snapshot_hash_map(db, alt_id)
+    items: list[dict[str, Any]] = []
+    for sc in rows:
+        try:
+            raw = json.loads(sc.result_json or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        request_raw: Any = None
+        if sc.request_json:
+            try:
+                parsed = json.loads(sc.request_json)
+                request_raw = parsed if isinstance(parsed, dict) else None
+            except json.JSONDecodeError:
+                request_raw = None
+        items.append(
+            {
+                "name": sc.name,
+                "disruption": {
+                    "disruption_type": sc.disruption_type,
+                    "target_node_id": sc.target_node_id,
+                    "start_day": float(raw.get("start_day", 4.0)),
+                    "duration_days": sc.duration_hours / 24.0,
+                    "severity": sc.severity,
+                },
+                "result": raw.get("result", raw),
+                "request": request_raw,
+                "snapshot_input_hash": snap_hashes.get(sc.snapshot_id) if sc.snapshot_id else None,
+            }
+        )
+    return items
+
+
+def _export_evidences(db: Session, alt_id: str, include_evidence: bool = True) -> list[dict[str, Any]]:
+    """导出证据元数据；内容以 base64 内嵌，超限或缺失时只保留元数据并说明原因。"""
+    rows = db.scalars(
+        select(FieldEvidence)
+        .where(FieldEvidence.alternative_id == alt_id)
+        .order_by(FieldEvidence.created_at.asc(), FieldEvidence.id.asc())
+    ).all()
+    root = get_evidence_root().resolve()
+    items: list[dict[str, Any]] = []
+    total = 0
+    for ev in rows:
+        item: dict[str, Any] = {
+            "node_id": ev.node_id,
+            "kind": ev.kind,
+            "filename": ev.filename,
+            "mime_type": ev.mime_type,
+            "size_bytes": ev.size_bytes,
+            "duration_sec": ev.duration_sec,
+            "note": ev.note,
+            "created_at": _iso_or_none(ev.created_at),
+            "content_base64": None,
+            "omitted": None,
+        }
+        if not include_evidence:
+            item["omitted"] = "include_evidence=false"
+            items.append(item)
+            continue
+        file_path = (root / ev.storage_relpath).resolve()
+        if not file_path.is_relative_to(root) or not file_path.is_file():
+            item["omitted"] = "证据文件缺失或已被清理"
+            items.append(item)
+            continue
+        blob = file_path.read_bytes()
+        if len(blob) > MAX_EVIDENCE_FILE_BYTES:
+            item["omitted"] = f"单文件超过 {MAX_EVIDENCE_FILE_BYTES // (1024 * 1024)} MB 上限"
+        elif total + len(blob) > MAX_EVIDENCE_TOTAL_BYTES:
+            item["omitted"] = f"累计超过 {MAX_EVIDENCE_TOTAL_BYTES // (1024 * 1024)} MB 上限"
+        else:
+            total += len(blob)
+            item["content_base64"] = base64.b64encode(blob).decode("ascii")
+        items.append(item)
+    return items
+
+
+def _restore_input_snapshots(db: Session, new_alt_id: str, raw_items: Any) -> dict[str, str]:
+    """还原输入快照，返回 ``{input_hash: 新快照 id}``。
+
+    快照内容按原样校验（图谱 / 产品 / 配置 / 班次），并重新计算哈希与包内声明的 ``input_hash``
+    比对，不一致说明包被改动过，直接拒绝，避免把被改动的内容当作"可复算输入"。
+    """
+    if not isinstance(raw_items, list) or not raw_items:
+        return {}
+    if len(raw_items) > MAX_IMPORT_SNAPSHOTS:
+        raise HTTPException(status_code=400, detail=f"导入的输入快照超过 {MAX_IMPORT_SNAPSHOTS} 条上限")
+
+    hash_to_id: dict[str, str] = {}
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"输入快照 {idx} 格式无效")
+        try:
+            graph = VsmGraph.model_validate(item.get("graph") or {"nodes": [], "edges": []})
+            products = [
+                ProductOut.model_validate(p)
+                for p in (item.get("products") or [])
+                if isinstance(p, dict)
+            ]
+            kind = str(item.get("config_kind") or "simulation")
+            cfg_model = ResilienceRequest if kind == "resilience" else SimulationConfigIn
+            config = cfg_model.model_validate(item.get("config") or {})
+            shift_calendars = {
+                str(k): float(v) for k, v in (item.get("shift_calendars") or {}).items()
+            }
+            demand = float(item.get("customer_demand_per_day") or 0.0)
+            avail = float(item.get("available_time_sec_per_day") or 0.0)
+            override_raw = item.get("daily_working_sec_override")
+            override = None if override_raw is None else float(override_raw)
+        except (ValidationError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=f"输入快照 {idx} 校验失败：{exc}") from exc
+
+        payload = build_input_payload(
+            graph=graph,
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail,
+            config=config,
+            products=products,
+            shift_calendars=shift_calendars,
+            daily_working_sec_override=override,
+        )
+        input_hash, graph_hash = compute_input_hashes(payload)
+        declared = str(item.get("input_hash") or "")
+        if declared and declared != input_hash:
+            raise HTTPException(
+                status_code=400, detail=f"输入快照 {idx} 与包内声明的哈希不一致，内容可能被改动"
+            )
+        if input_hash in hash_to_id:
+            continue
+
+        snap = InputSnapshot(
+            alternative_id=new_alt_id,
+            input_hash=input_hash,
+            graph_hash=graph_hash,
+            graph_json=canonical_json(payload["graph"]),
+            products_json=json.dumps(
+                [p.model_dump(mode="json") for p in products],
+                ensure_ascii=False,
+            ),
+            shift_calendars_json=canonical_json(payload["shift_calendars"]),
+            config_json=canonical_json(payload["config"]),
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail,
+            daily_working_sec_override=override,
+            node_count=len(graph.nodes),
+            edge_count=len(graph.edges),
+            product_count=len(products),
+        )
+        created = _parse_iso_datetime(item.get("created_at"))
+        if created is not None:
+            snap.created_at = created
+        db.add(snap)
+        db.flush()
+        hash_to_id[input_hash] = snap.id
+    return hash_to_id
+
+
+def _restore_simulations(
+    db: Session, new_alt_id: str, raw_items: Any, snapshot_ids: dict[str, str] | None = None
+) -> None:
+    if not isinstance(raw_items, list) or not raw_items:
+        return
+    if len(raw_items) > MAX_IMPORT_SIMULATIONS:
+        raise HTTPException(status_code=400, detail=f"导入的仿真记录超过 {MAX_IMPORT_SIMULATIONS} 条上限")
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 格式无效")
+        cfg_raw = item.get("config")
+        res_raw = item.get("result")
+        if not isinstance(cfg_raw, dict) or not isinstance(res_raw, dict):
+            raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 缺少 config / result")
+        try:
+            cfg = SimulationConfigIn.model_validate(cfg_raw)
+            res = _load_stored_sim_result(res_raw)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"仿真记录 {idx} 校验失败：{exc}") from exc
+        snap_hash = item.get("snapshot_input_hash")
+        snapshot_id = (snapshot_ids or {}).get(str(snap_hash)) if snap_hash else None
+        run = SimulationRun(
+            alternative_id=new_alt_id,
+            status=str(item.get("status") or "completed")[:32],
+            config_json=cfg.model_dump_json(),
+            result_json=res.model_dump_json(),
+            # 导入的历史记录仅作展示，不参与缓存复用
+            fingerprint=None,
+            snapshot_id=snapshot_id,
+        )
+        created = _parse_iso_datetime(item.get("created_at"))
+        if created is not None:
+            run.created_at = created
+        db.add(run)
+
+
+def _restore_resilience_scenarios(
+    db: Session, new_alt_id: str, raw_items: Any, snapshot_ids: dict[str, str] | None = None
+) -> None:
+    if not isinstance(raw_items, list) or not raw_items:
+        return
+    if len(raw_items) > MAX_IMPORT_SCENARIOS:
+        raise HTTPException(status_code=400, detail=f"导入的韧性情景超过 {MAX_IMPORT_SCENARIOS} 条上限")
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 格式无效")
+        dis_raw = item.get("disruption")
+        res_raw = item.get("result")
+        if not isinstance(dis_raw, dict) or not isinstance(res_raw, dict):
+            raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 缺少 disruption / result")
+        try:
+            dis = DisruptionSpec.model_validate(dis_raw)
+            res = _load_stored_resilience_result(res_raw)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=f"韧性情景 {idx} 校验失败：{exc}") from exc
+        req_raw = item.get("request")
+        snap_hash = item.get("snapshot_input_hash")
+        snapshot_id = (snapshot_ids or {}).get(str(snap_hash)) if snap_hash else None
+        sc = ResilienceScenario(
+            alternative_id=new_alt_id,
+            name=str(item.get("name") or f"导入情景 {idx}")[:200],
+            disruption_type=dis.disruption_type,
+            target_node_id=dis.target_node_id,
+            duration_hours=dis.duration_days * 24.0,
+            severity=dis.severity,
+            result_json=json.dumps(
+                {"start_day": dis.start_day, "result": res.model_dump()},
+                ensure_ascii=False,
+            ),
+            request_json=(
+                json.dumps(req_raw, ensure_ascii=False) if isinstance(req_raw, dict) else None
+            ),
+            snapshot_id=snapshot_id,
+        )
+        db.add(sc)
+
+
+def _restore_evidences(
+    db: Session,
+    new_alt_id: str,
+    raw_items: Any,
+    pending_files: list[tuple[str, bytes]],
+) -> None:
+    """还原证据记录与文件内容；仅元数据（无内容）的条目不还原，避免产生无法下载的悬空记录。
+
+    落盘路径固定为 <证据根>/<新方案 id>/<新证据 id><扩展名>，不使用导入包中的任何路径字段，
+    因此不存在路径穿越风险。文件内容先登记到 pending_files，待全部方案校验通过后再统一落盘，
+    避免中途失败留下孤儿文件。
+    """
+    if not isinstance(raw_items, list) or not raw_items:
+        return
+    if len(raw_items) > MAX_IMPORT_EVIDENCES:
+        raise HTTPException(status_code=400, detail=f"导入的现场证据超过 {MAX_IMPORT_EVIDENCES} 条上限")
+
+    decoded: list[tuple[dict[str, Any], bytes]] = []
+    total = 0
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=400, detail=f"现场证据 {idx} 格式无效")
+        b64 = item.get("content_base64")
+        if not b64:
+            continue
+        try:
+            blob = _decode_import_base64(b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"现场证据 {idx} Base64 解码失败：{exc}") from exc
+        if len(blob) > MAX_EVIDENCE_FILE_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"现场证据 {idx} 超过单文件 {MAX_EVIDENCE_FILE_BYTES // (1024 * 1024)} MB 上限",
+            )
+        total += len(blob)
+        if total > MAX_EVIDENCE_TOTAL_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"导入的证据内容累计超过 {MAX_EVIDENCE_TOTAL_BYTES // (1024 * 1024)} MB 上限",
+            )
+        decoded.append((item, blob))
+
+    if not decoded:
+        return
+
+    root = get_evidence_root().resolve()
+    dst_dir = (root / new_alt_id).resolve()
+    if not dst_dir.is_relative_to(root) or dst_dir == root:
+        raise HTTPException(status_code=400, detail="证据存储目录非法")
+
+    for idx, (item, blob) in enumerate(decoded, start=1):
+        kind = "audio" if str(item.get("kind")) == "audio" else "photo"
+        filename = str(item.get("filename") or f"{kind}-{idx}")[:255]
+        mime = str(item.get("mime_type") or ("audio/webm" if kind == "audio" else "image/jpeg"))[:100]
+        ev_id = str(uuid.uuid4())
+        relpath = f"{new_alt_id}/{ev_id}{_guess_extension(filename, mime, kind)}"
+        target = (root / relpath).resolve()
+        if not target.is_relative_to(root) or target == root:
+            raise HTTPException(status_code=400, detail="证据存储路径非法")
+        pending_files.append((relpath, blob))
+        dur_raw = item.get("duration_sec")
+        ev = FieldEvidence(
+            id=ev_id,
+            alternative_id=new_alt_id,
+            node_id=str(item.get("node_id") or "")[:100],
+            kind=kind,
+            filename=filename,
+            mime_type=mime,
+            storage_relpath=relpath,
+            size_bytes=len(blob),
+            duration_sec=float(dur_raw) if isinstance(dur_raw, (int, float)) else None,
+            note=str(item.get("note") or ""),
+        )
+        created = _parse_iso_datetime(item.get("created_at"))
+        if created is not None:
+            ev.created_at = created
+        db.add(ev)
+
+
+def _flush_evidence_files(pending_files: list[tuple[str, bytes]]) -> None:
+    """把已登记的证据内容写入证据根目录（路径均已通过 is_relative_to 校验）。"""
+    if not pending_files:
+        return
+    root = get_evidence_root().resolve()
+    for relpath, blob in pending_files:
+        target = (root / relpath).resolve()
+        if not target.is_relative_to(root) or target == root:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
+
+
 @router.get("/projects/{project_id}/export")
-def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
+def export_project(
+    project_id: str,
+    include_evidence: bool = Query(default=True, description="是否内嵌证据文件内容（false 时仅导出元数据）"),
+    db: Session = Depends(get_db),
+) -> Response:
     proj = _get_project_or_404(db, project_id)
     alt_items: list[dict[str, Any]] = []
     for alt in proj.alternatives:
@@ -447,6 +1009,10 @@ def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
             "customer_demand_per_day": alt.customer_demand_per_day,
             "available_time_sec_per_day": alt.available_time_sec_per_day,
             "graph": json.loads(alt.graph_json or '{"nodes":[],"edges":[]}'),
+            "simulations": _export_simulations(db, alt.id),
+            "resilience_scenarios": _export_resilience_scenarios(db, alt.id),
+            "input_snapshots": _export_input_snapshots(db, alt.id),
+            "evidence": _export_evidences(db, alt.id, include_evidence=include_evidence),
         }
         if vsm4 is not None:
             item["vsm4_model"] = json.loads(vsm4.model_json or "{}")
@@ -455,7 +1021,7 @@ def export_project(project_id: str, db: Session = Depends(get_db)) -> Response:
 
     bundle = {
         "format": "vsmtool-project",
-        "version": 1,
+        "version": 3,
         "project": {
             "name": proj.name,
             "description": proj.description,
@@ -597,6 +1163,7 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                     "graph": validated_graph,
                     "vsm4_model": alt_raw.get("vsm4_model"),
                     "vsm4_digital_score": alt_raw.get("vsm4_digital_score"),
+                    "raw": alt_raw,
                 }
             )
 
@@ -633,6 +1200,7 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                     )
                 )
 
+            pending_evidence_files: list[tuple[str, bytes]] = []
             for alt_item in validated_alts:
                 new_alt = Alternative(
                     project_id=new_proj.id,
@@ -656,6 +1224,19 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
                         )
                     )
 
+                # v2 扩展：还原仿真历史 / 韧性情景 / 现场证据（v1 包无这些字段，直接跳过）
+                # v3 扩展：先还原输入快照，再让仿真历史 / 韧性情景按 input_hash 关联快照
+                alt_raw = alt_item["raw"]
+                snapshot_ids = _restore_input_snapshots(
+                    db, new_alt.id, alt_raw.get("input_snapshots")
+                )
+                _restore_simulations(db, new_alt.id, alt_raw.get("simulations"), snapshot_ids)
+                _restore_resilience_scenarios(
+                    db, new_alt.id, alt_raw.get("resilience_scenarios"), snapshot_ids
+                )
+                _restore_evidences(db, new_alt.id, alt_raw.get("evidence"), pending_evidence_files)
+
+            _flush_evidence_files(pending_evidence_files)
             db.commit()
         except Exception:
             db.rollback()
@@ -1064,7 +1645,7 @@ def compare_project_alternatives(
 def compare_project_simulations(
     project_id: str, payload: SimCompareRequest, db: Session = Depends(get_db)
 ) -> SimCompareResponse:
-    """对项目下各方案运行同配置（或复用最新缓存）DES 仿真并输出并排对比。"""
+    """对项目下各方案运行同配置（或复用输入指纹一致的缓存）DES 仿真并输出并排对比。"""
     proj = _get_project_or_404(db, project_id)
     alts = list(proj.alternatives)
     if payload.alternative_ids:
@@ -1088,18 +1669,23 @@ def compare_project_simulations(
     sim_map: dict[str, tuple[SimulationResultOut, bool]] = {}
 
     for alt in alts:
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+        fingerprint = build_sim_fingerprint(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=cfg,
+            products=products,
+            shift_calendars=cal_map,
+            daily_working_sec_override=daily_sec_override,
+        )
         if payload.use_latest_saved:
-            latest = db.scalar(
-                select(SimulationRun)
-                .where(SimulationRun.alternative_id == alt.id)
-                .order_by(SimulationRun.created_at.desc())
-                .limit(1)
-            )
-            if latest is not None:
-                sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(latest.result_json)), True)
+            # 仅复用输入指纹完全一致的历史结果，避免改图/改产品/改班次/改配置后仍读到旧仿真
+            cached = find_reusable_run(db, alt.id, fingerprint)
+            if cached is not None:
+                sim_map[alt.id] = (_load_stored_sim_result(json.loads(cached.result_json)), True)
                 continue
 
-        graph = VsmGraph.model_validate(json.loads(alt.graph_json))
         res = run_discrete_simulation(
             graph=graph,
             customer_demand_per_day=alt.customer_demand_per_day,
@@ -1109,15 +1695,29 @@ def compare_project_simulations(
             daily_working_sec_override=daily_sec_override,
             shift_calendars=cal_map,
         )
+        snapshot = ensure_input_snapshot(
+            db,
+            alt.id,
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=cfg,
+            products=products,
+            shift_calendars=cal_map,
+            daily_working_sec_override=daily_sec_override,
+        )
         run = SimulationRun(
             alternative_id=alt.id,
             status="completed",
             config_json=cfg.model_dump_json(),
             result_json=res.model_dump_json(),
+            fingerprint=fingerprint,
+            snapshot_id=snapshot.id,
         )
         db.add(run)
         db.flush()
         _prune_old_simulation_runs(db, alt.id, keep=20)
+        prune_orphan_snapshots(db, alt.id)
         sim_map[alt.id] = (res, False)
 
     db.commit()
@@ -1285,18 +1885,40 @@ def _run_async_sim_worker(
             raise SimulationCancelledError("仿真已取消")
 
         with get_session_factory()() as db:
+            snapshot = ensure_input_snapshot(
+                db,
+                alt_id,
+                graph=graph,
+                customer_demand_per_day=demand,
+                available_time_sec_per_day=avail_sec,
+                config=config,
+                products=products,
+                shift_calendars=cal_map,
+                daily_working_sec_override=daily_sec_override,
+            )
             run = SimulationRun(
                 alternative_id=alt_id,
                 status="completed",
                 config_json=config.model_dump_json(),
                 result_json=result.model_dump_json(),
+                fingerprint=build_sim_fingerprint(
+                    graph=graph,
+                    customer_demand_per_day=demand,
+                    available_time_sec_per_day=avail_sec,
+                    config=config,
+                    products=products,
+                    shift_calendars=cal_map,
+                    daily_working_sec_override=daily_sec_override,
+                ),
+                snapshot_id=snapshot.id,
             )
             db.add(run)
             db.flush()
             _prune_old_simulation_runs(db, alt_id, keep=_SIM_HISTORY_LIMIT)
+            prune_orphan_snapshots(db, alt_id)
             db.commit()
             db.refresh(run)
-            run_out = _to_sim_run_out(run)
+            run_out = _to_sim_run_out(db, run, _alt_graph_hash(db, alt_id))
 
         with _SIM_JOBS_LOCK:
             j = _SIM_JOBS.get(job_id)
@@ -1339,6 +1961,7 @@ def simulate_alternative(
         daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
 
     products = [ProductOut.model_validate(p) for p in proj.products]
+    cal_map = _project_cal_map(proj)
     result = run_discrete_simulation(
         graph=graph,
         customer_demand_per_day=alt.customer_demand_per_day,
@@ -1346,21 +1969,43 @@ def simulate_alternative(
         config=config,
         products=products,
         daily_working_sec_override=daily_sec_override,
-        shift_calendars=_project_cal_map(proj),
+        shift_calendars=cal_map,
     )
 
+    snapshot = ensure_input_snapshot(
+        db,
+        alt.id,
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        config=config,
+        products=products,
+        shift_calendars=cal_map,
+        daily_working_sec_override=daily_sec_override,
+    )
     run = SimulationRun(
         alternative_id=alt.id,
         status="completed",
         config_json=config.model_dump_json(),
         result_json=result.model_dump_json(),
+        fingerprint=build_sim_fingerprint(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=config,
+            products=products,
+            shift_calendars=cal_map,
+            daily_working_sec_override=daily_sec_override,
+        ),
+        snapshot_id=snapshot.id,
     )
     db.add(run)
     db.flush()
     _prune_old_simulation_runs(db, alt.id, keep=_SIM_HISTORY_LIMIT)
+    prune_orphan_snapshots(db, alt.id)
     db.commit()
     db.refresh(run)
-    return _to_sim_run_out(run)
+    return _to_sim_run_out(db, run, _alt_graph_hash(db, alt.id))
 
 
 @router.post("/alternatives/{alt_id}/simulate/async", response_model=SimJobOut, status_code=202)
@@ -1447,7 +2092,8 @@ def list_alternative_simulations(alt_id: str, db: Session = Depends(get_db)) -> 
         .limit(_SIM_HISTORY_LIMIT)
     )
     runs = list(db.scalars(stmt).all())
-    return [_to_sim_run_out(r) for r in runs]
+    current_hash = _alt_graph_hash(db, alt_id)
+    return [_to_sim_run_out(db, r, current_hash) for r in runs]
 
 
 @router.get("/simulations/{run_id}", response_model=SimulationRunOut)
@@ -1455,7 +2101,7 @@ def get_simulation_run(run_id: str, db: Session = Depends(get_db)) -> Simulation
     run = db.get(SimulationRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="仿真记录不存在")
-    return _to_sim_run_out(run)
+    return _to_sim_run_out(db, run, _alt_graph_hash(db, run.alternative_id))
 
 
 @router.delete("/simulations/{run_id}", status_code=204)
@@ -1463,9 +2109,102 @@ def delete_simulation_run(run_id: str, db: Session = Depends(get_db)) -> Respons
     run = db.get(SimulationRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="仿真记录不存在")
+    alt_id = run.alternative_id
     db.delete(run)
+    db.flush()
+    prune_orphan_snapshots(db, alt_id)
     db.commit()
     return Response(status_code=204)
+
+
+# ---------- B 档可追溯性：输入快照查看与按当时输入重跑 ----------
+
+
+def _snapshot_to_out(db: Session, snap: InputSnapshot) -> InputSnapshotOut:
+    current_hash = _alt_graph_hash(db, snap.alternative_id)
+    return InputSnapshotOut(
+        id=snap.id,
+        alternative_id=snap.alternative_id,
+        input_hash=snap.input_hash,
+        graph_hash=snap.graph_hash,
+        node_count=snap.node_count,
+        edge_count=snap.edge_count,
+        product_count=snap.product_count,
+        customer_demand_per_day=snap.customer_demand_per_day,
+        available_time_sec_per_day=snap.available_time_sec_per_day,
+        daily_working_sec_override=snap.daily_working_sec_override,
+        config=json.loads(snap.config_json or "{}"),
+        products=[
+            ProductOut.model_validate(p)
+            for p in json.loads(snap.products_json or "[]")
+            if isinstance(p, dict)
+        ],
+        shift_calendars={
+            str(k): float(v) for k, v in json.loads(snap.shift_calendars_json or "{}").items()
+        },
+        graph=VsmGraph.model_validate(json.loads(snap.graph_json or "{}")),
+        created_at=snap.created_at,
+        graph_changed=(current_hash is not None and current_hash != snap.graph_hash),
+    )
+
+
+@router.get("/input-snapshots/{snapshot_id}", response_model=InputSnapshotOut)
+def get_input_snapshot(snapshot_id: str, db: Session = Depends(get_db)) -> InputSnapshotOut:
+    """返回输入快照详情（含当时图谱/产品/班次/配置），用于"查看当时图谱"与重跑前核对。"""
+    snap = db.get(InputSnapshot, snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="输入快照不存在")
+    return _snapshot_to_out(db, snap)
+
+
+@router.post("/simulations/{run_id}/rerun", response_model=SimulationRunOut, status_code=201)
+def rerun_simulation_from_snapshot(run_id: str, db: Session = Depends(get_db)) -> SimulationRunOut:
+    """按该记录当时的输入快照原样重跑仿真（不依赖当前画布），新结果仍绑定同一快照。"""
+    run = db.get(SimulationRun, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="仿真记录不存在")
+    if not run.snapshot_id:
+        raise HTTPException(status_code=400, detail="该记录没有输入快照，无法按当时输入重跑")
+    snap = db.get(InputSnapshot, run.snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="输入快照不存在")
+
+    inputs = snapshot_inputs(snap)
+    cfg: SimulationConfigIn = inputs["config"]
+    if cfg.warmup_days >= cfg.sim_days:
+        raise HTTPException(status_code=400, detail="快照中的预热天数必须小于总仿真天数")
+
+    result = run_discrete_simulation(
+        graph=inputs["graph"],
+        customer_demand_per_day=inputs["customer_demand_per_day"],
+        available_time_sec_per_day=inputs["available_time_sec_per_day"],
+        config=cfg,
+        products=inputs["products"],
+        daily_working_sec_override=inputs["daily_working_sec_override"],
+        shift_calendars=inputs["shift_calendars"],
+    )
+    new_run = SimulationRun(
+        alternative_id=run.alternative_id,
+        status="completed",
+        config_json=cfg.model_dump_json(),
+        result_json=result.model_dump_json(),
+        fingerprint=build_sim_fingerprint(
+            graph=inputs["graph"],
+            customer_demand_per_day=inputs["customer_demand_per_day"],
+            available_time_sec_per_day=inputs["available_time_sec_per_day"],
+            config=cfg,
+            products=inputs["products"],
+            shift_calendars=inputs["shift_calendars"],
+            daily_working_sec_override=inputs["daily_working_sec_override"],
+        ),
+        snapshot_id=snap.id,
+    )
+    db.add(new_run)
+    db.flush()
+    _prune_old_simulation_runs(db, run.alternative_id, keep=_SIM_HISTORY_LIMIT)
+    db.commit()
+    db.refresh(new_run)
+    return _to_sim_run_out(db, new_run, _alt_graph_hash(db, new_run.alternative_id))
 
 
 # ---------- Phase 3.1: VSM 4.0 Information Flow Diagram ----------
@@ -1522,7 +2261,9 @@ def update_vsm4_diagram(
 # ---------- Phase 3.3: Supply Chain Resilience Analysis ----------
 
 
-def _to_resilience_out(sc: ResilienceScenario) -> ResilienceScenarioOut:
+def _to_resilience_out(
+    db: Session, sc: ResilienceScenario, current_graph_hash: str | None = None
+) -> ResilienceScenarioOut:
     raw = json.loads(sc.result_json)
     return ResilienceScenarioOut(
         id=sc.id,
@@ -1535,7 +2276,8 @@ def _to_resilience_out(sc: ResilienceScenario) -> ResilienceScenarioOut:
             duration_days=sc.duration_hours / 24.0,
             severity=sc.severity,
         ),
-        result=ResilienceResultOut.model_validate(raw["result"] if "result" in raw else raw),
+        result=_load_stored_resilience_result(raw["result"] if "result" in raw else raw),
+        snapshot=_snapshot_brief(db, sc.snapshot_id, current_graph_hash),
     )
 
 
@@ -1547,6 +2289,12 @@ def create_resilience_scenario(
     proj = _get_project_or_404(db, alt.project_id)
     graph = VsmGraph.model_validate(json.loads(alt.graph_json))
 
+    try:
+        validate_disruption_target(graph, payload.disruption)
+        validate_resilience_request(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     daily_sec_override: float | None = None
     if payload.shift_calendar_id:
         cal = db.get(ShiftCalendar, payload.shift_calendar_id)
@@ -1555,6 +2303,7 @@ def create_resilience_scenario(
         daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
 
     products = [ProductOut.model_validate(p) for p in proj.products]
+    cal_map = _project_cal_map(proj)
     result = run_resilience_analysis(
         graph=graph,
         customer_demand_per_day=alt.customer_demand_per_day,
@@ -1562,9 +2311,20 @@ def create_resilience_scenario(
         request=payload,
         products=products,
         daily_working_sec_override=daily_sec_override,
-        shift_calendars=_project_cal_map(proj),
+        shift_calendars=cal_map,
     )
 
+    snapshot = ensure_input_snapshot(
+        db,
+        alt.id,
+        graph=graph,
+        customer_demand_per_day=alt.customer_demand_per_day,
+        available_time_sec_per_day=alt.available_time_sec_per_day,
+        config=payload,
+        products=products,
+        shift_calendars=cal_map,
+        daily_working_sec_override=daily_sec_override,
+    )
     sc = ResilienceScenario(
         alternative_id=alt.id,
         name=payload.name,
@@ -1576,11 +2336,13 @@ def create_resilience_scenario(
             {"start_day": payload.disruption.start_day, "result": result.model_dump()},
             ensure_ascii=False,
         ),
+        request_json=payload.model_dump_json(),
+        snapshot_id=snapshot.id,
     )
     db.add(sc)
     db.commit()
     db.refresh(sc)
-    return _to_resilience_out(sc)
+    return _to_resilience_out(db, sc, _alt_graph_hash(db, alt.id))
 
 
 @router.post("/alternatives/{alt_id}/resilience/compare-strategies", response_model=ResilienceCompareResponse)
@@ -1590,6 +2352,12 @@ def compare_resilience_strategies_endpoint(
     alt = _get_alt_or_404(db, alt_id)
     proj = _get_project_or_404(db, alt.project_id)
     graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    try:
+        validate_disruption_target(graph, payload.disruption)
+        validate_resilience_request(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     daily_sec_override: float | None = None
     if payload.shift_calendar_id:
@@ -1622,7 +2390,8 @@ def list_resilience_scenarios(
         .order_by(ResilienceScenario.id.desc())
         .limit(20)
     )
-    return [_to_resilience_out(s) for s in db.scalars(stmt).all()]
+    current_hash = _alt_graph_hash(db, alt_id)
+    return [_to_resilience_out(db, s, current_hash) for s in db.scalars(stmt).all()]
 
 
 @router.delete("/resilience/{scenario_id}", status_code=204)
@@ -1630,9 +2399,69 @@ def delete_resilience_scenario(scenario_id: str, db: Session = Depends(get_db)) 
     sc = db.get(ResilienceScenario, scenario_id)
     if sc is None:
         raise HTTPException(status_code=404, detail="韧性情景不存在")
+    alt_id = sc.alternative_id
     db.delete(sc)
+    db.flush()
+    prune_orphan_snapshots(db, alt_id)
     db.commit()
     return Response(status_code=204)
+
+
+@router.post("/resilience/{scenario_id}/rerun", response_model=ResilienceScenarioOut, status_code=201)
+def rerun_resilience_from_snapshot(
+    scenario_id: str, db: Session = Depends(get_db)
+) -> ResilienceScenarioOut:
+    """按该情景当时的输入快照与请求参数重跑韧性分析（不依赖当前画布）。"""
+    sc = db.get(ResilienceScenario, scenario_id)
+    if sc is None:
+        raise HTTPException(status_code=404, detail="韧性情景不存在")
+    if not sc.snapshot_id:
+        raise HTTPException(status_code=400, detail="该情景没有输入快照，无法按当时输入重跑")
+    snap = db.get(InputSnapshot, sc.snapshot_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="输入快照不存在")
+
+    req_raw = sc.request_json or snap.config_json
+    try:
+        payload = ResilienceRequest.model_validate(json.loads(req_raw or "{}"))
+    except (ValidationError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=f"情景请求参数解析失败：{exc}") from exc
+
+    inputs = snapshot_inputs(snap, config_model=ResilienceRequest)
+    graph: VsmGraph = inputs["graph"]
+    try:
+        validate_disruption_target(graph, payload.disruption)
+        validate_resilience_request(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    result = run_resilience_analysis(
+        graph=graph,
+        customer_demand_per_day=inputs["customer_demand_per_day"],
+        available_time_sec_per_day=inputs["available_time_sec_per_day"],
+        request=payload,
+        products=inputs["products"],
+        daily_working_sec_override=inputs["daily_working_sec_override"],
+        shift_calendars=inputs["shift_calendars"],
+    )
+    new_sc = ResilienceScenario(
+        alternative_id=sc.alternative_id,
+        name=f"{sc.name}（按快照重跑）"[:200],
+        disruption_type=payload.disruption.disruption_type,
+        target_node_id=payload.disruption.target_node_id,
+        duration_hours=payload.disruption.duration_days * 24.0,
+        severity=payload.disruption.severity,
+        result_json=json.dumps(
+            {"start_day": payload.disruption.start_day, "result": result.model_dump()},
+            ensure_ascii=False,
+        ),
+        request_json=payload.model_dump_json(),
+        snapshot_id=snap.id,
+    )
+    db.add(new_sc)
+    db.commit()
+    db.refresh(new_sc)
+    return _to_resilience_out(db, new_sc, _alt_graph_hash(db, new_sc.alternative_id))
 
 
 # ---------- Field Capture PWA Import, Evidence & Verification Checklist ----------

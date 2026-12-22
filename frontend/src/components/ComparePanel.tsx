@@ -2,6 +2,23 @@ import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { Activity, BarChart3, Play, RefreshCw } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
+import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
+import {
+  BASIS_INCOMPARABLE_NOTE,
+  BASIS_UNAVAILABLE_NOTE,
+  DELIVERABLE_LABEL,
+  capacityBasisHint,
+  capacityBasisLabel,
+  isLegacyCapacityBasis,
+} from '../utils/capacityBasis';
+import {
+  BACKORDER_INCOMPARABLE_NOTE,
+  backorderModeHint,
+  backorderModeLabel,
+  backorderModesDiffer,
+  fmtBackorder,
+  isLegacyBackorderMode,
+} from '../utils/backorderBasis';
 
 export function ComparePanel() {
   const chartRef = useRef<HTMLDivElement>(null);
@@ -16,6 +33,22 @@ export function ComparePanel() {
   const loadComparison = useVsmStore((s) => s.loadComparison);
   const loadSimComparison = useVsmStore((s) => s.loadSimComparison);
   const selectAlternative = useVsmStore((s) => s.selectAlternative);
+
+  // 静态对比：各方案主指标口径不一致时提示不可比
+  // 静态对比始终实时重算，实际只会出现「按需求结构」与「不可用」两种口径；
+  // 只有接口返回旧口径或缺失口径时才沿用旧口径文案
+  const capacityBases = compareData ? compareData.items.map((i) => i.kpis.capacity_basis ?? 'unknown') : [];
+  const capacityBasisMismatch =
+    mode === 'static' && !!compareData && new Set(capacityBases).size > 1;
+  const capacityBasisNote = capacityBases.some(isLegacyCapacityBasis)
+    ? BASIS_INCOMPARABLE_NOTE
+    : BASIS_UNAVAILABLE_NOTE;
+
+  // 仿真对比：各方案欠交口径不一致（含旧口径结果或关闭了欠交补交）时提示不可比
+  const backorderMismatch =
+    mode === 'simulation' &&
+    !!simCompareData &&
+    backorderModesDiffer(simCompareData.items.map((i) => i.result.backorder_mode));
 
   useEffect(() => {
     void loadComparison();
@@ -86,7 +119,7 @@ export function ComparePanel() {
       chart.setOption(
         {
           tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-          legend: { top: 6, data: ['日均产出 (件/天)', '服务水平 (%)', 'P95 前置期 (天)'] },
+          legend: { top: 6, data: ['日均产出 (件/天)', '按期满足率 (%)', 'P95 前置期 (天)'] },
           grid: { left: 56, right: 64, top: 44, bottom: 40 },
           xAxis: { type: 'category', data: names },
           yAxis: [
@@ -102,7 +135,7 @@ export function ComparePanel() {
               data: tpData,
             },
             {
-              name: '服务水平 (%)',
+              name: '按期满足率 (%)',
               type: 'bar',
               yAxisIndex: 1,
               barMaxWidth: 40,
@@ -254,6 +287,11 @@ export function ComparePanel() {
 
       {mode === 'static' && compareData && (
         <div className="card-block">
+          {capacityBasisMismatch && (
+            <div className="deviation-banner is-warning" style={{ marginBottom: 10 }}>
+              <span>{capacityBasisNote}</span>
+            </div>
+          )}
           <div className="table-scroll">
             <table className="data-table">
               <thead>
@@ -265,7 +303,7 @@ export function ComparePanel() {
                   <th>总在制品 WIP</th>
                   <th>WIP 压缩</th>
                   <th>瓶颈工序 / 周期</th>
-                  <th>理论日产能</th>
+                  <th>{DELIVERABLE_LABEL}</th>
                   <th>总人数</th>
                   <th>操作</th>
                 </tr>
@@ -314,12 +352,34 @@ export function ComparePanel() {
                         {item.kpis.bottleneck_label ?? '-'} ({item.kpis.bottleneck_effective_ct_sec}s)
                       </td>
                       <td>
-                        {item.kpis.theoretical_daily_capacity} 件/天
-                        {!isBase && item.delta_capacity_per_day !== 0 && (
-                          <span className="delta-sub">
-                            ({item.delta_capacity_per_day > 0 ? '+' : ''}
-                            {item.delta_capacity_per_day})
+                        {item.kpis.capacity_basis === 'unavailable' ? (
+                          // 不可用时不显示数值与差值，避免被读成「0 件/天、比基线少多少」
+                          <span
+                            className="vsm-badge badge-muted"
+                            title={capacityBasisHint(item.kpis.capacity_basis)}
+                          >
+                            不可用
                           </span>
+                        ) : (
+                          <>
+                            {item.kpis.theoretical_daily_capacity} 件/天
+                            {capacityBasisLabel(item.kpis.capacity_basis) && (
+                              <span
+                                className={`vsm-badge ${
+                                  isLegacyCapacityBasis(item.kpis.capacity_basis) ? 'badge-warn' : 'badge-muted'
+                                }`}
+                                title={capacityBasisHint(item.kpis.capacity_basis)}
+                              >
+                                {capacityBasisLabel(item.kpis.capacity_basis)}
+                              </span>
+                            )}
+                            {!isBase && item.delta_capacity_per_day !== 0 && (
+                              <span className="delta-sub">
+                                ({item.delta_capacity_per_day > 0 ? '+' : ''}
+                                {item.delta_capacity_per_day})
+                              </span>
+                            )}
+                          </>
                         )}
                       </td>
                       <td>{item.kpis.total_operators} 人</td>
@@ -348,25 +408,37 @@ export function ComparePanel() {
               {simComparing ? '正在对各方案执行同种子离散事件仿真，请稍候...' : '点击上方按钮开始全方案 DES 仿真对比'}
             </div>
           ) : (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>方案名称</th>
-                    <th>数据来源</th>
-                    <th>实际日均产出</th>
-                    <th>服务水平</th>
-                    <th>准交率 OTD</th>
-                    <th>均值 / P95 前置期</th>
-                    <th>平均 WIP</th>
-                    <th>仿真瓶颈与利用率</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
+            <>
+              {backorderMismatch && (
+                <div className="deviation-banner is-warning" style={{ marginBottom: 10 }}>
+                  <span>{BACKORDER_INCOMPARABLE_NOTE}</span>
+                </div>
+              )}
+              <div className="table-scroll">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>方案名称</th>
+                      <th>数据来源</th>
+                      <th>实际日均产出</th>
+                      <th>按期满足率</th>
+                      <th>准交率 OTD</th>
+                      <th>最终交付率</th>
+                      <th>期末欠交</th>
+                      <th>均值 / P95 前置期</th>
+                      <th>平均 WIP</th>
+                      <th>仿真瓶颈与利用率</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
                 <tbody>
                   {simCompareData.items.map((item) => {
                     const isBase = item.alternative_id === simCompareData.baseline_id;
                     const r = item.result;
+                    const basisLabel = otdBasisLabel(r.on_time_delivery_basis);
+                    const basisHint = otdBasisHint(r.on_time_delivery_basis);
+                    const modeLabel = backorderModeLabel(r.backorder_mode);
+                    const modeHint = backorderModeHint(r.backorder_mode);
                     return (
                       <tr key={item.alternative_id} className={isBase ? 'row-baseline' : ''}>
                         <td>
@@ -396,7 +468,28 @@ export function ComparePanel() {
                             </span>
                           )}
                         </td>
-                        <td>{(r.on_time_delivery_pct ?? r.service_level_pct).toFixed(1)}%</td>
+                        <td>
+                          {(r.on_time_delivery_pct ?? r.service_level_pct).toFixed(1)}%
+                          {basisLabel && (
+                            <span className="delta-sub" title={basisHint}>
+                              {basisLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td>
+                          {fmtBackorder(r.final_delivery_rate_pct, 1, '%')}
+                          {modeLabel && (
+                            <span
+                              className={`vsm-badge ${
+                                isLegacyBackorderMode(r.backorder_mode) ? 'badge-warn' : 'badge-muted'
+                              }`}
+                              title={modeHint}
+                            >
+                              {modeLabel}
+                            </span>
+                          )}
+                        </td>
+                        <td>{fmtBackorder(r.backorder_end_units)} 件</td>
                         <td>
                           {r.avg_lead_time_days.toFixed(2)} / {r.p95_lead_time_days.toFixed(2)} 天
                           {!isBase && (
@@ -432,14 +525,18 @@ export function ComparePanel() {
                   })}
                 </tbody>
               </table>
-            </div>
+              <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+                {OTD_BASIS_FOOTNOTE}
+              </p>
+              </div>
+            </>
           )}
         </div>
       )}
 
       <div className="card-block">
         <div className="card-header">
-          <h3>{mode === 'static' ? '关键静态指标对比柱状图' : 'DES 产出、服务水平与 P95 前置期对比图'}</h3>
+          <h3>{mode === 'static' ? '关键静态指标对比柱状图' : 'DES 产出、按期满足率与 P95 前置期对比图'}</h3>
         </div>
         <div ref={chartRef} className="chart-box" />
       </div>

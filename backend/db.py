@@ -59,7 +59,13 @@ def get_session_factory() -> sessionmaker[Session]:
 
 
 # 轻量增量列迁移注册表：(表名, 列名, ALTER TABLE ADD COLUMN 子句)
-_SCHEMA_MIGRATIONS: list[tuple[str, str, str]] = []
+_SCHEMA_MIGRATIONS: list[tuple[str, str, str]] = [
+    ("simulation_runs", "fingerprint", "fingerprint VARCHAR(64)"),
+    ("resilience_scenarios", "request_json", "request_json TEXT"),
+    # B 档可追溯性：历史结果关联到输入快照（新表 input_snapshots 由 create_all 建出）
+    ("simulation_runs", "snapshot_id", "snapshot_id VARCHAR(36)"),
+    ("resilience_scenarios", "snapshot_id", "snapshot_id VARCHAR(36)"),
+]
 
 
 def _ensure_schema_migrations(engine: Engine) -> None:

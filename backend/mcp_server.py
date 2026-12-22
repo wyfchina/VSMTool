@@ -37,7 +37,7 @@ from backend.models import (
     ShiftCalendar,
     SimulationRun,
 )
-from backend.resilience_engine import compare_resilience_strategies
+from backend.resilience_engine import compare_resilience_strategies, validate_disruption_target
 from backend.resilience_engine import run_resilience_analysis as engine_run_resilience
 from backend.routes import (
     _parse_shift_calendar,
@@ -61,6 +61,7 @@ from backend.schemas import (
     VsmNode,
 )
 from backend.seed import ensure_default_shift_calendars
+from backend.sim_cache import build_sim_fingerprint, find_reusable_run
 from backend.sim_engine import run_discrete_simulation as engine_run_discrete_simulation
 
 MCP_PROTOCOL_DEFAULT = "2024-11-05"
@@ -447,7 +448,9 @@ class CompareAlternativesIn(BaseModel):
     alternative_ids: list[str] | None = Field(default=None, description="可选：参与对比的方案 ID 子集，默认对比全部方案")
     baseline_id: str | None = Field(default=None, description="可选：参照基线方案 ID，默认为主基线 is_main=True")
     include_simulation: bool = Field(default=False, description="是否同时执行/读取各方案离散仿真指标对比")
-    use_latest_saved_sim: bool = Field(default=True, description="include_simulation=True 时优先复用最新已存仿真结果")
+    use_latest_saved_sim: bool = Field(
+        default=True, description="include_simulation=True 时优先复用输入指纹一致的已存仿真结果"
+    )
     sim_config: SimulationConfigIn = Field(default_factory=SimulationConfigIn, description="缺少缓存时运行仿真使用的参数")
 
 
@@ -460,6 +463,11 @@ class RunResilienceAnalysisIn(BaseModel):
     replications: int = Field(default=3, ge=1, le=20, description="随机重复次数")
     base_seed: int = Field(default=42, ge=0, le=1_000_000, description="基础随机种子")
     shift_calendar_id: str | None = Field(default=None, description="可选：覆盖全线的班次日历 ID")
+    ct_cv: float = Field(default=0.08, ge=0.0, le=0.5, description="周期时间变异系数（默认 0.08）")
+    mttr_min: float = Field(default=20.0, ge=1.0, le=480.0, description="平均修复时间（分钟，默认 20）")
+    enable_breakdowns: bool = Field(default=True, description="是否启用设备故障")
+    enable_rework: bool = Field(default=False, description="是否启用返修")
+    enable_backorder: bool = Field(default=True, description="是否启用欠交补交（缺货入队、到货优先补交）")
     compare_strategies: bool = Field(default=False, description="是否同时横向对比四类默认抗风险缓解对策")
     save_scenario: bool = Field(default=True, description="是否将单情景韧性结果持久化到数据库")
 
@@ -950,7 +958,7 @@ def tool_query_simulation_summary(args: QuerySimulationSummaryIn) -> dict[str, A
             "metric_definitions": {
                 "scrap_units_vs_rework_units": "scrap_units 为报废不可恢复件数；rework_units 为返工回流件数",
                 "working_pct_vs_foreign_working_pct": "working_pct 含外部共享订单在内；本线加工为 internal_working_pct",
-                "capacity_vs_throughput": "static_daily_capacity 为静态理论产能；avg_daily_throughput 为仿真产出；customer_daily_shipments 为客户实发量",
+                "capacity_vs_throughput": "static_daily_capacity 为按当前需求结构的可交付量（静态口径，封顶于需求）；avg_daily_throughput 为仿真工序产出（不受需求封顶）；customer_daily_shipments 为客户实发量",
             },
             "sorted_by": args.sort_processes_by,
             "process_loss_ranking": proc_ranking,
@@ -1095,17 +1103,21 @@ def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
             daily_sec_override = _resolve_daily_sec_override(db, proj.id, cfg.shift_calendar_id)
             sim_map: dict[str, tuple[SimulationResultOut, bool]] = {}
             for alt in alts:
-                if args.use_latest_saved_sim:
-                    latest = db.scalar(
-                        select(SimulationRun)
-                        .where(SimulationRun.alternative_id == alt.id)
-                        .order_by(SimulationRun.created_at.desc())
-                        .limit(1)
-                    )
-                    if latest is not None:
-                        sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(latest.result_json)), True)
-                        continue
                 graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+                fingerprint = build_sim_fingerprint(
+                    graph=graph,
+                    customer_demand_per_day=alt.customer_demand_per_day,
+                    available_time_sec_per_day=alt.available_time_sec_per_day,
+                    config=cfg,
+                    products=products,
+                    shift_calendars=cal_map,
+                    daily_working_sec_override=daily_sec_override,
+                )
+                if args.use_latest_saved_sim:
+                    cached = find_reusable_run(db, alt.id, fingerprint)
+                    if cached is not None:
+                        sim_map[alt.id] = (SimulationResultOut.model_validate(json.loads(cached.result_json)), True)
+                        continue
                 res = engine_run_discrete_simulation(
                     graph=graph,
                     customer_demand_per_day=alt.customer_demand_per_day,
@@ -1120,6 +1132,7 @@ def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
                     status="completed",
                     config_json=cfg.model_dump_json(),
                     result_json=res.model_dump_json(),
+                    fingerprint=fingerprint,
                 )
                 db.add(run)
                 db.flush()
@@ -1146,6 +1159,7 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
         alt = _get_alt_or_raise(db, args.alternative_id)
         proj = _get_project_or_raise(db, alt.project_id)
         graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+        validate_disruption_target(graph, args.disruption)
         daily_sec_override = _resolve_daily_sec_override(db, proj.id, args.shift_calendar_id)
         products = [ProductOut.model_validate(p) for p in proj.products]
         cal_map = _project_cal_map(proj)
@@ -1158,6 +1172,11 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
             replications=args.replications,
             base_seed=args.base_seed,
             shift_calendar_id=args.shift_calendar_id,
+            ct_cv=args.ct_cv,
+            mttr_min=args.mttr_min,
+            enable_breakdowns=args.enable_breakdowns,
+            enable_rework=args.enable_rework,
+            enable_backorder=args.enable_backorder,
         )
         res = engine_run_resilience(
             graph=graph,
@@ -1182,6 +1201,7 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
                     {"start_day": args.disruption.start_day, "result": res.model_dump()},
                     ensure_ascii=False,
                 ),
+                request_json=req.model_dump_json(),
             )
             db.add(sc)
             db.commit()
@@ -1201,6 +1221,11 @@ def tool_run_resilience_analysis(args: RunResilienceAnalysisIn) -> dict[str, Any
                 replications=args.replications,
                 base_seed=args.base_seed,
                 shift_calendar_id=args.shift_calendar_id,
+                ct_cv=args.ct_cv,
+                mttr_min=args.mttr_min,
+                enable_breakdowns=args.enable_breakdowns,
+                enable_rework=args.enable_rework,
+                enable_backorder=args.enable_backorder,
             )
             cmp_res = compare_resilience_strategies(
                 alternative_id=alt.id,

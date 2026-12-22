@@ -191,6 +191,7 @@ export interface VsmState {
   loadSimulations: (altId: string) => Promise<void>;
   selectSimulationRun: (runId: string) => void;
   deleteSimulationRun: (runId: string) => Promise<void>;
+  rerunSimulation: (runId: string) => Promise<void>;
   setShowSimOverlay: (show: boolean) => void;
   createShiftCalendar: (
     name: string,
@@ -215,6 +216,7 @@ export interface VsmState {
   compareResilienceStrategies: (payload: ResilienceCompareRequest) => Promise<void>;
   selectResilienceScenario: (id: string) => void;
   deleteResilienceScenario: (id: string) => Promise<void>;
+  rerunResilienceScenario: (id: string) => Promise<void>;
   loadFieldData: (altId?: string) => Promise<void>;
   importFieldCaptureFile: (file: File, intoCurrentProject?: boolean) => Promise<void>;
   deleteFieldEvidence: (evidenceId: string) => Promise<void>;
@@ -1425,6 +1427,7 @@ export const useVsmStore = create<VsmState>((set, get) => {
             mttr_min: 20,
             enable_breakdowns: true,
             enable_rework: false,
+            enable_backorder: true,
           },
         });
         set({ simCompareData: res });
@@ -1586,8 +1589,23 @@ export const useVsmStore = create<VsmState>((set, get) => {
       }
     },
 
-    setShowSimOverlay: (show) => set({ showSimOverlay: show }),
+    rerunSimulation: async (runId) => {
+      const altId = get().currentAlternative?.id;
+      if (!altId) return;
+      try {
+        const created = await api.rerunSimulation(runId);
+        const runs = await api.listSimulations(altId);
+        set({
+          simulationRuns: runs,
+          currentSimulation: runs.find((r) => r.id === created.id) ?? created,
+          toast: '已按当时输入快照重跑仿真',
+        });
+      } catch (e) {
+        set({ error: e instanceof Error ? e.message : String(e) });
+      }
+    },
 
+    setShowSimOverlay: (show) => set({ showSimOverlay: show }),
     createShiftCalendar: async (name, workdays, shifts, activeDays) => {
       const projId = get().currentProjectId;
       if (!projId) return;
@@ -1851,6 +1869,22 @@ export const useVsmStore = create<VsmState>((set, get) => {
               state.currentResilience?.id === id ? (next[0] ?? null) : state.currentResilience,
             toast: '已删除韧性情景记录',
           };
+        });
+      } catch (e) {
+        set({ error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+
+    rerunResilienceScenario: async (id) => {
+      const altId = get().currentAlternative?.id;
+      if (!altId) return;
+      try {
+        const created = await api.rerunResilience(id);
+        const list = await api.listResilience(altId);
+        set({
+          resilienceScenarios: list,
+          currentResilience: list.find((s) => s.id === created.id) ?? created,
+          toast: '已按当时输入快照重跑韧性情景',
         });
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
