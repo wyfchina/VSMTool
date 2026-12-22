@@ -10,6 +10,7 @@ import {
   isLegacyCapacityBasis,
 } from '../utils/capacityBasis';
 import {
+  BACKORDER_LOST_SALES_NOTE,
   BACKORDER_MODE_HINTS,
   BACKORDER_NOTE,
   BACKORDER_TOGGLE_HINT,
@@ -773,6 +774,11 @@ export function SimulationPanel() {
             {res.backorder_mode === 'backorder' && (
               <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
                 {BACKORDER_NOTE}
+              </p>
+            )}
+            {res.backorder_mode === 'lost_sales' && (
+              <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+                {BACKORDER_LOST_SALES_NOTE}
               </p>
             )}
           </div>

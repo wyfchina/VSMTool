@@ -20,6 +20,7 @@ import {
   fmtBackorder,
   isLegacyBackorderMode,
 } from '../utils/backorderBasis';
+import { otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
 import { InputSnapshotBar } from './InputSnapshotBar';
 
 const DISRUPTION_TYPE_LABELS: Record<DisruptionType, string> = {
@@ -847,6 +848,12 @@ export function ResiliencePanel() {
                             <th>TTR (天)</th>
                             <th>损失产量 (件)</th>
                             <th>挽回产量 (件)</th>
+                            <th title={otdBasisHint(resilienceCompare.items[0].result.on_time_delivery_basis)}>
+                              准交率 OTD（受扰）
+                            </th>
+                            <th>最终交付率（受扰）</th>
+                            <th>欠交峰值 / 期末（受扰，件）</th>
+                            <th>欠交清零天数</th>
                             <th>韧性评分</th>
                             <th>评分提升</th>
                             <th>风险等级</th>
@@ -870,6 +877,35 @@ export function ResiliencePanel() {
                                   {item.saved_units_vs_none >= 0 ? '+' : ''}
                                   {item.saved_units_vs_none.toFixed(0)}
                                 </td>
+                                <td title={otdBasisHint(item.result.on_time_delivery_basis)}>
+                                  {typeof item.result.disrupted_on_time_delivery_pct === 'number'
+                                    ? `${item.result.disrupted_on_time_delivery_pct.toFixed(1)}%`
+                                    : '—'}
+                                </td>
+                                <td
+                                  className={
+                                    (item.result.disrupted_final_delivery_rate_pct ?? 100) < 95
+                                      ? 'text-danger'
+                                      : ''
+                                  }
+                                >
+                                  {fmtBackorder(item.result.disrupted_final_delivery_rate_pct, 1, '%')}
+                                </td>
+                                <td
+                                  className={
+                                    (item.result.disrupted_backorder_end_units ?? 0) > 0 ? 'text-danger' : ''
+                                  }
+                                >
+                                  {fmtBackorder(item.result.disrupted_backorder_peak_units)} /{' '}
+                                  {fmtBackorder(item.result.disrupted_backorder_end_units)}
+                                </td>
+                                <td>
+                                  {typeof item.result.backorder_clear_day === 'number'
+                                    ? `${item.result.backorder_clear_day.toFixed(1)} 天`
+                                    : isLegacyBackorderMode(item.result.backorder_mode)
+                                      ? '—'
+                                      : '未清零'}
+                                </td>
                                 <td>
                                   <strong>{item.result.resilience_score.toFixed(1)}</strong>
                                 </td>
@@ -884,6 +920,14 @@ export function ResiliencePanel() {
                         </tbody>
                       </table>
                     </div>
+                    <p className="muted-note" style={{ marginTop: 8, maxWidth: 'none' }}>
+                      口径：准交率 OTD＝
+                      {otdBasisLabel(resilienceCompare.items[0].result.on_time_delivery_basis) ?? '未标注'}
+                      （缺货需求计入分母）；最终交付率＝（按期＋补交）/ 全部需求；欠交＝
+                      {backorderModeLabel(resilienceCompare.items[0].result.backorder_mode) ??
+                        '旧口径（无欠交模型）'}
+                      ，峰值取各次复制均值，清零天数＝扰动开始后每日末欠交首次回到 0 所经过的天数。
+                    </p>
                     <div ref={compareChartRef} className="resilience-echarts-box" />
                   </div>
                 </div>
