@@ -71,6 +71,8 @@ interface WipSweepChartProps {
   unit: 'day' | 'hour';
   /** 是否叠加理论三基准曲线（当前诊断边界不是制造边界时不叠加） */
   showTheory: boolean;
+  /** 是否叠加现状点（当前诊断边界不是制造边界时不叠加，避免跨边界误读） */
+  showActual: boolean;
 }
 
 /** 理论三基准曲线 + 扫描实测曲线（含 95% 置信带）+ 现状点 + 推荐上限阴影区，同图对照 */
@@ -84,6 +86,7 @@ function WipSweepChart({
   availSec,
   unit,
   showTheory,
+  showActual,
 }: WipSweepChartProps) {
   const chartRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
@@ -106,7 +109,7 @@ function WipSweepChart({
     return curves.filter((c, i) => c.wip <= xMax || (i > 0 && curves[i - 1].wip <= xMax));
   }, [curves, xMax]);
   const hasTheory = showTheory && visibleCurves.length > 0;
-  const actualOutside = !!actualPoint && xMax !== null && actualPoint.wip > xMax;
+  const actualOutside = showActual && !!actualPoint && xMax !== null && actualPoint.wip > xMax;
 
   useEffect(() => {
     if (!chartRef.current) return;
@@ -126,7 +129,7 @@ function WipSweepChart({
       ...(hasTheory
         ? visibleCurves.map((c) => Math.max(c.ct_best_days, c.ct_pwc_days, c.ct_worst_days))
         : [0]),
-      actualPoint?.ctDays ?? 0,
+      showActual ? actualPoint?.ctDays ?? 0 : 0,
     );
     const time = pickTimeUnit(maxCtDays, availSec);
     const yUnit = mode === 'th' ? rateUnit : time.name;
@@ -283,7 +286,7 @@ function WipSweepChart({
       });
     }
 
-    if (actualPoint && (mode === 'th' || actualPoint.ctDays !== null)) {
+    if (showActual && actualPoint && (mode === 'th' || actualPoint.ctDays !== null)) {
       series.push({
         name: actualLabel,
         type: 'scatter',
@@ -381,6 +384,7 @@ function WipSweepChart({
     mode,
     hasTheory,
     fullRange,
+    showActual,
   ]);
 
   useEffect(() => {
@@ -472,16 +476,29 @@ export function WipSweepPanel({
   const mountedRef = useRef(true);
   const jobIdRef = useRef<string | null>(null);
 
+  /** 尽力取消仍在运行的旧作业（失败忽略：作业可能已完成或已过期） */
+  const cancelStaleJob = () => {
+    const staleJobId = jobIdRef.current;
+    jobIdRef.current = null;
+    if (staleJobId) {
+      void api.cancelWipSweepJob(staleJobId).catch(() => {
+        /* 忽略 */
+      });
+    }
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      // 卸载时（切换方案 / 诊断边界 / 离开本页都会让面板重挂载）取消旧作业，避免长任务继续占用扫描线程池
+      cancelStaleJob();
     };
   }, []);
 
-  // 切换方案时清空上一份扫描结果，避免跨方案残留
+  // 切换方案时清空上一份扫描结果，避免跨方案残留；旧作业尽力取消
   useEffect(() => {
-    jobIdRef.current = null;
+    cancelStaleJob();
     setJob(null);
     setError(null);
     setApplyError(null);
@@ -612,7 +629,14 @@ export function WipSweepPanel({
     setAppliedName(null);
     try {
       const started = await api.startWipSweepJob(altId, validation.payload);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) {
+        // 启动响应返回前组件已卸载：卸载清理拿不到作业 ID，这里按响应里的 ID 补一次尽力取消，
+        // 避免作业继续占用单线程扫描池
+        void api.cancelWipSweepJob(started.job_id).catch(() => {
+          /* 忽略 */
+        });
+        return;
+      }
       jobIdRef.current = started.job_id;
       setJob(started);
       let current = started;
@@ -628,6 +652,8 @@ export function WipSweepPanel({
       if (current.status === 'failed') {
         setError(current.error ?? 'WIP 扫描执行失败');
       }
+      // 终态后不再需要取消
+      jobIdRef.current = null;
     } catch (e) {
       if (mountedRef.current) {
         setError(e instanceof Error ? e.message : 'WIP 扫描启动失败');
@@ -723,7 +749,8 @@ export function WipSweepPanel({
       {!boundaryIsManufacturing && (
         <div className="deviation-banner is-warning">
           <AlertTriangle size={14} style={{ verticalAlign: '-2px', marginRight: 4 }} />
-          当前诊断边界不是制造边界：扫描仍固定按<strong>制造边界</strong>计量，且不叠加当前边界的三基准曲线。
+          当前诊断边界不是制造边界：扫描仍固定按<strong>制造边界</strong>计量，不叠加当前边界的三基准曲线，
+          也不叠加当前边界的现状点（避免跨边界误读）。
         </div>
       )}
 
@@ -988,6 +1015,7 @@ export function WipSweepPanel({
               availSec={availSec}
               unit={unit}
               showTheory={boundaryIsManufacturing}
+              showActual={boundaryIsManufacturing}
             />
           </div>
 

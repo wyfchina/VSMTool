@@ -744,14 +744,33 @@ class WipSweepRequest(BaseModel):
     """WIP 扫描实验请求：按一组 WIP 上限逐点运行多复制 DES 并给出达标推荐区间。"""
 
     # 目标交付达成率（service_level_pct）
-    target_service_level_pct: float = Field(default=95.0, ge=0.0, le=100.0)
+    target_service_level_pct: float = Field(
+        default=95.0,
+        ge=0.0,
+        le=100.0,
+        description="目标交付达成率（%），按 service_level_pct（即时满足率，欠交补交不计入）判定是否达标",
+    )
     # 可选按期交付率目标（on_time_delivery_pct）；给出时与交付达成率同时满足才算达标
-    target_otd_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    target_otd_pct: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description="可选：目标按期交付率（%）；给出时须与交付达成率同时满足才算达标",
+    )
     # 留空则按 [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0] × W_0 自动生成去重递增整数点
-    wip_points: list[int] | None = None
+    wip_points: list[int] | None = Field(
+        default=None,
+        description=(
+            "可选：WIP 上限扫描点（1 ~ 1000000 的整数，最多 30 个，重复点自动去重）；"
+            "不传则按 [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0] × W_0 自动生成"
+        ),
+    )
     # 扫描点的仿真配置（默认 replications=5 / sim_days=20 / warmup_days=3）；
     # wip_cap_mode 必须保持 "none"，每个扫描点由引擎统一设置 conwip 与上限
-    sim_config: SimulationConfigIn = Field(default_factory=SimulationConfigIn)
+    sim_config: SimulationConfigIn = Field(
+        default_factory=SimulationConfigIn,
+        description="各扫描点共用的仿真参数；wip_cap_mode 必须保持 none（每个扫描点由引擎统一设置 conwip 与上限）",
+    )
 
     @field_validator("wip_points")
     @classmethod

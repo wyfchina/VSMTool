@@ -26,6 +26,7 @@ from backend.comparison import compare_simulations as run_compare_simulations
 from backend.config import OUTPUT_DIR
 from backend.db import get_session_factory, init_db
 from backend.excel_io import export_alternative_to_xlsx
+from backend.factory_physics import run_wip_sweep_experiment
 from backend.flow_diagnostics_service import build_flow_diagnostics_for_alternative
 from backend.input_snapshot import ensure_input_snapshot, prune_orphan_snapshots
 from backend.kpi_engine import DATA_SOURCE_NODE_TYPES, MATERIAL_FLOW_KINDS, VALID_DATA_SOURCES
@@ -61,6 +62,7 @@ from backend.schemas import (
     VsmEdge,
     VsmGraph,
     VsmNode,
+    WipSweepRequest,
 )
 from backend.seed import ensure_default_shift_calendars
 from backend.sim_cache import build_sim_fingerprint, find_reusable_run
@@ -473,6 +475,12 @@ class DiagnoseFlowPhysicsIn(BaseModel):
             "默认仅返回前 5 道工序"
         ),
     )
+
+
+class RunWipSweepExperimentIn(WipSweepRequest):
+    """MCP 入参：复用 REST 的 WipSweepRequest（同一套扫描点与目标校验），再加方案 ID。"""
+
+    alternative_id: str = Field(min_length=1, description="目标方案 ID")
 
 
 class CompareAlternativesIn(BaseModel):
@@ -1213,6 +1221,62 @@ def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
         }
 
 
+def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, Any]:
+    """对一组 WIP 上限逐点运行多复制 DES（CONWIP 通行卡门控），给出扫描明细与达标推荐区间。
+
+    与 Web 端异步作业同一引擎；本工具同步执行、结果不落库（不写仿真历史与输入快照）。
+    """
+    init_db()
+    cfg = args.sim_config
+    if cfg.warmup_days >= cfg.sim_days:
+        raise ValueError("预热天数（warmup_days）必须小于总仿真天数（sim_days）")
+    if cfg.wip_cap_mode == "conwip":
+        raise ValueError("WIP 扫描会按每个扫描点设置上限，sim_config.wip_cap_mode 请保持 none")
+
+    with get_session_factory()() as db:
+        alt = _get_alt_or_raise(db, args.alternative_id)
+        proj = _get_project_or_raise(db, alt.project_id)
+        graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+        daily_sec_override = _resolve_daily_sec_override(db, proj.id, cfg.shift_calendar_id)
+        products = [ProductOut.model_validate(p) for p in proj.products]
+        cal_map = _project_cal_map(proj)
+        result = run_wip_sweep_experiment(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=cfg,
+            products=products,
+            shift_calendars=cal_map,
+            daily_working_sec_override=daily_sec_override,
+            target_service_level_pct=args.target_service_level_pct,
+            target_otd_pct=args.target_otd_pct,
+            wip_points=args.wip_points,
+        )
+        return {
+            "alternative_id": alt.id,
+            **result.model_dump(mode="json"),
+            "saved": False,
+            "hint": (
+                "扫描结果不写入仿真历史与输入快照；需要进度、取消或一键建方案时，"
+                "请用 Web 端「WIP 控投实验」面板或 REST 异步作业"
+            ),
+            "metric_definitions": {
+                "wip_cap": "该扫描点的 CONWIP 通行卡上限（制造边界内在制品，边界计量单位）",
+                "avg_wip_observed": "制造边界时间平均在制品（与 W_0 同口径）；图表横轴取该值而非 wip_cap",
+                "th_mean / th_ci95": "各复制合格品日均吞吐的均值与 95% 置信区间半宽（件/天）",
+                "ct_mean_days / ct_ci95_days / ct_p95_days": "合格品流动时间均值、95% 置信区间半宽与 P95（天）",
+                "service_level_pct": "即时满足率（欠交补交不计入）；需要含补交口径时看 final_delivery_rate_pct",
+                "final_delivery_rate_pct": "最终交付率（含欠交补交）",
+                "stalled": "停滞点：统计期内制造边界既无进入也无合格离界；不计入推荐区间，不得当作有效产能",
+                "recommendation": (
+                    "wip_cap_low 为满足目标的最小上限；wip_cap_high 取「扫描表下一档」与 ceil(low × 1.2) 中较紧者，"
+                    "属裕度值，不一定是已实际仿真的扫描点；target_achievable=false 时 low/high 均为 null，只给 reason"
+                ),
+                "bottleneck_shifts": "上限变化导致瓶颈节点改变时的逐条摘要",
+            },
+        }
+
+
 def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
     init_db()
     with get_session_factory()() as db:
@@ -1494,6 +1558,11 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         "按统一计量边界（制造 / 交付 / 自定义区间）输出流动诊断：实际吞吐量、平均在制品（缓冲排队 + 在机件）、平均流动时间、瓶颈有效产能上限、原始流程时间、理想临界在制品、利特尔法则自检、适用性门禁与自动诊断卡片。默认读取最新一次已保存仿真；无仿真记录时按静态口径估算。",
         DiagnoseFlowPhysicsIn,
         tool_diagnose_flow_physics,
+    ),
+    "run_wip_sweep_experiment": (
+        "对一组 WIP 上限逐点运行多复制离散仿真（每个扫描点按 CONWIP 通行卡门控制造边界内在制品），输出吞吐、流动时间与交付达成率的实测值和 95% 置信区间，识别瓶颈迁移、标记停滞点并给出达标推荐区间。同步执行、结果不落库；需要进度、取消或一键建方案时用 Web 端「WIP 控投实验」面板。",
+        RunWipSweepExperimentIn,
+        tool_run_wip_sweep_experiment,
     ),
     "run_resilience_analysis": (
         "注入供应商断供、设备故障、需求激增或物流延误扰动，评估生存时间 TTS、恢复时间 TTR、韧性评分与四类缓解对策效果。",

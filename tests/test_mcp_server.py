@@ -24,6 +24,7 @@ EXPECTED_TOOLS = {
     "query_simulation_summary",
     "diagnose_simulation_timeseries",
     "diagnose_flow_physics",
+    "run_wip_sweep_experiment",
     "compare_alternatives",
     "run_resilience_analysis",
     "export_alternative_artifact",
@@ -377,6 +378,33 @@ def test_mcp_server_end_to_end(tmp_path: Path) -> None:
         )
         assert not is_err
         assert flow_dlv["boundary"] == "delivery"
+
+        # 5.5 WIP 控投扫描实验（CONWIP）：同步执行、结果不落库
+        is_err, sweep = client.call_tool(
+            "run_wip_sweep_experiment",
+            {
+                "alternative_id": tobe_id,
+                "sim_config": {"sim_days": 6, "warmup_days": 1, "replications": 2, "base_seed": 42},
+                "wip_points": [2, 8],
+                "target_service_level_pct": 95.0,
+            },
+        )
+        assert not is_err, sweep
+        assert sweep["boundary"] == "manufacturing"
+        assert [p["wip_cap"] for p in sweep["points"]] == [2, 8]
+        for point in sweep["points"]:
+            assert {"wip_cap", "th_mean", "ct_mean_days", "service_level_pct", "stalled"} <= set(point)
+        assert sweep["saved"] is False
+        assert sweep["recommendation"]["target_achievable"] in {True, False}
+        assert isinstance(sweep["notes"], list) and sweep["notes"]
+        assert "avg_wip_observed" in sweep["metric_definitions"]
+
+        # 扫描点由与 REST 同一套 Schema 拦截（非整数直接报参数校验失败）
+        is_err, bad_points = client.call_tool(
+            "run_wip_sweep_experiment",
+            {"alternative_id": tobe_id, "wip_points": [1.9]},
+        )
+        assert is_err and "参数校验失败" in bad_points
 
         # 6. 多方案静态 + 仿真对比
         is_err, cmp_out = client.call_tool(

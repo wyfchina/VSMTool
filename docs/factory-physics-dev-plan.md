@@ -789,6 +789,31 @@ class FlowBoundarySimStatsOut(BaseModel):
   - 后端 `pytest -q` 全部通过（无跳过/无失败）；
   - 前端 `npm run build` 零错误零警告阻断；
   - 确认 `data/` 未被改动、历史项目导入导出正常、文档与技能说明同步完成。
+- **实际实现（2026-12-24）**：
+  - **本轮实际改动文件**：`backend/mcp_server.py`、`backend/schemas.py`、`tests/test_mcp_server.py`、`frontend/src/components/WipSweepPanel.tsx`、新增 `frontend/e2e/wip-sweep.spec.ts`、`frontend/e2e/README.md`、`docs/user-manual.md`、`.agents/skills/vsmtool-modeling/SKILL.md`、本计划。`tests/test_factory_physics_golden.py` 未改（见下）。
+  - **MCP 工具**：`backend/mcp_server.py` 新增 `run_wip_sweep_experiment`（工具总数 15 → 16）。入参模型 `RunWipSweepExperimentIn(WipSweepRequest)` 只追加 `alternative_id`，**复用 REST 的同一套扫描点 / 目标校验**（含 `wip_points` 的 `field_validator`），不重复定义规则；工具函数沿用 `tool_diagnose_flow_physics` 的取数范式（方案 / 项目 / 图谱 / 班次覆盖工时 / 产品族），前置校验与 REST 一致（`warmup_days >= sim_days`、`sim_config.wip_cap_mode == "conwip"` 直接报错）；**同步执行、不落库**，返回 `alternative_id` + `WipSweepResultOut` + `saved=false` + `hint` + `metric_definitions`（覆盖 `wip_cap` / `avg_wip_observed` / `th_mean·th_ci95` / `ct_*` / `service_level_pct` 与 `final_delivery_rate_pct` 的区别 / `stalled` / `recommendation` / `bottleneck_shifts`）。
+  - **`backend/schemas.py`**：给 `WipSweepRequest` 四个字段补 `description=`，让 MCP `inputSchema` 与 OpenAPI 自解释；仅文档性改动，校验规则不变。
+  - **测试**：`tests/test_mcp_server.py` 的 `EXPECTED_TOOLS` 加入新工具；端到端用例在流动诊断之后调用该工具（`sim_days=6 / warmup_days=1 / replications=2 / wip_points=[2, 8]`），断言 `boundary == "manufacturing"`、扫描点上限、逐点关键字段、`saved is False`、`notes` 非空、`metric_definitions` 含 `avg_wip_observed`；再用 `wip_points=[1.9]` 断言「参数校验失败」。
+  - **计划中的 4 类 golden 测试无需重复新增**：CONWIP 不变量、WIP 扫描推荐区间、无解产能不足拦截、应用候选方案克隆全链路已由 `test_t31_*`（9 项）与 `test_t32_*`（9 项）覆盖。
+  - **T3.3 复审遗留 ①（非制造边界不叠加现状点）**：`WipSweepChart` 新增 `showActual`（= `boundaryIsManufacturing`），非制造边界时不画现状点 series、不参与流动时间单位选取、也不显示「现状点超出横轴」提示；警告文案补「也不叠加当前边界的现状点（避免跨边界误读）」。
+  - **T3.3 复审遗留 ②（切换方案尽力取消旧作业）**：抽出 `cancelStaleJob()`，在**卸载 cleanup** 与 `[altId]` effect 中共用；作业进入终态后清空 `jobIdRef`，避免对已完成作业发无谓取消。**实测发现**：切换方案会让流动诊断面板整体重挂载（`data` 随 `altId` 变化立即置空，`{data && core && …}` 随之卸载 `WipSweepPanel`），只在 `[altId]` effect 里取消**不生效**；首次 E2E 证实旧作业未被取消并占住单线程扫描池，导致后续用例超时。改为卸载时也取消后复跑通过。副作用（已写入手册 10.9）：切换诊断边界或离开流动诊断页同样会取消仍在运行的扫描。
+  - **正式 E2E**：新增 `frontend/e2e/wip-sweep.spec.ts`（6 条，可提交）：扫描 → 结果表与同图 → 一键建方案（校验 `is_main=false`、用户说明优先、`wipCapSuggestion.wipCapUnits == wip_cap_low`、源方案 `description` 与 `graph` 完全不变，`finally` 删除新方案）；非法扫描点拦截 + 运行中取消（作业状态 `cancelled`）；切换方案清空结果且旧作业 `cancelled`；**启动响应返回前卸载、响应到达后补发取消**（见下方独立复审整改）；悬停提示含上限与 95% 置信区间；非制造边界提示不叠加现状点。
+  - **文档**：`docs/user-manual.md` 12.3 改为「16 个 MCP 工具」并新增该工具行；新增 10.9「WIP 控投实验（CONWIP 扫描，V1.3）」（表单 / 校验 / 非制造边界口径 / 结果区读法 / 一键建方案 / 不落库 / 离开面板会取消扫描 / MCP 入口）；7.5 增加指向 10.9 的交叉引用；`.agents/skills/vsmtool-modeling/SKILL.md` 新增「WIP 控投扫描实验（V1.3 T3.2–T3.4）」条目（工具用法 + 六条读法口径）；`frontend/e2e/README.md` 覆盖范围补 `flow-diagnostics` / `wip-sweep` 两行、计数更新为 26 条，并新增一条「WIP 扫描作业跑在单线程池里」的坑位说明。
+- **V1.3 DoD 核验（2026-12-24）**：
+  - `ruff check backend tests` 全绿；
+  - 全量 `pytest` **219 项全绿**（无失败、无跳过；本轮未新增测试函数，新工具断言并入既有 MCP 端到端用例）；
+  - `npm run build`（`tsc -b && vite build`）exit 0；`npm run typecheck:e2e` exit 0；
+  - `npm run e2e:fast` **26 条全绿**（3.1 分钟，含导入导出 4 条、流动诊断 2 条与新增的启动响应卸载时序 1 条）；
+  - `data/` 未改动（`git status -- data` 为空）；历史项目导入导出由 `import-export.spec.ts` 与 pytest 往返用例覆盖，均通过；
+  - 文档与技能说明同步完成（手册 10.9 / 12.3、SKILL.md、e2e README、本计划）；
+  - `pyproject.toml` 零改动（无新增第三方 Python 依赖）；
+  - **提交注意**：`docs/factory_phy.md` 仍为用户自有未跟踪文件，不得纳入提交；本轮改动尚未提交。
+- **独立复审（2026-12-24；结论「有条件通过」：MCP 工具、非制造边界图表行为、文档同步与正式 E2E 覆盖均符合计划，提交前补一处取消竞态）**：
+  - **P2（唯一发现）：启动响应返回前卸载，扫描作业可能漏取消**。`handleStart` 在 `await api.startWipSweepJob(...)` 返回后先检查 `mountedRef`、之后才写 `jobIdRef`；若服务端已接受作业而响应仍在返回途中时用户切换方案 / 诊断边界或离开本页，卸载清理拿不到作业 ID，响应到达后又直接退出，后台扫描继续占用单线程扫描池。
+  - **复现（先测后修）**：新增 E2E 用例「启动响应返回前卸载：响应到达后补发取消」——用 `page.route` 扣住 `POST /alternatives/{id}/wip-sweep/jobs` 的响应 → 切换方案让面板卸载 → 放行响应 → 轮询后端作业状态。**修复前该用例失败**（作业 60 秒内未进入终态，`waitJobDone` 抛错），证实缺口真实存在。
+  - **修复**：`handleStart` 在启动响应返回后若 `mountedRef.current === false`，按 `started.job_id` 补发一次尽力取消（`void api.cancelWipSweepJob(started.job_id).catch(() => {})`）后直接返回，不写 `jobIdRef`、不 `setState`。后端 `POST /wip-sweep-jobs/{job_id}/cancel` 对终态作业只置 `cancel_event`、不改状态，因此对已完成作业补发取消无副作用。
+  - **验证**：修复后 `wip-sweep.spec.ts` **6/6 通过**（新用例 3.1s）；`npm run build`、`npm run typecheck:e2e` exit 0；全量 `npm run e2e:fast` 26 条全绿；后端本轮零改动，并在最终树上复核通过（`ruff check backend tests` 全绿、全量 `pytest` 219 项全绿）。
+  - **其余核对通过项**：MCP 工具继承 `WipSweepRequest` 并返回 `saved=false` 与口径词典；非制造边界隐藏现状点且有 E2E 与手册说明；手册 / SKILL.md / e2e README / 本计划的工具数量与读法口径一致；无其他规范违规或规格缺项。
 
 ---
 

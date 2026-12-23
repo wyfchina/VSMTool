@@ -68,4 +68,11 @@ description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、�
   - 通行卡覆盖**制造边界内**在制品（与流动诊断、`W_0` 同口径，排除外协件），只在工件**跨越制造边界进入**时门控；完工出界、报废出界、装配合流消耗件、工件落在边界外时释放。
   - `conwip_active_max_units` 应始终 ≤ `wip_cap_units`；`conwip_blocked_starts` 为入口被拦截次数；`conwip_trimmed_units` 为 t=0 初始在制品超限被裁剪的件数（裁剪期不计入峰值）。
   - 已知限制（必须随结论一起说明）：① 装配合流按 `1 / proc_unit_factor` 计入通行卡占用，口径偏保守，可能略微低估装配网络利用率；② 装配合流叠加过小上限可能**停滞**（某支路占满全部通行卡 → 另一支路无法进料 → 装配无法开工 → 无释放），属共享通行卡池的固有性质，此时统计期内进入量与产出为 0，**不得**当作有效产能；③ 多输入工序按实际取料来源判断是否需要通行卡（普通工序取第一个可开工的缓冲，只有它跨边界进入才需卡；装配合流仍按「任一支路在边界外即需卡」保守处理）。需要精确评估时优先使用无合流串联子段。
+- **WIP 控投扫描实验（V1.3 T3.2–T3.4）**：需要回答「制造边界内在制品上限取多少，既达标又不断料」时，调用 `run_wip_sweep_experiment`（`alternative_id` 必填；`wip_points` 为 1 ~ 1000000 的整数、最多 30 个，留空按 W₀ 倍数自动生成；`target_service_level_pct` 默认 95；`target_otd_pct` 可空；`sim_config` 各扫描点共用且 `wip_cap_mode` 须保持 `none`）。该工具**同步执行、结果不落库**（`saved=false`），长扫描请改用 Web 端「WIP 控投实验」面板（可看进度、可取消、可一键建方案）。读结果时必须遵守：
+  - 扫描固定按**制造边界**计量（`boundary == "manufacturing"`）；`avg_wip_observed` 是制造边界时间平均在制品，与 `w0_units` 同口径，图表横轴取该值而非 `wip_cap`。
+  - `service_level_pct` 是**即时满足率**（欠交补交不计入）；需要含补交口径时看 `final_delivery_rate_pct`，两者不得混用。
+  - `th_mean` / `th_ci95`、`ct_mean_days` / `ct_ci95_days` / `ct_p95_days` 是各复制的均值、95% 置信区间半宽与 P95；复制次数不足 2 时置信区间半宽为 0，不得据此宣称区间收敛。
+  - `stalled == true` 的点是**停滞点**（统计期内制造边界既无进入也无合格离界），不计入推荐区间，**不得**当作有效产能（见上一条 CONWIP 的限制 ②）。
+  - `recommendation`：`wip_cap_low` 是满足目标的最小上限；`wip_cap_high` 取「扫描表下一档」与 `ceil(low × 1.2)` 中较紧者，属**裕度值，不一定是已实际仿真的扫描点**；`target_achievable == false` 时 `wip_cap_low` / `wip_cap_high` 均为 `null`，只能引用 `reason`，**不得编造推荐上限**。
+  - 瓶颈迁移看 `bottleneck_shifts`，口径提示看 `notes`，字段口径以返回的 `metric_definitions` 为准。
 - **人机权责边界**：AI 负责生成模型、运行定量仿真与对比改善效果；是否将候选方案设为主线执行、调整现行班制与库存策略，由人最终拍板。
