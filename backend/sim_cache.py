@@ -21,6 +21,8 @@ from backend.schemas import ProductOut, SimulationConfigIn, VsmGraph
 # 分位数置空 / 报废件独立 CT / BOM 独立子段零件单位、V1.2 T2.0 缓冲到缓冲转移后触发下游工序投料、
 # V1.2 T2.2 工序到达 / 在机有效耗时 / 离去间隔在线变异系数、V1.3 T3.1 CONWIP 通行卡门控）
 # 时递增，使旧缓存自动失效。
+# 与 backend.schemas.FLOW_BASIS_CURRENT（流动统计口径标识）职责不同、编号不要求同步：
+# 引擎实现语义变化只递增本版本号，统计口径标识保持不变（如 V1.2 / V1.3 只改引擎不改计量口径）。
 SIM_ENGINE_VERSION = "v1.3-conwip-control"
 
 

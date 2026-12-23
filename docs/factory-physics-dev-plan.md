@@ -558,7 +558,7 @@ class FlowBoundarySimStatsOut(BaseModel):
 #### 第二轮整改的版本与口径常量
 - `SIM_ENGINE_VERSION = "v1.1.1-flow-conservation-2"`（指纹含引擎版本，旧缓存自动失效）。
 - `FLOW_BASIS_CURRENT = "v1.1.2_local_units_conservation"`（引擎输出与诊断层共用同一常量；旧口径结果继续按 legacy 降级，不参与守恒与利特尔检验）。
-- 收尾复审已批准这两个版本号；**遗留建议（不阻塞）**：后续把引擎版本号与流动统计口径号的命名统一（例如同用 `v1.1.2` 语义前缀），避免两套编号出现不同步。
+- 收尾复审已批准这两个版本号；~~**遗留建议（不阻塞）**：后续把引擎版本号与流动统计口径号的命名统一（例如同用 `v1.1.2` 语义前缀），避免两套编号出现不同步。~~ **已决定不统一编号（2026-12-24，V1.2 复审 P2-2）**：两者概念不同、独立演进，改为单一定义 + 明确职责注释，见文末「V1.3 收尾整改」。
 
 #### 第二轮黄金案例验收（G12b / G13b / G15b / G16b / G20 / G21 / G22 / G23）
 
@@ -814,6 +814,26 @@ class FlowBoundarySimStatsOut(BaseModel):
   - **修复**：`handleStart` 在启动响应返回后若 `mountedRef.current === false`，按 `started.job_id` 补发一次尽力取消（`void api.cancelWipSweepJob(started.job_id).catch(() => {})`）后直接返回，不写 `jobIdRef`、不 `setState`。后端 `POST /wip-sweep-jobs/{job_id}/cancel` 对终态作业只置 `cancel_event`、不改状态，因此对已完成作业补发取消无副作用。
   - **验证**：修复后 `wip-sweep.spec.ts` **6/6 通过**（新用例 3.1s）；`npm run build`、`npm run typecheck:e2e` exit 0；全量 `npm run e2e:fast` 26 条全绿；后端本轮零改动，并在最终树上复核通过（`ruff check backend tests` 全绿、全量 `pytest` 219 项全绿）。
   - **其余核对通过项**：MCP 工具继承 `WipSweepRequest` 并返回 `saved=false` 与口径词典；非制造边界隐藏现状点且有 E2E 与手册说明；手册 / SKILL.md / e2e README / 本计划的工具数量与读法口径一致；无其他规范违规或规格缺项。
+
+#### `V1.3 收尾整改` 共享校验提取（N1）与 V1.2 复审遗留 P2（2026-12-24；代码完成，未提交）
+- **用户选择（2026-12-24）**：本轮只做 N1「提取共享校验函数」+ V1.2 独立复审遗留 P2；未选「补交口径推荐目标」（保持未做）。
+- **N1：REST / MCP / 引擎共用同一套扫描入参纯校验**
+  - 重复点：`schemas.WipSweepRequest._validate_wip_points`、`factory_physics.run_wip_sweep_experiment` 前置校验、`routes.start_wip_sweep_job` 的 400 分支、`mcp_server.tool_run_wip_sweep_experiment` 的两条前置校验（四处规则、文案各异）。
+  - 实现：`backend/schemas.py` 新增常量 `WIP_SWEEP_MAX_POINTS = 30` / `WIP_SWEEP_MAX_UNITS = 1_000_000` 与两个纯函数 `normalize_wip_sweep_points`（`None` 放行；空数组 / 超 30 个 / 非整数 / 越界抛 `ValueError`；通过后去重升序）与 `validate_wip_sweep_sim_config`（`wip_cap_mode == "conwip"`、`warmup_days >= sim_days`）；Schema 校验器、引擎、REST、MCP 四处全部改为调用这两个函数，`factory_physics` 内原局部常量删除（仅 `backend.schemas` 一处定义）。`schemas` 只 import 标准库与 pydantic，不新增依赖边。
+  - 行为变化（收敛而非放宽）：Schema 层现在同样去重升序（与引擎一致）；MCP 两条报错文案改为与 REST / 引擎相同的共享文案（经 `tools/call` 包装为「工具执行失败：…」）。
+  - 测试：`test_t34_shared_wip_sweep_validation`（共享函数边界、Schema 委托、引擎与共享函数报错消息一致、REST 400 `detail` 含共享文案）。
+- **V1.2 独立复审遗留 P2 的处置**（复审原文此前只存在于对话记录，本节登记）
+  - **P2-1（有效工时注释与实现顺序不一致）— 已关闭，无需改动**：核对 `backend/flow_diagnostics_service.py` 注释与实现均为「仿真实际采用工时 → 快照覆盖工时 → 画布工时」，与手册 10.1 / SKILL.md 的唯一规则一致。此前口头把 V1.2 遗留概括为「三项」时漏列了本条。
+  - **P2-2（引擎版本号与流动统计口径号命名职责）— 已处理：单一定义 + 明确职责，不统一编号**：`FLOW_BASIS_CURRENT` 移到 `backend/schemas.py`，引擎 `sim_engine.py` 与诊断层 `factory_physics.py` 共用同一处定义（消除原先两处字面量的漂移风险；`backend.factory_physics` 仍可导入该名字，测试不变）；`sim_cache.SIM_ENGINE_VERSION` 与 `FLOW_BASIS_CURRENT` 各自补职责注释 —— 前者随引擎实现语义变化递增（使旧缓存失效），后者只在计量口径变化时递增（判定历史结果是否当前口径）。**不采用第 4 节「统一编号前缀」的遗留建议**。**常量值均未改动**（否则全部历史结果会变 legacy、全部缓存失效）。
+  - **P2-3（按批到货时首工序 CV_a 偏大）— 已处理：新增按批次到达波动，估算口径不变**：引擎 `record_arrival` 把同一时刻到达的件归为一批，批内不产生零间隔；新增 `ProcessSimMetricOut.sim_cv_a_batch`（批间间隔 CV，样本 ≥5）与 `sim_batch_size_mean`（平均批大小 = 到达件数 ÷ 批次数），多次仿真按既有 `_avg_optional` 聚合；`ProcessVariabilityOut` 透传；前端明细表 / 图 1 悬停提示在平均批大小 > 1 时显示；MCP `metric_definitions` 补口径；手册 10.6 / 10.7 / 13.1 与 SKILL.md 同步。**排队估算仍使用按件 CV_a**（是否改用按批次口径或引入含批大小的折算公式需另行评审）。测试：`test_p23_batch_arrival_variability_reported_separately`（每 0.5 天到货 8 件、间隔恒定：按批次 CV_a = 0、按件 CV_a > 1、均批 = 8，诊断层透传且 `cv_a_source == "simulation"`）。
+  - **P2-4（极高 WIP 下三基准曲线横轴可读性）— 已处理：采样改对数等比 + 前端线性 / 对数横轴切换**：`build_benchmark_curves` 由线性等距改为对数等比采样（`w_max ** (i/47)`；点数仍 40–60，W0 与当前在制品仍强制插点），拐点附近更密；`FlowBenchmarkChart` 新增「线性横轴 / 对数横轴」切换（默认线性；量程 ≥ 8 倍 W0 时给出提示；对数横轴从 1 件起，低于 1 件的点不显示）。测试：`test_p24_curves_log_spaced_keep_knee_readable`（W0 = 5、当前 WIP 500：≤ 2·W0 区间采样点 ≥ 8，相邻比值等于公比，W0 处 Best 折点精确）。
+- **本轮改动文件**：`backend/schemas.py`、`backend/factory_physics.py`、`backend/routes.py`、`backend/mcp_server.py`、`backend/sim_engine.py`、`backend/sim_cache.py`、`frontend/src/components/FlowBenchmarkChart.tsx`、`frontend/src/components/FlowDiagnosticsPanel.tsx`、`frontend/src/components/VariabilityQueueChart.tsx`、`frontend/src/types/vsm.ts`、`tests/test_factory_physics_golden.py`、`docs/user-manual.md`、`.agents/skills/vsmtool-modeling/SKILL.md`、本计划。
+- **本轮 DoD 核验（2026-12-24）**：`ruff check backend tests` 全绿；全量 `pytest` **222 项全绿**（219 + 本轮新增 3 项，无失败无跳过）；`npm run build` exit 0（仅既有 ECharts / ELK 大包体积提示）；`npm run typecheck:e2e` exit 0；`npm run e2e:fast` **26 条全绿**（2.6 分钟）；`git status -- data` 为空；`pyproject.toml` 零改动；`docs/factory_phy.md` 仍为用户自有未跟踪文件，未触碰。**完成后停下等待用户确认或独立复审，不自行提交 Git。**
+- **用户决定（2026-12-24；依据本轮整改摘要与对代码 / 计划口径的核对，未独立重跑回归，回归证据以上一条 DoD 核验为准）**：
+  - **排队估算口径**：暂不替换，保留按件 $CV_a$；按批次 $CV_a$ 继续作为对照指标。理由：按批 $CV_a$ 只描述批与批之间的间隔，会丢掉批内集中到达造成的突发性（例如固定间隔、每批 8 件时按批 $CV_a$ 可为 0，但仍有整批件同时进入队列），直接替代可能低估排队。后续如需更准确，应评估包含批大小与批内到达特征的批量排队模型，或经过验证的折算公式，另行立项评审。
+  - **两个版本标识**：认可不统一编号，只统一定义来源并标明职责。理由：引擎版本控制仿真缓存失效，统计口径控制历史诊断结果能否按当前口径解释；共用编号会让其中一类变化被误读，并可能造成不必要的缓存失效或历史结果降级。
+  - **补交口径推荐目标**：本轮继续不做，列为**后续独立需求**。前置条件：先定义明确的推荐口径（需求批次归属、期末欠交处理、最低补交完成条件），再决定是否与即时满足率、OTD 联合判定；否则 `final_delivery_rate_pct` 受仿真时长、期初欠交与期末未清欠交影响，会把「补交清旧欠单」与「当前需求服务水平」混在一起。
+  - **认可范围**：N1 共享校验、P2-1 关闭方式、P2-3 增加按批对照值、P2-4 对数采样与横轴切换均认可；本轮边界（消除重复规则、改善解释性与可读性，不更改排队近似的计算语义）认可。
 
 ---
 

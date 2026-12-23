@@ -51,6 +51,8 @@ from backend.kpi_engine import (
     vut_queue_sec,
 )
 from backend.schemas import (
+    # FLOW_BASIS_CURRENT 定义在 backend.schemas（与 sim_engine 共用同一处，避免字面量漂移）
+    FLOW_BASIS_CURRENT,
     BenchmarkAtWipOut,
     BenchmarkCurvePointOut,
     CurveApplicabilityOut,
@@ -73,6 +75,8 @@ from backend.schemas import (
     WipSweepPointOut,
     WipSweepRecommendationOut,
     WipSweepResultOut,
+    normalize_wip_sweep_points,
+    validate_wip_sweep_sim_config,
 )
 from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
 
@@ -80,9 +84,6 @@ PROCESS_TYPES = frozenset({"process", "assembly_process", "lead_process"})
 BUFFER_TYPES = frozenset({"inventory", "supermarket", "fifo_lane"})
 FLOW_TYPES = PROCESS_TYPES | BUFFER_TYPES
 MAX_PATHS = 200
-
-# 边界统计口径：只有当前口径的仿真结果才允许做守恒与利特尔检验
-FLOW_BASIS_CURRENT = "v1.1.2_local_units_conservation"
 
 # 流动时间样本覆盖率阈值：低于该值时样本不足以代表统计期内的离界件，
 # 不给出一致 / 稳态 / 不一致结论（V1.1.1 审核 T1.14）
@@ -888,15 +889,17 @@ def build_benchmark_curves(
 ) -> list[BenchmarkCurvePointOut]:
     """三类基准曲线（Best / PWC / Worst）在 w ∈ [1, w_max] 上的采样点（V1.2 T2.1）。
 
-    横轴上限 w_max = max(4·W0, 1.4·当前在制品, 10)；等距采样后**在 W0 与当前在制品处强制插点**，
+    横轴上限 w_max = max(4·W0, 1.4·当前在制品, 10)；**按对数等比采样**后在 W0 与当前在制品处强制插点，
     保证 Best / PWC 曲线在 W0 处的折点精确（Best 的 CT 与 TH 都在 W0 处转折）。
+    对数采样让拐点附近更密、高 WIP 段更疏：当前在制品远高于 W0 时，前端对数横轴下拐点不会因
+    线性等距采样只剩一两个点（V1.2 复审 P2-4）。
     """
     if rb_per_day <= 0 or t0_days <= 0:
         return []
     w0 = rb_per_day * t0_days
     wip_now = max(1.0, current_wip)
     w_max = max(4.0 * w0, 1.4 * wip_now, 10.0)
-    xs = [1.0 + (w_max - 1.0) * i / (CURVE_BASE_SAMPLES - 1) for i in range(CURVE_BASE_SAMPLES)]
+    xs = [w_max ** (i / (CURVE_BASE_SAMPLES - 1)) for i in range(CURVE_BASE_SAMPLES)]
     xs.extend([w0, wip_now])
     samples: list[float] = []
     for x in sorted(v for v in xs if 1.0 <= v <= w_max):
@@ -1101,6 +1104,8 @@ def _build_process_variability(
       首工序取 0.5（供应商准交率不足时上调）。
     - 利用率优先取仿真工序实测值，否则取静态负荷率。
     - 外协（``lead_process``）没有机台与加工波动，不参与波动拆解。
+    - 按批到货时按件 CV_a 会被批内零间隔放大：另给出按批次到达波动 ``sim_cv_a_batch`` 与
+      平均批大小 ``sim_batch_size_mean`` 供对照；排队估算仍使用按件 CV_a。
     """
     rows: list[ProcessVariabilityOut] = []
     computed: dict[str, dict[str, float]] = {}
@@ -1123,6 +1128,10 @@ def _build_process_variability(
 
         sim_row = sim_proc_by_id.get(pid)
         sim_cv_a = getattr(sim_row, "sim_cv_a", None) if sim_row is not None else None
+        sim_cv_a_batch = getattr(sim_row, "sim_cv_a_batch", None) if sim_row is not None else None
+        sim_batch_size_mean = (
+            getattr(sim_row, "sim_batch_size_mean", None) if sim_row is not None else None
+        )
         sim_cv_e = getattr(sim_row, "sim_cv_e", None) if sim_row is not None else None
         sim_cv_d = getattr(sim_row, "sim_cv_d", None) if sim_row is not None else None
         utilization_pct = (
@@ -1172,6 +1181,10 @@ def _build_process_variability(
                 queue_unstable=queue_unstable,
                 queue_share_pct=round(queue_share, 2),
                 sim_cv_a=None if sim_cv_a is None else round(float(sim_cv_a), 6),
+                sim_cv_a_batch=None if sim_cv_a_batch is None else round(float(sim_cv_a_batch), 6),
+                sim_batch_size_mean=(
+                    None if sim_batch_size_mean is None else round(float(sim_batch_size_mean), 3)
+                ),
                 sim_cv_e=None if sim_cv_e is None else round(float(sim_cv_e), 6),
                 sim_cv_d=None if sim_cv_d is None else round(float(sim_cv_d), 6),
             )
@@ -2239,10 +2252,6 @@ _T_CRIT_975: dict[int, float] = {
 # 默认扫描点：理想临界在制品 W_0 的倍数（去重递增，保底最小 1）
 WIP_SWEEP_DEFAULT_RATIOS: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)
 
-# 扫描点硬边界：与 API 层 WipSweepRequest 保持同一套规则（引擎层同样严格拒绝，不截断、不强制转换）
-WIP_SWEEP_MAX_POINTS = 30
-WIP_SWEEP_MAX_UNITS = 1_000_000
-
 
 def default_wip_sweep_points(w0_units: float) -> list[int]:
     """按 W_0 的倍数生成去重递增的整数扫描点（四舍五入，保底最小 1）。"""
@@ -2293,26 +2302,14 @@ def run_wip_sweep_experiment(
     - 每个扫描点都以 ``wip_cap_mode="conwip"`` + 该点上限重新仿真，配置层保证不会出现「静默使用无上限仿真」。
     - 停滞点（统计期内制造边界既无进入也无合格离界）显式标记，不计入推荐区间、不当作有效产能。
     - 最高扫描点仍不达标时返回 ``target_achievable=False`` 与原因，不给出任何推荐数字。
-    - 扫描点在入口严格校验：空数组 / 超过 30 个 / 非整数 / 越界一律抛 ``ValueError``，不截断、不强制转换。
+    - 扫描点在入口严格校验（与 REST / MCP 共用 ``backend.schemas.normalize_wip_sweep_points``）：空数组 / 超过 30 个 / 非整数 / 越界一律抛 ``ValueError``，不截断、不强制转换。
     """
     base_cfg = config or SimulationConfigIn()
-    if base_cfg.wip_cap_mode == "conwip":
-        raise ValueError("WIP 扫描会按每个扫描点设置上限，sim_config 请保持 wip_cap_mode='none'")
-    if base_cfg.warmup_days >= base_cfg.sim_days:
-        raise ValueError("预热天数必须小于总仿真天数")
+    validate_wip_sweep_sim_config(base_cfg)
 
-    # 扫描点严格校验（先于诊断与任何仿真计算）：与 API 层同一套边界，
+    # 扫描点严格校验（先于诊断与任何仿真计算）：与 REST / MCP 共用同一套纯校验函数，
     # 不截断、不强制转换，避免绕过接口的内部调用得到与请求不同的扫描实验
-    points: list[int] | None = None
-    if wip_points is not None:
-        if not wip_points:
-            raise ValueError("wip_points 不能为空数组；需要自动生成扫描点时请不要传该字段")
-        if len(wip_points) > WIP_SWEEP_MAX_POINTS:
-            raise ValueError(f"wip_points 最多支持 {WIP_SWEEP_MAX_POINTS} 个扫描点")
-        for point in wip_points:
-            if type(point) is not int or point < 1 or point > WIP_SWEEP_MAX_UNITS:
-                raise ValueError(f"wip_points 的每个扫描点必须是 1 ~ {WIP_SWEEP_MAX_UNITS} 之间的整数")
-        points = sorted(set(wip_points))
+    points = normalize_wip_sweep_points(wip_points)
 
     avail_sec = float(daily_working_sec_override or available_time_sec_per_day)
     diag = compute_flow_diagnostics(

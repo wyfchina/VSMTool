@@ -63,6 +63,7 @@ from backend.schemas import (
     VsmGraph,
     VsmNode,
     WipSweepRequest,
+    validate_wip_sweep_sim_config,
 )
 from backend.seed import ensure_default_shift_calendars
 from backend.sim_cache import build_sim_fingerprint, find_reusable_run
@@ -1212,7 +1213,9 @@ def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
                     "cv_e_breakdown 为方差三项（cv0_sq / breakdown_sq / changeover_sq）；cv_a 为到达波动"
                     "（cv_a_source：simulation 仿真实测 / static_linking 上游 CV_d 传递 / static_first_process 首工序默认）；"
                     "estimated_queue_sec 为多机台 VUT 稳态近似排队时长，queue_unstable=true（利用率 ≥ 99%）时不给出；"
-                    "sim_cv_a / sim_cv_e / sim_cv_d 为 DES 实测值，样本不足 5 条或旧口径结果为 null"
+                    "sim_cv_a / sim_cv_e / sim_cv_d 为 DES 实测值，样本不足 5 条或旧口径结果为 null；"
+                    "按批到货时按件 sim_cv_a 会被批内零间隔放大：sim_cv_a_batch 为按批次到达波动"
+                    "（同一时刻到达的件归为一批）、sim_batch_size_mean 为平均批大小，排队估算仍按按件口径"
                 ),
                 "utilization_sensitivity": (
                     "主放大工序（排队估算最重者）的「利用率–排队时长」敏感度曲线，整条曲线属同一工序（node_id / label）"
@@ -1228,10 +1231,7 @@ def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, An
     """
     init_db()
     cfg = args.sim_config
-    if cfg.warmup_days >= cfg.sim_days:
-        raise ValueError("预热天数（warmup_days）必须小于总仿真天数（sim_days）")
-    if cfg.wip_cap_mode == "conwip":
-        raise ValueError("WIP 扫描会按每个扫描点设置上限，sim_config.wip_cap_mode 请保持 none")
+    validate_wip_sweep_sim_config(cfg)
 
     with get_session_factory()() as db:
         alt = _get_alt_or_raise(db, args.alternative_id)

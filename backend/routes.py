@@ -113,6 +113,7 @@ from backend.schemas import (
     WipSweepApplyRequest,
     WipSweepJobOut,
     WipSweepRequest,
+    validate_wip_sweep_sim_config,
 )
 from backend.seed import (
     create_multiproduct_branch_project,
@@ -2231,13 +2232,10 @@ def start_wip_sweep_job(
     """异步提交 WIP 控投扫描实验，立即返回 job_id 供前端轮询进度或取消。"""
     alt = _get_alt_or_404(db, alt_id)
     config = payload.sim_config
-    if config.warmup_days >= config.sim_days:
-        raise HTTPException(status_code=400, detail="预热天数必须小于总仿真天数")
-    if config.wip_cap_mode == "conwip":
-        raise HTTPException(
-            status_code=400,
-            detail="WIP 扫描会按每个扫描点设置上限，sim_config 请保持 wip_cap_mode='none'",
-        )
+    try:
+        validate_wip_sweep_sim_config(config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     proj = _get_project_or_404(db, alt.project_id)
     graph = VsmGraph.model_validate(json.loads(alt.graph_json))

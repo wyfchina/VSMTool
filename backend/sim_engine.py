@@ -24,6 +24,7 @@ from backend.kpi_engine import (
     calculate_vsm_kpis,
 )
 from backend.schemas import (
+    FLOW_BASIS_CURRENT,
     BufferSimMetricOut,
     DailySimPointOut,
     DisruptionSpec,
@@ -526,6 +527,11 @@ class _ProcessSim:
     cv_d_stats: _Welford = field(default_factory=_Welford)
     last_arrival_at: float | None = None
     last_departure_at: float | None = None
+    # V1.2 复审 P2-3：按批次到达统计（同一时刻到达的件归为一批，批内不产生零间隔）
+    cv_a_batch_stats: _Welford = field(default_factory=_Welford)
+    batch_last_at: float | None = None
+    arrival_units: int = 0
+    arrival_batches: int = 0
 
 
 def _resolve_sim_node_accepted(
@@ -1657,6 +1663,15 @@ def _run_single_replication(
         if p.last_arrival_at is not None:
             p.cv_a_stats.add(now - p.last_arrival_at)
         p.last_arrival_at = now
+        # V1.2 复审 P2-3：同一时刻到达的件归为一批；批内件之间不产生零间隔，
+        # 批与批之间的间隔另计一份波动，用于按批到货时对照会被零间隔放大的按件 CV_a
+        p.arrival_units += 1
+        if p.batch_last_at is not None and now - p.batch_last_at <= 1e-9:
+            return
+        if p.batch_last_at is not None:
+            p.cv_a_batch_stats.add(now - p.batch_last_at)
+        p.batch_last_at = now
+        p.arrival_batches += 1
 
     def record_departure(p: _ProcessSim, now: float) -> None:
         """V1.2 T2.2：记录工件完工离去的间隔样本（仅 warmup 之后；首个样本只建立基线）。"""
@@ -3067,6 +3082,10 @@ def _run_single_replication(
                 foreign_completed_units=float(p.foreign_completed_units),
                 avg_in_process_wip=round(proc_in_process_avg[p.idx], 3),
                 sim_cv_a=_cv_or_none(p.cv_a_stats),
+                sim_cv_a_batch=_cv_or_none(p.cv_a_batch_stats),
+                sim_batch_size_mean=(
+                    round(p.arrival_units / p.arrival_batches, 3) if p.arrival_batches else None
+                ),
                 sim_cv_e=_cv_or_none(p.cv_e_stats),
                 sim_cv_d=_cv_or_none(p.cv_d_stats),
             )
@@ -3371,6 +3390,8 @@ def run_discrete_simulation(
                         sum((x.avg_in_process_wip or 0.0) for x in rows) / n_rep, 3
                     ),
                     sim_cv_a=_avg_optional([x.sim_cv_a for x in rows]),
+                    sim_cv_a_batch=_avg_optional([x.sim_cv_a_batch for x in rows]),
+                    sim_batch_size_mean=_avg_optional([x.sim_batch_size_mean for x in rows], 3),
                     sim_cv_e=_avg_optional([x.sim_cv_e for x in rows]),
                     sim_cv_d=_avg_optional([x.sim_cv_d for x in rows]),
                 )
@@ -3675,10 +3696,10 @@ def run_discrete_simulation(
         backorder_fulfilled_units=round(agg_bo_fulfilled / n_rep, 1),
         backorder_avg_delay_days=round(_mean(agg_bo_delays), 3),
         backorder_p95_delay_days=round(_percentile(agg_bo_delays, 95.0), 3),
-        # 口径字符串与 backend.factory_physics.FLOW_BASIS_CURRENT 保持一致：
+        # 口径常量取自 backend.schemas.FLOW_BASIS_CURRENT（与诊断层共用同一处定义）：
         # V1.1.1 审核整改后统计语义变化（缓冲到缓冲出界、无样本分位数置空、报废件独立 CT、
         # BOM 独立子段零件单位），旧口径结果一律按 legacy 隔离。
-        flow_metrics_basis="v1.1.2_local_units_conservation",
+        flow_metrics_basis=FLOW_BASIS_CURRENT,
         lead_time_basis=lead_time_basis,
         system_avg_wip_units=round(avg_wip + in_process_avg_units, 2),
         in_process_avg_wip_units=round(in_process_avg_units, 2),

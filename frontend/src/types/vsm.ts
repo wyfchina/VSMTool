@@ -1120,6 +1120,9 @@ export interface ProcessVariability {
   sim_cv_a: number | null;
   sim_cv_e: number | null;
   sim_cv_d: number | null;
+  /** 按批次到达波动与平均批大小（V1.2 复审 P2-3；按批到货时按件 CV_a 会被批内零间隔放大）。历史结果可能缺失 */
+  sim_cv_a_batch?: number | null;
+  sim_batch_size_mean?: number | null;
 }
 
 /** V1.2 T2.2：利用率-排队时长敏感度点（整条曲线属同一工序） */

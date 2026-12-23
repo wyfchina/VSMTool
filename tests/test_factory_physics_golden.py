@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from backend.app import create_app
 from backend.factory_physics import (
@@ -35,6 +36,9 @@ from backend.schemas import (
     ProductOut,
     SimulationConfigIn,
     VsmGraph,
+    WipSweepRequest,
+    normalize_wip_sweep_points,
+    validate_wip_sweep_sim_config,
 )
 from backend.seed import build_multiproduct_branch_graph
 from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
@@ -1182,3 +1186,121 @@ def test_t32_apply_candidate_clones_with_boundary_suggestion(client: TestClient)
     )
     assert custom.status_code == 201, custom.text
     assert custom.json()["description"] == "自定义改善说明"
+
+
+# ---------- V1.3 T3.4 复审 N1：扫描入参共享纯校验 ----------
+
+
+def test_t34_shared_wip_sweep_validation(client: TestClient):
+    """REST / MCP / 引擎共用同一套纯校验：扫描点与仿真配置前置校验只在 backend.schemas 定义一次。"""
+    # 1) 共享函数本身：None 放行、合法重复点去重排序、非法输入一律 ValueError
+    assert normalize_wip_sweep_points(None) is None
+    assert normalize_wip_sweep_points([3, 1, 3]) == [1, 3]
+    for bad in ([], list(range(1, 32)), [0], [1_000_001], [1.9], [True]):
+        with pytest.raises(ValueError):
+            normalize_wip_sweep_points(bad)
+
+    # 2) Schema 走同一函数：非法点被拒，合法重复点同样去重排序
+    with pytest.raises(ValidationError):
+        WipSweepRequest(wip_points=[0])
+    assert WipSweepRequest(wip_points=[3, 1, 3]).wip_points == [1, 3]
+
+    # 3) 引擎与共享函数报同一条消息（不存在两套边界）
+    kwargs = {
+        "graph": _serial_line([360.0, 360.0]),
+        "customer_demand_per_day": 80.0,
+        "available_time_sec_per_day": AVAIL,
+        "config": _cfg(sim_days=3.0, warmup_days=1.0, replications=1),
+    }
+    with pytest.raises(ValueError) as shared_exc:
+        normalize_wip_sweep_points([1_000_001])
+    with pytest.raises(ValueError) as engine_exc:
+        run_wip_sweep_experiment(**kwargs, wip_points=[1_000_001])
+    assert str(engine_exc.value) == str(shared_exc.value)
+
+    # 4) 配置前置校验共用：引擎与 REST 报同一条消息
+    with pytest.raises(ValueError) as cfg_exc:
+        validate_wip_sweep_sim_config(_conwip_cfg(10.0))
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(**{**kwargs, "config": _conwip_cfg(10.0)}, wip_points=[5])
+
+    projects = client.get("/api/projects").json()
+    alt_id = projects[0]["alternatives"][0]["id"]
+    body: dict[str, Any] = {
+        "wip_points": [2],
+        "sim_config": {"sim_days": 6, "warmup_days": 1, "replications": 1},
+    }
+    rejected = client.post(
+        f"/api/alternatives/{alt_id}/wip-sweep/jobs",
+        json={
+            **body,
+            "sim_config": {**body["sim_config"], "wip_cap_mode": "conwip", "wip_cap_units": 5},
+        },
+    )
+    assert rejected.status_code == 400
+    assert str(cfg_exc.value) in rejected.json()["detail"]
+
+
+# ---------- V1.2 复审 P2-3：按批到货的到达波动 ----------
+
+
+def test_p23_batch_arrival_variability_reported_separately():
+    """按批到货时按件 CV_a 被批内零间隔放大；另给出按批次到达波动与平均批大小供对照。"""
+    sup = _supplier("sup", batch=8.0)
+    sup["data"]["deliveryFrequencyDays"] = 0.5
+    nodes = [
+        sup,
+        _buffer("b_raw", 0.0),
+        _process("p1", 600.0),
+        _buffer("b_fg", 0.0),
+        _customer("cust", 16.0),
+    ]
+    edges = [
+        _edge("e-sup-braw", "sup", "b_raw"),
+        _edge("e-braw-p1", "b_raw", "p1"),
+        _edge("e-p1-bfg", "p1", "b_fg"),
+        _edge("e-bfg-cust", "b_fg", "cust"),
+    ]
+    graph = VsmGraph.model_validate({"nodes": nodes, "edges": edges})
+    sim = run_discrete_simulation(graph, 16.0, AVAIL, _cfg(sim_days=20.0, warmup_days=2.0, replications=1))
+
+    row = next(r for r in sim.process_metrics if r.node_id == "p1")
+    # 每 0.5 天到货 8 件、间隔恒定：批间间隔无波动 → 按批次 CV_a 为 0；
+    # 按件间隔每批含 7 个零间隔，波动被明显放大
+    assert row.sim_cv_a_batch == 0.0
+    assert row.sim_cv_a is not None and row.sim_cv_a > 1.0
+    assert row.sim_batch_size_mean == pytest.approx(8.0, abs=0.01)
+
+    # 诊断层透传：排队估算仍按按件口径（cv_a_source=simulation），按批次值只作对照
+    d = compute_flow_diagnostics(graph, 16.0, AVAIL, simulation=sim)
+    var = next(v for v in d.process_variability if v.node_id == "p1")
+    assert var.cv_a_source == "simulation"
+    assert var.sim_cv_a == pytest.approx(row.sim_cv_a, abs=1e-6)
+    assert var.sim_cv_a_batch == 0.0
+    assert var.sim_batch_size_mean == pytest.approx(8.0, abs=0.01)
+
+
+# ---------- V1.2 复审 P2-4：极高 WIP 下的曲线横轴可读性 ----------
+
+
+def test_p24_curves_log_spaced_keep_knee_readable():
+    """曲线按对数等比采样：当前在制品远高于 W0 时，拐点附近仍有足够采样点（对数横轴可读）。"""
+    rb_per_day, t0_days = 80.0, 0.0625  # W0 = 5 件
+    curves = build_benchmark_curves(rb_per_day, t0_days, 500.0)  # w_max = max(20, 700, 10) = 700
+    wips = [p.wip for p in curves]
+
+    assert wips == sorted(set(wips))
+    assert wips[0] == pytest.approx(1.0)
+    assert wips[-1] == pytest.approx(700.0)
+    assert 40 <= len(curves) <= 60
+    # 强制插点：W0 与当前在制品；W0 处 Best 曲线正好折点
+    assert 5.0 in wips and 500.0 in wips
+    at_w0 = next(p for p in curves if p.wip == 5.0)
+    assert at_w0.th_best == pytest.approx(rb_per_day)
+    assert at_w0.ct_best_days == pytest.approx(t0_days)
+    # 拐点附近（≤ 2·W0）采样点足够：线性等距采样时该区间只有 1 个点
+    assert sum(1 for w in wips if w <= 10.0) >= 8
+    # 除两处强制插点外，相邻采样比值等于公比（对数等比）
+    ratio = 700.0 ** (1 / 47)
+    ratios = [wips[i + 1] / wips[i] for i in range(len(wips) - 1)]
+    assert sum(1 for r in ratios if abs(r - ratio) < 1e-3) >= 40

@@ -766,6 +766,15 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
                             : `${row.sim_cv_a === null ? '—' : row.sim_cv_a.toFixed(3)} / ${
                                 row.sim_cv_e === null ? '—' : row.sim_cv_e.toFixed(3)
                               } / ${row.sim_cv_d === null ? '—' : row.sim_cv_d.toFixed(3)}`}
+                          {row.sim_batch_size_mean != null && row.sim_batch_size_mean > 1 && (
+                            <div
+                              className="text-muted"
+                              title="同一时刻到达的件归为一批：批内不产生零间隔，按件 CV_a 会被放大；排队估算仍按按件口径"
+                            >
+                              按批到货：均批 {row.sim_batch_size_mean.toFixed(1)} 件 · 按批次 CV_a{' '}
+                              {row.sim_cv_a_batch == null ? '—' : row.sim_cv_a_batch.toFixed(3)}
+                            </div>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -777,6 +786,7 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
               排队估算采用多机台 VUT 稳态近似（CT_q ≈ ((CV_a² + CV_e²)/2) ·
               u^(√(2(m+1))−1)/(m(1−u)) · t_e），仅在利用率低于 99% 时给出；
               CV₀ 优先取现场秒表样本（至少 3 个正样本），其次节点手工指定，最后取仿真配置或默认 0.10。
+              按批到货时按件 CV_a 会被批内零间隔放大：表格同时给出按批次到达波动与平均批大小供对照，排队估算仍按按件口径。
             </p>
           </div>
 

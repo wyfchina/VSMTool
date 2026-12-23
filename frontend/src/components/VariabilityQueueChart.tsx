@@ -46,8 +46,12 @@ function measuredText(row: ProcessVariability): string {
   if (row.sim_cv_a === null && row.sim_cv_e === null && row.sim_cv_d === null) {
     return '仿真实测 CV：无（静态口径或样本不足 5 条）';
   }
-  const f = (v: number | null) => (v === null ? '—' : v.toFixed(3));
-  return `仿真实测 CV：CV_a ${f(row.sim_cv_a)} · CV_e ${f(row.sim_cv_e)} · CV_d ${f(row.sim_cv_d)}`;
+  const f = (v: number | null | undefined) => (v === null || v === undefined ? '—' : v.toFixed(3));
+  const batch =
+    row.sim_batch_size_mean != null && row.sim_batch_size_mean > 1
+      ? ` · 按批到货均批 ${row.sim_batch_size_mean.toFixed(1)} 件，按批次 CV_a ${f(row.sim_cv_a_batch)}`
+      : '';
+  return `仿真实测 CV：CV_a ${f(row.sim_cv_a)} · CV_e ${f(row.sim_cv_e)} · CV_d ${f(row.sim_cv_d)}${batch}`;
 }
 
 export function VariabilityQueueChart({ rows, sensitivity }: VariabilityQueueChartProps) {

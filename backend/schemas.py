@@ -530,6 +530,10 @@ class ProcessSimMetricOut(BaseModel):
     # sim_cv_e：单件在机有效耗时（上料开工到完工，含故障中断与换型）
     # sim_cv_d：完工离去时间间隔
     sim_cv_a: float | None = None
+    # V1.2 复审 P2-3：按批次到达波动（同一时刻到达的件归为一批，批内不产生零间隔）与平均批大小，
+    # 供按批到货时对照按件 sim_cv_a（后者会被批内零间隔放大）；排队估算仍使用按件 CV_a
+    sim_cv_a_batch: float | None = None
+    sim_batch_size_mean: float | None = None
     sim_cv_e: float | None = None
     sim_cv_d: float | None = None
 
@@ -582,6 +586,15 @@ class ProductSimMetricOut(BaseModel):
     # P2：最终交付率（按期 + 补交）/ 期末欠交；历史结果缺失时为 None
     final_delivery_rate_pct: float | None = None
     backorder_end_units: float | None = None
+
+
+# 流动统计口径标识：引擎输出（backend/sim_engine.py）与诊断层（backend/factory_physics.py）共用
+# 这一处定义，避免两处字面量漂移。只有「计量口径」本身变化时才递增 —— 统计窗口、离界计量点、
+# 无样本分位数置空、报废件独立 CT、BOM 独立子段零件单位（V1.1.1 审核整改即属此类）；
+# 诊断层据此判定历史结果是否当前口径，不相等即按 legacy 隔离（不参与守恒与利特尔检验）。
+# 与 backend/sim_cache.py 的 SIM_ENGINE_VERSION 是两个独立概念，编号不要求同步：
+# 引擎调度 / 在线统计等实现语义变化只递增 SIM_ENGINE_VERSION（让旧缓存失效），本标识保持不变。
+FLOW_BASIS_CURRENT = "v1.1.2_local_units_conservation"
 
 
 class SimulationResultOut(BaseModel):
@@ -739,6 +752,37 @@ class SimJobOut(BaseModel):
 
 # ---------- V1.3 T3.2：WIP 控投（CONWIP）扫描实验 ----------
 
+# 扫描点硬边界：REST / MCP / 引擎共用的唯一口径（T3.4 复审 N1：提取共享纯校验函数）
+WIP_SWEEP_MAX_POINTS = 30
+WIP_SWEEP_MAX_UNITS = 1_000_000
+
+
+def normalize_wip_sweep_points(points: list[int] | None) -> list[int] | None:
+    """WIP 扫描点的唯一校验口径（REST / MCP / 引擎共用）：不截断、不强制转换。
+
+    - ``None`` 表示不传扫描点，由引擎按 W_0 倍数自动生成；
+    - 空数组 / 超过 ``WIP_SWEEP_MAX_POINTS`` 个 / 非整数 / 越界一律抛 ``ValueError``；
+    - 通过校验后去重并升序返回。
+    """
+    if points is None:
+        return None
+    if not points:
+        raise ValueError("wip_points 不能为空数组；需要自动生成扫描点时请不要传该字段")
+    if len(points) > WIP_SWEEP_MAX_POINTS:
+        raise ValueError(f"wip_points 最多支持 {WIP_SWEEP_MAX_POINTS} 个扫描点")
+    for point in points:
+        if type(point) is not int or point < 1 or point > WIP_SWEEP_MAX_UNITS:
+            raise ValueError(f"wip_points 的每个扫描点必须是 1 ~ {WIP_SWEEP_MAX_UNITS} 之间的整数")
+    return sorted(set(points))
+
+
+def validate_wip_sweep_sim_config(config: SimulationConfigIn) -> None:
+    """扫描实验对仿真配置的唯一前置校验（REST / MCP / 引擎共用）。"""
+    if config.wip_cap_mode == "conwip":
+        raise ValueError("WIP 扫描会按每个扫描点设置上限，sim_config 请保持 wip_cap_mode='none'")
+    if config.warmup_days >= config.sim_days:
+        raise ValueError("预热天数必须小于总仿真天数")
+
 
 class WipSweepRequest(BaseModel):
     """WIP 扫描实验请求：按一组 WIP 上限逐点运行多复制 DES 并给出达标推荐区间。"""
@@ -775,16 +819,7 @@ class WipSweepRequest(BaseModel):
     @field_validator("wip_points")
     @classmethod
     def _validate_wip_points(cls, value: list[int] | None) -> list[int] | None:
-        if value is None:
-            return None
-        if not value:
-            raise ValueError("wip_points 不能为空数组；需要自动生成扫描点时请不要传该字段")
-        if len(value) > 30:
-            raise ValueError("wip_points 最多支持 30 个扫描点")
-        for point in value:
-            if point < 1 or point > 1_000_000:
-                raise ValueError("wip_points 的每个扫描点必须是 1 ~ 1000000 之间的整数")
-        return value
+        return normalize_wip_sweep_points(value)
 
 
 class WipSweepPointOut(BaseModel):
@@ -1341,6 +1376,9 @@ class ProcessVariabilityOut(BaseModel):
     queue_share_pct: float = 0.0
     # DES 实测值（存在带 V1.2 统计的仿真结果时才有；样本不足为 None）
     sim_cv_a: float | None = None
+    # 按批次到达波动与平均批大小（V1.2 复审 P2-3；按批到货时按件 CV_a 会被批内零间隔放大）
+    sim_cv_a_batch: float | None = None
+    sim_batch_size_mean: float | None = None
     sim_cv_e: float | None = None
     sim_cv_d: float | None = None
 

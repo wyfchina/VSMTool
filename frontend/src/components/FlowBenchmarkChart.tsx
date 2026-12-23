@@ -28,6 +28,7 @@ interface FlowBenchmarkChartProps {
 }
 
 type CurveMode = 'th' | 'ct';
+type XScale = 'linear' | 'log';
 
 /** 流动时间按量级选择显示单位：秒 → 分钟 → 小时 → 天（1 天 = 每日有效工作时间） */
 export function pickTimeUnit(maxDays: number, availSec: number): { unitSec: number; name: string } {
@@ -50,7 +51,11 @@ export function FlowBenchmarkChart({
   const chartRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
   const [mode, setMode] = useState<CurveMode>('th');
+  const [xScale, setXScale] = useState<XScale>('linear');
   const hasCurves = curves.length > 0;
+  // 当前在制品远高于 W₀ 时，线性横轴把拐点压在最左侧
+  const maxCurveWip = hasCurves ? Math.max(...curves.map((p) => p.wip)) : 0;
+  const kneeCompressed = w0 !== null && Number.isFinite(w0) && w0 > 0 && maxCurveWip / w0 >= 8;
 
   useEffect(() => {
     if (!chartRef.current) return;
@@ -180,11 +185,11 @@ export function FlowBenchmarkChart({
       legend: { top: 4, left: 0, right: 0, type: 'scroll' },
       grid: { left: 60, right: 24, top: 56, bottom: 44 },
       xAxis: {
-        type: 'value',
+        type: xScale === 'log' ? 'log' : 'value',
         name: '在制品 WIP（件）',
         nameLocation: 'middle',
         nameGap: 26,
-        min: 0,
+        min: xScale === 'log' ? 1 : 0,
       },
       yAxis: { type: 'value', name: yName, nameGap: 14, min: 0 },
       series,
@@ -202,7 +207,7 @@ export function FlowBenchmarkChart({
       window.removeEventListener('resize', handleResize);
       observer?.disconnect();
     };
-  }, [curves, mode, staticPoint, simPoint, demandPerDay, w0, availSec, unit, hasCurves]);
+  }, [curves, mode, xScale, staticPoint, simPoint, demandPerDay, w0, availSec, unit, hasCurves]);
 
   useEffect(() => {
     return () => {
@@ -236,8 +241,24 @@ export function FlowBenchmarkChart({
         >
           流动时间 – 在制品
         </button>
+        <button
+          type="button"
+          className={`tab-btn ${xScale === 'linear' ? 'is-active' : ''}`}
+          onClick={() => setXScale('linear')}
+        >
+          线性横轴
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${xScale === 'log' ? 'is-active' : ''}`}
+          onClick={() => setXScale('log')}
+        >
+          对数横轴
+        </button>
         <span className="muted-note" style={{ maxWidth: 'none', margin: 0 }}>
           三条曲线由瓶颈有效产能上限 r_b 与原始流程时间 T₀ 推导；虚线为 W₀ 与客户需求。
+          {kneeCompressed && xScale === 'linear' && '当前在制品远高于 W₀，拐点被压缩在左侧；可切换对数横轴查看拐点附近。'}
+          {xScale === 'log' && '对数横轴从 1 件起，低于 1 件的点不显示。'}
         </span>
       </div>
       <div ref={chartRef} className="chart-box" style={{ height: 320 }} />

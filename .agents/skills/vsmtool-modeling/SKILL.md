@@ -34,11 +34,11 @@ description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、�
    - **无快照且未核验时禁止跨版本混算**：`static_basis == "current_unverified"`（无输入快照且指纹失配 / 无法核验）时，响应**不使用**该次仿真的运行点，全部指标按当前画布静态估算；此时不得引用跨版本的 TH/r_b、WIP/W₀、基准优劣评级或依赖两套输入的诊断。`run_discrete_simulation`（`save_run=True`）现已同时保存输入快照与指纹，历史记录可被核验。
    - 统计窗口：诊断指标按半开窗口［预热结束，仿真结束）计数，仿真结果里的历史字段仍按旧窗口统计；同一次仿真出现小幅差异属正常，汇报时按 `metric_definitions` 与窗口口径说明，不得把两个口径混为一谈。
    - `applicability.level` 为 `restricted` 时不得引用基准对照（此时 `benchmark_at_current_wip` 为空），应按 `suggested_subrange` 改用串联子段，或如实说明该拓扑不适合单品种串联基准；为 `reference` 时必须注明「仅作参考」。
-   - **三基准曲线（V1.2）**：`include_curves=True` 时 `curves` 为 40–60 个采样点（含 `W0` 与当前在制品插点），字段为 `wip` / `th_best` / `th_pwc` / `th_worst` 与对应 `ct_*_days`；`applicability.level == "restricted"` 且未指定子区间时 `curves` 为空数组，不得据此判断曲线缺失是缺陷。
+   - **三基准曲线（V1.2）**：`include_curves=True` 时 `curves` 为 40–60 个采样点（含 `W0` 与当前在制品插点；按对数等比采样，拐点附近更密），字段为 `wip` / `th_best` / `th_pwc` / `th_worst` 与对应 `ct_*_days`；`applicability.level == "restricted"` 且未指定子区间时 `curves` 为空数组，不得据此判断曲线缺失是缺陷。
    - **波动性与排队估算（V1.2）**：`process_variability` 每道工序给出 `cv0`（`cv0_source`：`stopwatch_samples` / `node_config` / `global_default`）、`cv_e` 与 `cv_e_breakdown`（`cv0_sq` / `breakdown_sq` / `changeover_sq`）、`cv_a`（`cv_a_source`：`simulation` / `static_linking` / `static_first_process`）、`utilization_pct`、`estimated_queue_sec`、`queue_share_pct`、`queue_unstable` 与实测 `sim_cv_a` / `sim_cv_e` / `sim_cv_d`。读法：
      - `queue_unstable == true`（利用率 ≥99%）时 `estimated_queue_sec` 为 `null`，只能表述为「排队发散」，不得给出排队时长数值。
      - 排队估算用多机台 Sakasegawa / Kingman VUT 稳态近似，属稳态近似而非仿真实测；汇报时必须说明口径，不得当作仿真结果。
-     - `cv_a_source == "simulation"` 才是仿真实测；`static_linking` / `static_first_process` 为静态推算，供应商按批到货时首工序实测 `CV_a` 会因大量零间隔偏大（本版未做批量折算），汇报时需提示。
+     - `cv_a_source == "simulation"` 才是仿真实测；`static_linking` / `static_first_process` 为静态推算，供应商按批到货时首工序实测 `CV_a` 会因大量零间隔偏大；此时 `sim_cv_a_batch`（按批次到达波动，同一时刻到达的件归为一批）与 `sim_batch_size_mean`（平均批大小）可作对照，但排队估算仍按按件口径、未做批量折算，汇报时需提示。
      - 实测 CV 样本不足（<5）或均值为 0 时为 `null`，不得编造；首工序若统计窗口内没有预热后的到货事件，实测 `CV_a` 为空并回退「首工序默认」。
      - `utilization_sensitivity` 是主放大工序（排队估算最重 → 瓶颈 → 利用率最高）的利用率–排队时长曲线，用于说明排队随利用率非线性陡增，不得当作多工序对比。
    - **V1.2 新增诊断码**：`variability_queue_amplification`（利用率 ≥85% 且（`cv_e >= 0.5` 或 排队 ≥2 倍有效加工）；利用率 ≥95% 或 排队 ≥4 倍为 high）与 `lead_time_tail_risk`（实测口径下 `p95 / avg >= 1.8`）。两者都依赖波动性口径，汇报时与 `process_variability` 一起说明。
