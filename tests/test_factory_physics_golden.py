@@ -713,3 +713,231 @@ def test_t22_legacy_sim_has_no_measured_variability():
         assert row.sim_cv_a is None and row.sim_cv_e is None and row.sim_cv_d is None
         assert row.cv_a_source != "simulation"
     assert all(f.code != "lead_time_tail_risk" for f in d.findings)
+
+
+# ---------- V1.3 T3.1：CONWIP 通行卡门控 ----------
+
+
+def _conwip_cfg(cap: float | None = None, ct_cv: float = 0.0, **kw) -> SimulationConfigIn:
+    """在确定性配置上打开 CONWIP 门控（cap=None 表示保持默认关闭）。"""
+    cfg = _cfg(**kw)
+    cfg.ct_cv = ct_cv
+    if cap is not None:
+        cfg.wip_cap_mode = "conwip"
+        cfg.wip_cap_units = cap
+    return cfg
+
+
+def test_t31_conwip_off_by_default_and_huge_cap_matches_unlimited():
+    """默认不开启；上限足够大时与无上限仿真逐位一致（不插入任何额外事件）。"""
+    graph = _serial_line([360.0] * 5)
+    base = run_discrete_simulation(graph, 100.0, AVAIL, _conwip_cfg(None, ct_cv=0.2))
+    big = run_discrete_simulation(graph, 100.0, AVAIL, _conwip_cfg(100000.0, ct_cv=0.2))
+
+    assert base.wip_cap_mode == "none" and base.wip_cap_units is None
+    assert base.conwip_active_max_units is None and base.conwip_blocked_starts is None
+    assert big.wip_cap_mode == "conwip" and big.wip_cap_units == 100000.0
+    assert big.conwip_active_max_units is not None and big.conwip_blocked_starts == 0.0
+
+    assert big.avg_daily_throughput == base.avg_daily_throughput
+    assert big.avg_lead_time_days == base.avg_lead_time_days
+    assert big.avg_wip_units == base.avg_wip_units
+    assert big.service_level_pct == base.service_level_pct
+    assert [p.completed_units for p in big.process_metrics] == [p.completed_units for p in base.process_metrics]
+
+
+def test_t31_conwip_invariant_and_monotonic_th_ct():
+    """通行卡不变量（active ≤ 上限）；W0 与 2×W0 呈吞吐、流动时间单调递增。"""
+    graph = _serial_line([360.0] * 5)
+    demand = 100.0  # 过量投料：不限上限时边界内在制品会持续堆积
+    w0 = compute_flow_diagnostics(graph, demand, AVAIL).core.w0_units
+
+    rows: list[tuple[float, float]] = []
+    for cap in (w0, 2 * w0, 3 * w0):
+        r = run_discrete_simulation(graph, demand, AVAIL, _conwip_cfg(cap, ct_cv=0.2))
+        mfg = r.flow_boundaries["manufacturing"]
+        assert r.conwip_active_max_units is not None
+        assert r.conwip_active_max_units <= cap + 1e-6
+        assert r.conwip_blocked_starts is not None and r.conwip_blocked_starts > 0
+        rows.append((mfg.throughput_per_day, mfg.avg_ct_days or 0.0))
+
+    for i in range(1, len(rows)):
+        assert rows[i][0] >= rows[i - 1][0] - 1e-9
+        assert rows[i][1] >= rows[i - 1][1] - 1e-9
+    assert rows[1][0] > rows[0][0]
+    assert rows[1][1] > rows[0][1]
+
+
+def test_t31_initial_wip_over_cap_is_trimmed():
+    """t=0 初始边界在制品超限时裁剪到上限，裁剪过程不计入峰值。"""
+    graph = _serial_line([360.0] * 5, buffer_qty=40.0)
+    r = run_discrete_simulation(graph, 80.0, AVAIL, _conwip_cfg(10.0, ct_cv=0.2))
+
+    assert r.conwip_trimmed_units is not None and r.conwip_trimmed_units > 0
+    assert r.conwip_active_max_units is not None and r.conwip_active_max_units <= 10.0 + 1e-6
+    assert r.flow_boundaries["manufacturing"].wip_window_start <= 10.0 + 1e-6
+
+
+# ---------- V1.3 T3.1 复审整改：配置校验、释放路径与多输入门控 ----------
+
+
+def test_t31_conwip_requires_cap_units():
+    """启用 CONWIP 必须给出正数上限：缺少上限时模型校验直接报错（禁止静默退化为关闭）。"""
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        SimulationConfigIn(wip_cap_mode="conwip")
+    with pytest.raises(ValidationError):
+        SimulationConfigIn(wip_cap_mode="conwip", wip_cap_units=0.0)
+    with pytest.raises(ValidationError):
+        SimulationConfigIn(wip_cap_mode="conwip", wip_cap_units=-5.0)
+    assert SimulationConfigIn(wip_cap_mode="conwip", wip_cap_units=10.0).wip_cap_units == 10.0
+    # 关闭态不要求上限；携带上限也不报错，由引擎按关闭处理
+    assert SimulationConfigIn().wip_cap_mode == "none"
+    assert SimulationConfigIn(wip_cap_mode="none", wip_cap_units=10.0).wip_cap_units == 10.0
+
+
+def test_t31_engine_rejects_conwip_without_cap():
+    """绕过模型校验的构造路径（model_construct）也必须在引擎层报错，不得静默关闭门控。"""
+    graph = _serial_line([360.0, 360.0])
+    bad = SimulationConfigIn.model_construct(wip_cap_mode="conwip", wip_cap_units=None)
+    with pytest.raises(ValueError):
+        run_discrete_simulation(graph, 80.0, AVAIL, bad)
+
+
+def test_t31_conwip_without_cap_is_rejected_by_api(client: TestClient):
+    """接口层：conwip 缺少上限时明确报错（422），不得静默按关闭处理。"""
+    projects = client.get("/api/projects").json()
+    alt_id = projects[0]["alternatives"][0]["id"]
+    body = {"sim_days": 6, "warmup_days": 1, "replications": 2, "base_seed": 42, "wip_cap_mode": "conwip"}
+    r = client.post(f"/api/alternatives/{alt_id}/simulate", json=body)
+    assert r.status_code == 422, r.text
+    assert "wip_cap_units" in r.text
+
+    ok = client.post(f"/api/alternatives/{alt_id}/simulate", json={**body, "wip_cap_units": 50.0})
+    assert ok.status_code == 201, ok.text
+
+
+def _scrap_line() -> VsmGraph:
+    """两工序串联线，首工序 50% 报废（报废件直接离开制造边界）。"""
+    graph = _serial_line([360.0, 360.0])
+    p1 = next(n for n in graph.nodes if n.id == "p1")
+    p1.data["scrapRatePct"] = 50.0
+    return graph
+
+
+def test_t31_scrap_release_wakes_blocked_entries():
+    """报废释放通行卡：上限=1 且首工序高报废率时，被拦下的入口必须能被唤醒继续投料。"""
+    graph = _scrap_line()
+    tight = run_discrete_simulation(graph, 80.0, AVAIL, _conwip_cfg(1.0, ct_cv=0.2))
+    loose = run_discrete_simulation(graph, 80.0, AVAIL, _conwip_cfg(100000.0, ct_cv=0.2))
+    mfg = tight.flow_boundaries["manufacturing"]
+
+    assert tight.conwip_blocked_starts is not None and tight.conwip_blocked_starts > 0
+    assert tight.conwip_active_max_units is not None and tight.conwip_active_max_units <= 1.0 + 1e-6
+    assert mfg.scrap_out_count > 0 and mfg.exits_count > 0
+    # 被拦下的入口在报废释放后继续投料：进入量与无上限场景同量级（未停摆）
+    assert mfg.entries_count >= 0.3 * loose.flow_boundaries["manufacturing"].entries_count
+    assert tight.daily_series[-1].output_units > 0
+
+
+def _combined_release_graph(with_bypass: bool = True) -> VsmGraph:
+    """组合案例：报废 + 装配合流消耗 + 边界外转移三条释放路径同时存在。
+
+    sup1 → p1（30% 报废）→ b1 ┐
+    sup2 → p2 → b2（BOM 2）  ┴→ pA（装配）→ b3 → pB（瓶颈）→ 客户
+                                    └→ b_fg（成品缓冲，位于制造边界之外）
+
+    说明：p1 节拍放大到 480s，让两条支路产出与装配消耗大致匹配（避免单支路独占通行卡）；
+    b_fg 初始 400 件保证统计期内持续被客户取件，从而不断触发 b3 → b_fg 的边界外转移。
+    """
+    nodes = [
+        _supplier("sup1", y=0.0),
+        _supplier("sup2", y=300.0),
+        _process("p1", 480.0, y=0.0),
+        _process("p2", 360.0, y=300.0),
+        _buffer("b1", 0.0, y=0.0),
+        _buffer("b2", 0.0, y=300.0),
+        _process("pA", 360.0, y=150.0, ntype="assembly_process"),
+        _buffer("b3", 0.0, y=150.0),
+        _process("pB", 900.0, y=150.0),
+        _buffer("b_fg", 400.0, y=450.0),
+        _customer("cust"),
+    ]
+    edges = [
+        _edge("e-sup1-p1", "sup1", "p1"),
+        _edge("e-sup2-p2", "sup2", "p2"),
+        _edge("e-p1-b1", "p1", "b1"),
+        _edge("e-p2-b2", "p2", "b2"),
+        _edge("e-b1-pA", "b1", "pA", bom=1.0),
+        _edge("e-b2-pA", "b2", "pA", bom=2.0),
+        _edge("e-pA-b3", "pA", "b3"),
+        _edge("e-b3-pB", "b3", "pB"),
+        _edge("e-pB-cust", "pB", "cust"),
+    ]
+    if with_bypass:
+        edges.append(_edge("e-b3-bfg", "b3", "b_fg"))
+    graph = VsmGraph.model_validate({"nodes": nodes, "edges": edges})
+    p1 = next(n for n in graph.nodes if n.id == "p1")
+    p1.data["scrapRatePct"] = 30.0
+    return graph
+
+
+def test_t31_combined_release_paths_keep_blocked_entries_flowing():
+    """组合案例：三条释放路径同时存在时，被拦入口持续被唤醒并保持产出。"""
+    graph = _combined_release_graph(with_bypass=True)
+    plain_graph = _combined_release_graph(with_bypass=False)
+    tight = run_discrete_simulation(graph, 40.0, AVAIL, _conwip_cfg(12.0, ct_cv=0.2))
+    loose = run_discrete_simulation(graph, 40.0, AVAIL, _conwip_cfg(100000.0, ct_cv=0.2))
+    plain_tight = run_discrete_simulation(plain_graph, 40.0, AVAIL, _conwip_cfg(12.0, ct_cv=0.2))
+    plain_loose = run_discrete_simulation(plain_graph, 40.0, AVAIL, _conwip_cfg(100000.0, ct_cv=0.2))
+    mfg = tight.flow_boundaries["manufacturing"]
+
+    def _completed(res, node_id: str) -> float:
+        return next(pm for pm in res.process_metrics if pm.node_id == node_id).completed_units
+
+    # 门控确实生效
+    assert tight.conwip_blocked_starts is not None and tight.conwip_blocked_starts > 0
+    assert tight.conwip_active_max_units is not None and tight.conwip_active_max_units <= 12.0 + 1e-6
+    # 报废出界与装配消耗两条释放路径被实际触发
+    assert mfg.scrap_out_count > 0
+    assert _completed(tight, "pA") > 0
+    # 边界外转移释放路径被触发：工件经 b3 → b_fg 离开制造边界，末工序完工量低于无旁路对照
+    assert _completed(loose, "pB") < _completed(plain_loose, "pB")
+    # 释放后被拦入口继续投料（未停摆）：有旁路释放时入口投料明显高于无旁路
+    assert mfg.entries_count > plain_tight.flow_boundaries["manufacturing"].entries_count
+    assert sum(1 for d in tight.daily_series if d.output_units > 0) >= len(tight.daily_series) // 2
+
+
+def _mixed_source_graph(with_empty_raw: bool) -> VsmGraph:
+    """p2 同时连接边界内缓冲 b_int 与（可选）空的原料入口缓冲 b_raw。"""
+    nodes: list[dict] = [
+        _supplier("sup"),
+        _process("p1", 360.0, y=0.0),
+        _buffer("b_int", 0.0, y=0.0),
+        _process("p2", 360.0, y=0.0),
+        _customer("cust"),
+    ]
+    edges: list[dict] = [
+        _edge("e-sup-p1", "sup", "p1"),
+        _edge("e-p1-bint", "p1", "b_int"),
+        _edge("e-bint-p2", "b_int", "p2"),
+        _edge("e-p2-cust", "p2", "cust"),
+    ]
+    if with_empty_raw:
+        nodes.append(_buffer("b_raw", 0.0, y=300.0))
+        edges.append(_edge("e-braw-p2", "b_raw", "p2"))
+    return VsmGraph.model_validate({"nodes": nodes, "edges": edges})
+
+
+def test_t31_multi_input_gate_uses_actual_source():
+    """多输入工序只按本次实际取料来源判断：接上空的原料入口缓冲不得让工序被误拦。"""
+    base = run_discrete_simulation(_mixed_source_graph(False), 80.0, AVAIL, _conwip_cfg(2.0, ct_cv=0.2))
+    mixed = run_discrete_simulation(_mixed_source_graph(True), 80.0, AVAIL, _conwip_cfg(2.0, ct_cv=0.2))
+
+    assert base.conwip_blocked_starts is not None and base.conwip_blocked_starts > 0
+    # p2 实际从边界内缓冲取料：拦截次数与吞吐必须与「不接入口缓冲」的基线一致
+    assert mixed.conwip_blocked_starts == base.conwip_blocked_starts
+    assert mixed.avg_daily_throughput == base.avg_daily_throughput
+    assert mixed.avg_lead_time_days == base.avg_lead_time_days
+    assert mixed.avg_wip_units == base.avg_wip_units

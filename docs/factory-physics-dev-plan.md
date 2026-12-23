@@ -704,11 +704,30 @@ class FlowBoundarySimStatsOut(BaseModel):
   - 实现 `wip_cap_mode == "conwip"` 下的通行卡计数、入口放行拦截、出口完工/报废释放并唤醒入口、以及 $t=0$ 初始边界在制品超限裁剪逻辑。
   - `SIM_ENGINE_VERSION` 递增为 `"v1.3-conwip-control"`（仅在开启 CONWIP 时改变调度，默认 `"none"` 下与 V1.2 逐位一致）。
   - 单测严格断言：任意采样点 `conwip_active <= wip_cap_units`；`wip_cap_units = 10000` 时收敛至无上限仿真结果；`wip_cap_units = W_0` 与 `2 * W_0` 呈单调递增 TH、单调递增 CT 规律。
+  - **实际实现（2026-12-23）**：
+    - 通行卡口径：覆盖**制造边界内在制品**（与流动诊断 / $W_0$ 同口径，按边界计量单位折算，排除外协件）；只在**跨越边界进入**时门控（工序从原料入口缓冲取料开工、缓冲→缓冲由边界外进入边界内缓冲），边界内转移不门控。
+    - 释放语义：完工出界、报废出界、装配合流消耗件、以及工件落在边界外时安排一次 `CONWIP_WAKE` 事件；**仅当确有被拦下的入口**（`conwip_blocked_procs` / `conwip_blocked_bufs` 非空）才调度，因此上限足够大时不插入任何额外事件。
+    - $t=0$ 超限裁剪：按缓冲索引逆序直接出队并调用 `_on_popped(0.0, warmup_sec)`，不计入任何统计；裁剪过程中的测量不计入 `conwip_active_max_units` 峰值（否则会违反「任意采样点 active ≤ 上限」不变量）。
+    - 新增输出字段：`SimulationResultOut.wip_cap_mode` / `wip_cap_units` / `conwip_active_max_units` / `conwip_blocked_starts` / `conwip_trimmed_units`（未开启 CONWIP 时均为 `None`）。
+    - 关闭态零开销：门控与释放点全部以 `conwip_enabled` 短路，默认 `none` 下不产生额外函数调用；与 V1.2 交错 A/B 实测无差异（同一负载 min 2.084s vs 2.083s，结果逐位一致 TH=369.5、CT=8.626）。
+    - 测试：`tests/test_factory_physics_golden.py` 新增 `test_t31_*` 三项（默认关闭 + 巨幅上限逐位一致、不变量与 $W_0 / 2W_0 / 3W_0$ 单调性、$t=0$ 裁剪）；`tests/test_p2_backorder.py` 引擎版本断言同步为 `v1.3-conwip-control`。
+    - 已知限制（已写入用户手册 7.5.1）：装配合流门控偏保守（按 `1 / proc_unit_factor` 计增量），可能略微降低利用率；上限过小叠加装配合流时可能出现支路独占通行卡导致的装配饥饿 / 停滞（见下方复审整改）。
+  - **独立复审整改（2026-12-23；复审结论「有条件通过：先补配置校验后提交，可继续 T3.2」）**：
+    - **配置校验（唯一阻塞项）**：`SimulationConfigIn` 新增 `@model_validator(mode="after")`，`wip_cap_mode == "conwip"` 且 `wip_cap_units` 缺失 / 非正数时直接校验失败（接口返回 422，响应含 `wip_cap_units`）；引擎层再加一次兜底 `ValueError`（覆盖 `model_construct` 等绕过路径），**不再静默退化为关闭**。关闭态不要求上限，携带上限也不报错。
+    - **释放路径回归测试**（`tests/test_factory_physics_golden.py` 新增 6 项，`test_t31_*` 共 9 项全绿）：
+      - `test_t31_conwip_requires_cap_units` / `test_t31_engine_rejects_conwip_without_cap` / `test_t31_conwip_without_cap_is_rejected_by_api`：模型层、引擎层、接口层三重校验。
+      - `test_t31_scrap_release_wakes_blocked_entries`：报废释放后被拦入口继续投料。
+      - `test_t31_combined_release_paths_keep_blocked_entries_flowing`：报废 + 装配消耗 + 边界外转移三条释放路径同时存在；用「无旁路对照」证明边界外转移确实发生（有旁路时末工序完工量更低、紧上限下入口投料更高），并断言统计期内多数天数仍有产出（未停摆）。
+      - `test_t31_multi_input_gate_uses_actual_source`：多输入工序按实际取料来源判断（接上空的原料入口缓冲不得改变拦截次数与 TH / CT / WIP）。
+    - **多输入门控改为方案二**：新增 `_conwip_needs_card(p, preferred_buf_idx, asm_prod)` —— 普通工序按与 `try_start_machine` 相同的 `search_order` 取第一个可开工缓冲，只有它在 `raw_entry_buf_set` 内才需通行卡；装配合流仍按「任一支路在边界外即需卡」的保守口径。门控条件由 `any(ib in raw_entry_buf_set ...)` 改为该函数。
+    - **新发现并已写入文档的限制**：上限过小叠加装配合流时，若某支路在制品占满全部通行卡，另一支路无法进料 → 装配无法开工 → 无释放 → 统计期内进入量与产出掉到 0（实测：支路产出与消耗不平衡的装配模型上限取 6 / 20 时出现；把支路调平衡后上限 12 可正常流动）。**T3.2 扫描需把此类点标记为「停滞点」**，不得计入推荐区间或当作有效产能。
+    - **文档同步**：用户手册新增 7.5「WIP 控投（CONWIP）门控（V1.3）」与 7.5.1「WIP 控投实验已知限制」（装配合流保守口径、低上限停滞、边界外转移释放依赖转发时机、多输入替代路径口径）。
 
 #### `T3.2` 异步 WIP 扫描实验引擎与 API
 - **改动文件**：`backend/factory_physics.py`, `backend/schemas.py`, `backend/routes.py`
 - **实现要点**：
   - 实现 `run_wip_sweep_experiment(...)`：对每个 `wip_cap` 点运行多复制 DES，计算均值与 95% 置信区间（内置 $t$ 分布临界值表，零新增依赖），追踪每档的瓶颈节点变化（识别瓶颈转移），给出满足目标交付率的推荐 `[wip_cap_low, wip_cap_high]` 区间。
+  - **停滞点标记（T3.1 复审整改新增要求）**：装配网络在极小上限下可能因支路独占通行卡而停滞（统计期内进入量与产出为 0），扫描需显式标记此类点（`stalled`），不计入推荐区间、不当作有效产能；配置层已保证 `conwip` 必须给出正数上限，扫描不会出现「静默使用无上限仿真」。
   - 在 `backend/routes.py` 新增 `_WIP_SWEEP_JOBS` 异步接口（启动、轮询、取消）以及 `POST /api/alternatives/{alt_id}/wip-sweep/apply-candidate`（一键克隆未来状态方案，将推荐 WIP 上限与改善说明写入方案描述与对应看板/缓冲建议属性）。
 
 #### `T3.3` 前端「WIP 控投实验」同图对比与一键建方案

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 NodeType = Literal[
     "supplier",
@@ -429,6 +429,23 @@ class SimulationConfigIn(BaseModel):
     # P2 欠交生命周期：缺货需求入队、成品到货优先补交；关闭即回到「缺货即丢单」模型
     enable_backorder: bool = True
     shift_calendar_id: str | None = None
+    # V1.3 T3.1：CONWIP 受控投料。默认 "none"（与 V1.2 逐位一致）；
+    # "conwip" 时对「制造边界」入口放行做通行卡门控，wip_cap_units 为边界内在制品上限（边界计量单位）。
+    wip_cap_mode: Literal["none", "conwip"] = "none"
+    wip_cap_units: float | None = Field(default=None, gt=0.0, le=1_000_000.0)
+
+    @model_validator(mode="after")
+    def _require_cap_units_for_conwip(self) -> "SimulationConfigIn":
+        """V1.3 T3.1 复审整改：启用 CONWIP 必须给出正数上限，禁止静默退化为关闭。
+
+        关闭态（"none"）不要求上限；携带上限也不报错，由引擎按关闭处理。
+        """
+        if self.wip_cap_mode == "conwip" and self.wip_cap_units is None:
+            raise ValueError(
+                "启用 CONWIP 受控投料（wip_cap_mode='conwip'）时必须提供 wip_cap_units"
+                "（制造边界内在制品上限，正数）"
+            )
+        return self
 
 
 # ---------- 工厂物理学（Factory Physics）V1.1：统一计量边界 ----------
@@ -624,6 +641,15 @@ class SimulationResultOut(BaseModel):
     in_process_avg_wip_units: float | None = None
     # V1.1：各测量边界同口径统计
     flow_boundaries: dict[str, FlowBoundarySimStatsOut] = Field(default_factory=dict)
+    # V1.3 T3.1：CONWIP 受控投料回执（未开启时 mode 为 "none"，其余为 None）
+    wip_cap_mode: str = "none"
+    wip_cap_units: float | None = None
+    # 边界内在制品（通行卡占用）历史峰值；应始终 ≤ wip_cap_units
+    conwip_active_max_units: float | None = None
+    # 入口放行被通行卡拦截的次数（各复制均值）
+    conwip_blocked_starts: float | None = None
+    # t=0 初始边界在制品超限被裁剪的件数（各复制均值）
+    conwip_trimmed_units: float | None = None
 
 
 class SimCompareRequest(BaseModel):

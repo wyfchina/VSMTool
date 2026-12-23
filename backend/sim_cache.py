@@ -19,9 +19,9 @@ from backend.schemas import ProductOut, SimulationConfigIn, VsmGraph
 # 仿真语义版本：引擎口径发生变更（如 P0-1/P0-2 修复、P1-4 交付达成率口径修正、P2 欠交生命周期、
 # 装配合流改为按品种齐料、V1.1.1 半开统计窗口与流量守恒口径、V1.1.1 审核整改的缓冲到缓冲出界计量 /
 # 分位数置空 / 报废件独立 CT / BOM 独立子段零件单位、V1.2 T2.0 缓冲到缓冲转移后触发下游工序投料、
-# V1.2 T2.2 工序到达 / 在机有效耗时 / 离去间隔在线变异系数）
+# V1.2 T2.2 工序到达 / 在机有效耗时 / 离去间隔在线变异系数、V1.3 T3.1 CONWIP 通行卡门控）
 # 时递增，使旧缓存自动失效。
-SIM_ENGINE_VERSION = "v1.2-flow-variability-cv"
+SIM_ENGINE_VERSION = "v1.3-conwip-control"
 
 
 def build_sim_fingerprint(

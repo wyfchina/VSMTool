@@ -1272,6 +1272,18 @@ class _FlowRepStats:
     boundaries: dict[str, _FlowBoundaryRepStats]
 
 
+@dataclass
+class _ConwipRepStats:
+    """单次复制的 CONWIP 通行卡统计（V1.3 T3.1）。"""
+
+    # 制造边界内在制品（通行卡占用）历史峰值
+    active_max: float = 0.0
+    # 入口放行被通行卡拦截的次数
+    blocked_starts: int = 0
+    # t=0 初始边界在制品超限被裁剪的件数
+    trimmed_units: int = 0
+
+
 def _compute_bom_unit_factors(
     processes: list[_ProcessSim], buffers: list[_BufferSim]
 ) -> tuple[list[float], list[float]]:
@@ -1346,6 +1358,7 @@ def _run_single_replication(
     dict[int, int],
     _BackorderRepStats,
     _FlowRepStats,
+    _ConwipRepStats,
 ]:
     rng = random.Random(seed)
     p_keys = product_keys or []
@@ -1574,7 +1587,12 @@ def _run_single_replication(
 
     def _record_mfg_exit(item: _Item | None, now: float) -> None:
         nonlocal mfg_exits
-        if item is None or item.is_foreign or item.mfg_exit_recorded or not _in_window(now):
+        if item is None or item.is_foreign or item.mfg_exit_recorded:
+            return
+        # V1.3 T3.1：完工出界 → 释放通行卡并安排入口重试（与统计窗口无关）
+        if conwip_enabled:
+            _conwip_release(now)
+        if not _in_window(now):
             return
         item.mfg_exit_recorded = True
         mfg_exits += 1
@@ -1608,7 +1626,12 @@ def _run_single_replication(
     def _record_scrap_out(item: _Item | None, p_idx: int, now: float) -> None:
         """工序内报废：登记为各包含该工序的边界流出（不计入合格产出），并保留其流动时间样本。"""
         nonlocal mfg_scrap, delivery_scrap, custom_scrap
-        if item is None or item.is_foreign or not _in_window(now):
+        if item is None or item.is_foreign:
+            return
+        # V1.3 T3.1：报废件离开制造边界 → 释放通行卡并安排入口重试（与统计窗口无关）
+        if conwip_enabled:
+            _conwip_release(now)
+        if not _in_window(now):
             return
         mfg_scrap += 1
         if item.mfg_entered_at is not None:
@@ -1735,6 +1758,109 @@ def _run_single_replication(
 
     def pack_pm(p_idx: int, m_idx: int) -> int:
         return (p_idx << 12) | m_idx
+
+    # ---------- V1.3 T3.1：CONWIP 受控投料（通行卡门控） ----------
+    # 口径：通行卡覆盖「制造边界」内的在制品（边界内缓冲队列 + 在机件，按该边界计量单位折算）；
+    # 工件只有在持有通行卡时才能从边界外（原料入口缓冲 / 无限入口）进入边界；
+    # 完工出界或报废释放通行卡，并安排一次入口重试。默认 wip_cap_mode == "none" 时完全不介入，
+    # 与 V1.2 逐位一致。
+    mfg_buf_set = set(mfg_buf_indices)
+    if config.wip_cap_mode == "conwip" and not config.wip_cap_units:
+        # V1.3 T3.1 复审整改：模型层已强制校验；此处兜底，任何绕过校验的构造路径都不得静默关闭门控
+        raise ValueError(
+            "启用 CONWIP 受控投料（wip_cap_mode='conwip'）时必须提供 wip_cap_units"
+            "（制造边界内在制品上限，正数）"
+        )
+    conwip_cap = (
+        float(config.wip_cap_units)
+        if config.wip_cap_mode == "conwip" and config.wip_cap_units
+        else 0.0
+    )
+    conwip_enabled = conwip_cap > 0.0
+    conwip_active_max = 0.0
+    conwip_blocked_starts = 0
+    conwip_trimmed_units = 0
+    conwip_wake_pending = False
+    # 当前被通行卡拦下的入口工序 / 边界内目标缓冲（只有这些才需要在通行卡释放后重试）
+    conwip_blocked_procs: set[int] = set()
+    conwip_blocked_bufs: set[int] = set()
+
+    def _conwip_active(record: bool = True) -> float:
+        """当前制造边界内在制品（通行卡占用）；record=True 时同时刷新历史峰值。"""
+        nonlocal conwip_active_max
+        active = _boundary_wip_now(mfg_buf_indices, mfg_proc_indices)
+        if conwip_enabled and record and active > conwip_active_max:
+            conwip_active_max = active
+        return active
+
+    def _conwip_can_admit(units: float) -> bool:
+        """再放入 units（边界计量单位）是否仍有可用通行卡。"""
+        if not conwip_enabled:
+            return True
+        return _conwip_active() + units <= conwip_cap + 1e-6
+
+    def _conwip_needs_card(p: _ProcessSim, preferred_buf_idx: int | None, asm_prod: int | None) -> bool:
+        """本次开工是否会从制造边界之外取料（需要占用一张新通行卡）。
+
+        取料来源必须与 try_start_machine 的实际取料顺序保持一致：
+        - 装配合流：同时消耗该品种的每条输入支路，任一支路位于边界外即需要通行卡（口径偏保守）；
+        - 普通工序：按实际搜索顺序取第一个可开工的入缓冲，只有它位于边界外（原料入口 / 无限入口）
+          才需要通行卡；因此同时连接入口缓冲与边界内缓冲的多输入工序不会因为「存在入口缓冲」被误拦。
+        """
+        if p.requires_all_inputs:
+            inputs = (
+                p.assembly_inputs.get(asm_prod, p.in_buf_indices) if asm_prod is not None else p.in_buf_indices
+            )
+            return any(ib in raw_entry_buf_set for ib in inputs)
+        search_order = (
+            [preferred_buf_idx] + [ib for ib in p.in_buf_indices if ib != preferred_buf_idx]
+            if preferred_buf_idx is not None and preferred_buf_idx in p.in_buf_indices
+            else list(p.in_buf_indices)
+        )
+        for ib in search_order:
+            if _can_start_normal_from(p, ib):
+                return ib in raw_entry_buf_set
+        return False
+
+    def _conwip_can_enter_buf(target_buf_idx: int, source_buf_idx: int | None) -> bool:
+        """缓冲 → 缓冲转移的通行卡判定：只有「边界外 → 边界内缓冲」才占用新卡。"""
+        if not conwip_enabled or target_buf_idx not in mfg_buf_set:
+            return True
+        if source_buf_idx is not None and source_buf_idx in mfg_buf_set:
+            return True
+        return _conwip_can_admit(1.0 / buf_unit_factor[target_buf_idx])
+
+    def _conwip_release(now: float) -> None:
+        """通行卡释放：安排一次入口重试（同一时刻，排在已排队事件之后）。
+
+        只有当前确实存在被拦下的入口时才安排重试，因此上限足够大（等同无上限）时
+        不会插入任何额外事件，调度与 V1.2 逐位一致。
+        """
+        nonlocal conwip_wake_pending
+        if not conwip_enabled or conwip_wake_pending:
+            return
+        if not conwip_blocked_procs and not conwip_blocked_bufs:
+            return
+        conwip_wake_pending = True
+        push_ev(now, "CONWIP_WAKE")
+
+    def _conwip_trim_initial() -> None:
+        """t=0 初始边界在制品超限裁剪：按缓冲索引逆序（先裁后段缓冲）直接出队，不计入任何统计。
+
+        裁剪过程中的测量不计入历史峰值（峰值只反映裁剪之后的稳态运行）。
+        """
+        nonlocal conwip_trimmed_units
+        if not conwip_enabled:
+            return
+        for bi in reversed(mfg_buf_indices):
+            b = buffers[bi]
+            while b.queue and _conwip_active(record=False) > conwip_cap + 1e-6:
+                b.queue.popleft()
+                b._on_popped(0.0, warmup_sec)
+                conwip_trimmed_units += 1
+
+    if conwip_enabled:
+        _conwip_trim_initial()
 
     # 注册供应商补货调度
     for s_idx, (_eb_idx, interval_sec, _qty, _sup_id) in enumerate(supplier_schedules):
@@ -1918,9 +2044,18 @@ def _run_single_replication(
                 and len(buffers[db].queue) < buffers[db].max_cap
             ]
             if elig_b:
+                # V1.3 T3.1：从边界外直接转移进入边界内缓冲需要通行卡；无卡时工件留在当前（边界外）缓冲，
+                # 由后续 CONWIP_WAKE 或容量释放触发的 _try_forward_to_buf 继续转发
+                if conwip_enabled and not _conwip_can_enter_buf(elig_b[0], buf_idx):
+                    conwip_blocked_bufs.add(elig_b[0])
+                    b.push(item, now, warmup_sec)
+                    return
                 _push_buf_and_forward(elig_b[0], item, now, from_forward=True)
                 return
         b.push(item, now, warmup_sec)
+        if conwip_enabled and buf_idx not in mfg_buf_set:
+            # V1.3 T3.1：工件落在制造边界之外 → 可能释放了通行卡，安排一次入口重试
+            _conwip_release(now)
         if from_forward:
             # T2.0：缓冲 → 缓冲转移落地后必须触发下游工序投料，否则连续缓冲区下游不会取料
             try_feed_downstream(buf_idx, now)
@@ -1930,6 +2065,10 @@ def _run_single_replication(
         for ub_idx in tb.upstream_buf_indices:
             ub = buffers[ub_idx]
             while ub.queue and len(tb.queue) < tb.max_cap:
+                # V1.3 T3.1：边界外 → 边界内缓冲的排队转发同样需要通行卡，无卡时暂停转发
+                if conwip_enabled and not _conwip_can_enter_buf(target_buf_idx, ub_idx):
+                    conwip_blocked_bufs.add(target_buf_idx)
+                    break
                 it = ub.pop_for_products(tb.accepted_products, now, warmup_sec, strict_fifo=ub.is_fifo_strict)
                 if it is None:
                     break
@@ -1938,6 +2077,9 @@ def _run_single_replication(
                     try_release_blocked(ub_idx, now)
                     continue
                 tb.push(it, now, warmup_sec)
+                if conwip_enabled and target_buf_idx not in mfg_buf_set:
+                    # V1.3 T3.1：工件落在制造边界之外 → 可能释放了通行卡，安排一次入口重试
+                    _conwip_release(now)
                 # T2.0：排队转发落地后同样唤醒下游工序（此前该路径无人投料）
                 try_feed_downstream(target_buf_idx, now)
                 try_release_blocked(ub_idx, now)
@@ -2080,6 +2222,9 @@ def _run_single_replication(
                     first_item = it
                     first_buf = ib
         if first_item is not None:
+            # V1.3 T3.1：装配合流会消耗多件在制品（被消耗件离开边界）→ 安排一次入口重试
+            if conwip_enabled:
+                _conwip_release(now)
             p.assembly_started[prod_idx] = p.assembly_started.get(prod_idx, 0.0) + 1.0
         if first_item is not None and first_buf is not None:
             fb = buffers[first_buf]
@@ -2092,6 +2237,7 @@ def _run_single_replication(
         return first_item, first_buf
 
     def try_start_machine(p_idx: int, m_idx: int, now: float, preferred_buf_idx: int | None = None) -> None:
+        nonlocal conwip_blocked_starts
         p = processes[p_idx]
         m = p.machines[m_idx]
         if p.forced_down or p.shift_off or m.state != "starved":
@@ -2122,6 +2268,18 @@ def _run_single_replication(
             take_foreign = True
 
         if not take_foreign and not can_normal:
+            return
+
+        # V1.3 T3.1：入口放行拦截 —— 本次实际取料来源位于制造边界之外（原料入口缓冲 / 无限入口）时必须持有通行卡。
+        # 外协件（is_foreign）不占本线通行卡；本次只从边界内缓冲取料的工序不新增占用，无需拦截。
+        if (
+            conwip_enabled
+            and not take_foreign
+            and _conwip_needs_card(p, preferred_buf_idx, asm_prod)
+            and not _conwip_can_admit(1.0 / proc_unit_factor[p.idx])
+        ):
+            conwip_blocked_starts += 1
+            conwip_blocked_procs.add(p.idx)
             return
 
         if not try_acquire_worker(p, m):
@@ -2734,6 +2892,8 @@ def _run_single_replication(
                 raise SimulationCancelledError("仿真已取消")
             explicit_bufs = {b.node_id: float(len(b.queue)) for b in buffers if b.explicit}
             total_wip = sum(float(len(b.queue)) for b in buffers)
+            if conwip_enabled:
+                _conwip_active()
             d_idx = day_index(now)
             daily_wip_sum[d_idx] += total_wip
             daily_wip_cnt[d_idx] += 1
@@ -2745,6 +2905,24 @@ def _run_single_replication(
                     buffers=explicit_bufs,
                 )
             )
+
+        elif kind == "CONWIP_WAKE":
+            # V1.3 T3.1：通行卡释放后，只重试此前被拦下的入口（缓冲转发 + 入口工序开工）
+            conwip_wake_pending = False
+            if conwip_enabled:
+                pending_bufs = sorted(conwip_blocked_bufs)
+                conwip_blocked_bufs.clear()
+                for tb_idx in pending_bufs:
+                    _try_forward_to_buf(tb_idx, now)
+                pending_procs = sorted(conwip_blocked_procs)
+                conwip_blocked_procs.clear()
+                for p_idx in pending_procs:
+                    p = processes[p_idx]
+                    if p.forced_down or p.shift_off:
+                        continue
+                    for m_idx, m in enumerate(p.machines):
+                        if m.state == "starved":
+                            try_start_machine(p_idx, m_idx, now)
 
         elif kind == "DAY_END":
             if backorder_book is not None:
@@ -2975,6 +3153,11 @@ def _run_single_replication(
             prod_end_units={},
             daily_end_units=[0.0] * n_days,
         )
+    conwip_stats = _ConwipRepStats(
+        active_max=conwip_active_max,
+        blocked_starts=conwip_blocked_starts,
+        trimmed_units=conwip_trimmed_units,
+    )
     return (
         rep_summary,
         proc_metrics,
@@ -2994,6 +3177,7 @@ def _run_single_replication(
         prod_on_time,
         bo_stats,
         flow_stats,
+        conwip_stats,
     )
 
 
@@ -3089,6 +3273,8 @@ def run_discrete_simulation(
     agg_prod_bo_end: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
     # V1.1 流动统计（各复制取均值；周期时间样本合并后求均值 / 分位数）
     all_flow: list[_FlowRepStats] = []
+    # V1.3 T3.1 CONWIP 通行卡统计（峰值取各复制最大值，拦截与裁剪取均值）
+    all_conwip: list[_ConwipRepStats] = []
 
     for r in range(config.replications):
         if cancel_check and cancel_check():
@@ -3113,6 +3299,7 @@ def run_discrete_simulation(
             p_on_time,
             bo_stats,
             flow_stats,
+            conwip_stats,
         ) = _run_single_replication(
             graph=graph,
             demand=demand,
@@ -3138,6 +3325,7 @@ def run_discrete_simulation(
         all_daily.append(d_series)
         all_ship_daily.append(c_ship_daily)
         all_flow.append(flow_stats)
+        all_conwip.append(conwip_stats)
         agg_total_demand += int(rep_demand_events)
         agg_on_time += int(rep_on_time)
         for pi in range(len(cum_weights)):
@@ -3442,6 +3630,8 @@ def run_discrete_simulation(
             f"末道日均完工（{avg_tp:.1f} 件/天）含期初在制品消化，建议将预热期设为 ≥ {math.ceil(init_wip_days)} 天以观察稳态产出。"
         )
 
+    conwip_on = config.wip_cap_mode == "conwip" and bool(config.wip_cap_units)
+
     return SimulationResultOut(
         avg_daily_throughput=round(avg_tp, 1),
         target_daily_demand=round(demand, 1),
@@ -3493,6 +3683,18 @@ def run_discrete_simulation(
         system_avg_wip_units=round(avg_wip + in_process_avg_units, 2),
         in_process_avg_wip_units=round(in_process_avg_units, 2),
         flow_boundaries=agg_boundaries,
+        # V1.3 T3.1：CONWIP 受控投料回执（未开启时 mode 为 "none"，其余为 None）
+        wip_cap_mode="conwip" if conwip_on else "none",
+        wip_cap_units=float(config.wip_cap_units) if conwip_on else None,
+        conwip_active_max_units=(
+            round(max((c.active_max for c in all_conwip), default=0.0), 3) if conwip_on else None
+        ),
+        conwip_blocked_starts=(
+            round(sum(c.blocked_starts for c in all_conwip) / n_rep, 1) if conwip_on else None
+        ),
+        conwip_trimmed_units=(
+            round(sum(c.trimmed_units for c in all_conwip) / n_rep, 1) if conwip_on else None
+        ),
     )
 
 
