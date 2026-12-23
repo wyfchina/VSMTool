@@ -754,6 +754,26 @@ class FlowBoundarySimStatsOut(BaseModel):
 - **改动文件**：
   - 新建 `frontend/src/components/WipSweepPanel.tsx`（含目标交付率输入、WIP 扫描点数配置、异步进度条与取消按钮、结果明细表、ECharts「理论三曲线 + 仿真扫描实测曲线（含 95% 置信带）+ 现状点 + 推荐达标阴影区」同图可视化、以及「基于建议上限创建未来状态方案」按钮）
   - 更新 `frontend/src/components/FlowDiagnosticsPanel.tsx`, `frontend/src/api/client.ts`, `frontend/src/types/vsm.ts`
+  - `frontend/src/components/FlowBenchmarkChart.tsx`（仅把 `pickTimeUnit` 改为导出，供扫描面板复用同一时间单位口径）
+- **实际实现（2026-12-23）**：
+  - **接入**：`FlowDiagnosticsPanel` 在三基准曲线卡之后新增独立 `card-block`「WIP 控投实验（CONWIP 扫描）」（徽标「制造边界」），传入 `curves` / `actualPoint` / `actualLabel`（按 `data_source_mode` 区分「仿真实测 / 静态估算」）/ `demandPerDay` / `w0` / `availSec` / `unit` / `boundaryIsManufacturing`；面板内本地复制 `fmt` / `pct` / `fmtDuration`，避免与 `FlowDiagnosticsPanel` 循环 import。
+  - **类型与接口**：`types/vsm.ts` 追加 8 个 `WipSweep*` 类型；`api/client.ts` 新增 `startWipSweepJob` / `getWipSweepJob` / `cancelWipSweepJob` / `applyWipSweepCandidate`。
+  - **表单**：目标交付达成率（默认 95）、目标按期交付率（可空）、WIP 上限扫描点（文本，逗号/空格/中文标点分隔整数，留空按 $W_0$ 倍数自动生成）、仿真天数 20 / 预热 3 / 蒙特卡洛 5、三个开关（随机故障 / 返工 / 欠交补交）、折叠「高级配置」（`ct_cv` 0.1、`mttr_min` 20、`base_seed` 42）。
+  - **前端校验与后端边界一致**：0~100；扫描点须为 1~1_000_000 整数且 ≤ 30 个；`sim_days` 1~90；`warmup` 0~30 且 < `sim_days`；`replications` 1~30 整数；`ct_cv` 0~0.5；`mttr` 1~480；`base_seed` 0~1e6 整数；问题以 `deviation-banner is-warning` 列表展示并禁用开始按钮。
+  - **异步**：启动返回 202 → 每 400ms 轮询至 `completed / cancelled / failed`（`jobIdRef` + `mountedRef` 防泄漏，切换方案清空结果）；取消调 `cancelWipSweepJob`；进度条复用 `.sim-progress-wrap/-meta/-track/-fill`。
+  - **口径诚实性**：扫描固定按制造边界 → 当前诊断边界非制造边界时警告且**不叠加理论曲线**；画布 `dirty` 时警告并禁用开始；横轴为在制品，扫描点取 `avg_wip_observed`；推荐阴影区按 `wip_cap_low..high` **上限刻度**绘制并明示「实测在制品 ≤ 上限」；停滞点单独 scatter、标灰、不计入推荐；推荐上界注明是裕度值、**不一定是已仿真点**；不可达标时只给 `reason`、不给数字。
+  - **图表**：理论三曲线沿用 `FlowBenchmarkChart` 配色（`#16a34a` / `#2563eb` / `#dc2626`）；扫描实测线 `#0f766e`、现状点 `#7c3aed`；`markLine` 画 $W_0$ 与客户需求、`markArea` 画推荐区间；模式切换（吞吐–在制品 / 流动时间–在制品）；CI 与均值按 `unit`（件/天 ↔ 件/小时）与 `pickTimeUnit` 换算；横轴「扫描范围 / 全量程」切换（默认 `xMax = max(1, scanMaxX × 1.25)`，`scanMaxX = max(各点 avg_wip_observed, wip_cap_low, wip_cap_high)`，理论曲线保留一个越界点让线段画到右缘被裁）。
+  - **95% 置信带用 `custom` 多边形**（`encode {x: 0, y: [1, 2]}`，`renderItem` 仅在 `dataIndex === 0` 返回上下界围成的 polygon，`silent` + `clip`），**不用 `stack` + `areaStyle`**：值轴上堆叠面积实测会把带状多边形延伸到坐标区右缘、堆叠不生效导致纵轴按未堆叠值取上限，全量程模式下扫描线横坐标还被放大约 283 倍；已在独立实验页用「仅两条 CI 系列」最小复现并与 `custom` 方案对照确认。
+  - **两处坐标区收敛**：现状点超出当前横轴范围时不入图（否则会把纵轴撑大），改由图下文字提示；全量程模式下隐藏推荐区间标签（区间仅剩几像素、标签会被裁出坐标区），改由上方推荐横幅说明。
+  - **提示框**：命中扫描点时给出「（上限 N 件）」与「95% 置信区间：下界 ~ 上界」；值轴上各系列按各自最近点取值，命中判定逐项匹配而非只看第一项。
+  - **一键建方案**：名称默认 `未来状态 WIP{low}`、可选改善说明 → `applyWipSweepCandidate` → 刷新 `projects` 并提示，**不自动切换方案**。
+  - **验证**：`npm run build`（`tsc -b && vite build`）零错误；临时 Playwright 用例 3 项全绿（扫描 → 结果表 → 同图 → 一键建方案；非法扫描点拦截 + 运行中取消；悬停扫描点提示含上限与置信区间）。**端到端测试按计划属 T3.4，本轮临时用例不提交。**
+  - **独立复审（2026-12-23；结论「有条件通过：可提交 T3.3，可进入 T3.4；T3.4 完成前不视为完整 V1.3 发布版」）**：
+    - **规范轴 0 阻塞**：中文业务语言为主，技术字段集中在高级配置 / 提示区；类型、API 客户端、组件接入关系清晰；无新增 Python 依赖、无明显资源释放问题；`mountedRef` / `jobIdRef` 已防卸载后继续更新；无阻塞构建的 TypeScript 问题。
+    - **规格轴 0 阻塞**：表单边界与后端一致、扫描点分隔符、画布 `dirty` 禁用开始、非制造边界提示并隐藏理论曲线、400ms 轮询 / 取消 / 失败提示 / 切换方案清空结果、停滞点标灰不计入推荐、推荐区间按上限刻度并注明上界可能非已仿真点、不可达标只给原因、一键建方案只用下限且不改源方案、置信带 `custom` 多边形、现状点超范围不入图、全量程隐藏区间标签、提示框含上限与置信区间 —— 均已核对落实。
+    - **留到 T3.4 的两项（不阻塞 T3.3）**：① 非制造边界时现状点仍可能与制造边界扫描点同图（图例未标明其属交付 / 自定义边界，存在跨边界误读风险）→ 建议非制造边界时隐藏现状点，或把图例改为「当前交付边界实际」等明确名称；② 切换方案只清空前端结果、未主动取消旧作业，扫描线程池仅 1 个工作线程，长任务可能继续占用 → 建议切换方案时对旧作业做一次尽力取消。
+    - **验证证据边界**：复审为静态复核（开发计划、组件、类型、API、现有 `frontend/e2e` 目录），未独立重跑 `npm run build` 与 Playwright；`frontend/e2e` 中暂无正式 T3.3 测试文件（临时用例已删除），与「正式 E2E 属 T3.4」的安排一致。
+    - **提交注意**：`docs/factory_phy.md` 为已有未跟踪文件，**不得**纳入 T3.3 提交。
 
 #### `T3.4` MCP 扩展、端到端测试与用户手册更新
 - **改动文件**：
@@ -762,6 +782,9 @@ class FlowBoundarySimStatsOut(BaseModel):
   - `docs/user-manual.md`（补充「流动诊断（工厂物理学）」「WIP 控投实验」与新增 MCP 工具章节）
   - `tests/test_factory_physics_golden.py`（补齐 CONWIP 不变量、WIP 扫描推荐区间、无解产能不足拦截、应用候选方案克隆全链路测试）
   - `tests/test_mcp_server.py`
+- **T3.3 复审遗留（不阻塞 T3.3，随本阶段处理）**：
+  - 非制造边界时不再把当前诊断边界的现状点与制造边界扫描点同图（隐藏现状点，或把图例改为「当前交付边界实际」等明确名称）。
+  - 切换方案时对旧扫描作业做一次尽力取消（`cancelWipSweepJob`），避免长任务继续占用单线程扫描池；正式 E2E 补一条「切换方案后旧作业状态变为 cancelled」的断言。
 - **V1.3 DoD**：
   - 后端 `pytest -q` 全部通过（无跳过/无失败）；
   - 前端 `npm run build` 零错误零警告阻断；

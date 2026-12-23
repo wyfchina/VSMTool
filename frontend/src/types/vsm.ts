@@ -1178,3 +1178,86 @@ export interface FlowDiagnosticsRequest {
   subrange_end_id?: string | null;
   force_curves?: boolean;
 }
+
+/** V1.3 T3.2/T3.3：WIP 控投（CONWIP）扫描实验 —— 扫描点仿真配置（留空字段走后端默认值） */
+export interface WipSweepSimConfig {
+  sim_days?: number;
+  warmup_days?: number;
+  replications?: number;
+  base_seed?: number;
+  ct_cv?: number;
+  mttr_min?: number;
+  enable_breakdowns?: boolean;
+  enable_rework?: boolean;
+  enable_backorder?: boolean;
+  shift_calendar_id?: string | null;
+}
+
+export interface WipSweepRequest {
+  /** 目标交付达成率（service_level_pct） */
+  target_service_level_pct: number;
+  /** 可选按期交付率目标；给出时与交付达成率同时满足才算达标 */
+  target_otd_pct?: number | null;
+  /** 扫描点（1 ~ 1_000_000 的整数，最多 30 个）；留空则按 W₀ 倍数自动生成 */
+  wip_points?: number[] | null;
+  sim_config?: WipSweepSimConfig;
+}
+
+export interface WipSweepPointDTO {
+  wip_cap: number;
+  /** 停滞点：统计期内制造边界既无进入也无合格离界；不计入推荐区间，也不得当作有效产能 */
+  stalled: boolean;
+  th_mean: number;
+  th_ci95: number;
+  ct_mean_days: number;
+  ct_ci95_days: number;
+  ct_p95_days: number;
+  /** 制造边界时间平均在制品（与 W₀ 同口径） */
+  avg_wip_observed: number;
+  service_level_pct: number;
+  on_time_delivery_pct: number;
+  final_delivery_rate_pct: number | null;
+  bottleneck_label: string | null;
+  bottleneck_util_pct: number;
+  conwip_active_max_units: number | null;
+  conwip_blocked_starts: number | null;
+}
+
+export interface WipSweepRecommendationDTO {
+  target_achievable: boolean;
+  wip_cap_low: number | null;
+  wip_cap_high: number | null;
+  /** 不可达标时的原因；此时不给出任何推荐数字 */
+  reason: string | null;
+  target_service_level_pct: number;
+  target_otd_pct: number | null;
+}
+
+export interface WipSweepResultDTO {
+  boundary: FlowBoundaryKind;
+  w0_units: number;
+  rb_per_day: number;
+  points: WipSweepPointDTO[];
+  recommendation: WipSweepRecommendationDTO;
+  bottleneck_shifts: string[];
+  notes: string[];
+}
+
+export type WipSweepJobStatus = 'pending' | 'running' | 'completed' | 'cancelled' | 'failed';
+
+export interface WipSweepJobDTO {
+  job_id: string;
+  alternative_id: string;
+  status: WipSweepJobStatus;
+  completed_runs: number;
+  total_runs: number;
+  progress_pct: number;
+  result: WipSweepResultDTO | null;
+  error: string | null;
+}
+
+export interface WipSweepApplyRequest {
+  name: string;
+  recommended_wip_cap: number;
+  description?: string;
+}

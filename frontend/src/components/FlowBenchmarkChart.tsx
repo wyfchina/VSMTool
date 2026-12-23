@@ -30,7 +30,7 @@ interface FlowBenchmarkChartProps {
 type CurveMode = 'th' | 'ct';
 
 /** 流动时间按量级选择显示单位：秒 → 分钟 → 小时 → 天（1 天 = 每日有效工作时间） */
-function pickTimeUnit(maxDays: number, availSec: number): { unitSec: number; name: string } {
+export function pickTimeUnit(maxDays: number, availSec: number): { unitSec: number; name: string } {
   const maxSec = maxDays * availSec;
   if (maxSec < 60) return { unitSec: 1, name: '秒' };
   if (maxSec < 3600) return { unitSec: 60, name: '分钟' };

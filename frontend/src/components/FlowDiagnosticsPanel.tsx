@@ -11,6 +11,7 @@ import {
 import { api } from '../api/client';
 import { useVsmStore } from '../store/useVsmStore';
 import { FlowBenchmarkChart } from './FlowBenchmarkChart';
+import { WipSweepPanel } from './WipSweepPanel';
 import {
   CV0_SOURCE_LABEL,
   CV_A_SOURCE_LABEL,
@@ -671,6 +672,28 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
               w0={core.w0_units}
               availSec={availSec}
               unit={unit}
+            />
+          </div>
+
+          {/* WIP 控投实验（V1.3 T3.3）：CONWIP 上限扫描与三基准曲线同图对照 */}
+          <div className="card-block">
+            <div className="card-header">
+              <h3>WIP 控投实验（CONWIP 扫描）</h3>
+              <span className="vsm-badge badge-muted">制造边界</span>
+            </div>
+            <WipSweepPanel
+              curves={data.curves}
+              actualPoint={actualPoint}
+              actualLabel={
+                data.data_source_mode === 'simulation'
+                  ? '当前实际（仿真实测）'
+                  : '当前实际（静态估算）'
+              }
+              demandPerDay={core.customer_demand_per_day}
+              w0={core.w0_units}
+              availSec={availSec}
+              unit={unit}
+              boundaryIsManufacturing={data.boundary === 'manufacturing'}
             />
           </div>
 

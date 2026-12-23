@@ -24,6 +24,9 @@ import type {
   Vsm4DiagramOut,
   VsmGraphDTO,
   VsmKpiResult,
+  WipSweepApplyRequest,
+  WipSweepJobDTO,
+  WipSweepRequest,
 } from '../types/vsm';
 
 const BASE = '/api';
@@ -338,6 +341,24 @@ export const api = {
   // 工厂物理学 V1.1：流动诊断（静态 T0/rb/W0 + 同边界仿真 WIP/CT + 适用性门禁）
   fetchFlowDiagnostics: (altId: string, payload: FlowDiagnosticsRequest = {}) =>
     request<FlowDiagnosticsDTO>(`/alternatives/${altId}/flow-diagnostics`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // 工厂物理学 V1.3 T3.2/T3.3：WIP 控投（CONWIP）扫描实验（异步作业 + 一键建方案）
+  startWipSweepJob: (altId: string, payload: WipSweepRequest) =>
+    request<WipSweepJobDTO>(`/alternatives/${altId}/wip-sweep/jobs`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getWipSweepJob: (jobId: string) => request<WipSweepJobDTO>(`/wip-sweep-jobs/${jobId}`),
+
+  cancelWipSweepJob: (jobId: string) =>
+    request<WipSweepJobDTO>(`/wip-sweep-jobs/${jobId}/cancel`, { method: 'POST' }),
+
+  applyWipSweepCandidate: (altId: string, payload: WipSweepApplyRequest) =>
+    request<AlternativeDetail>(`/alternatives/${altId}/wip-sweep/apply-candidate`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
