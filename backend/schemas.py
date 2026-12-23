@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 NodeType = Literal[
     "supplier",
@@ -735,6 +735,102 @@ class SimJobOut(BaseModel):
     progress_pct: float = 0.0
     run: SimulationRunOut | None = None
     error: str | None = None
+
+
+# ---------- V1.3 T3.2：WIP 控投（CONWIP）扫描实验 ----------
+
+
+class WipSweepRequest(BaseModel):
+    """WIP 扫描实验请求：按一组 WIP 上限逐点运行多复制 DES 并给出达标推荐区间。"""
+
+    # 目标交付达成率（service_level_pct）
+    target_service_level_pct: float = Field(default=95.0, ge=0.0, le=100.0)
+    # 可选按期交付率目标（on_time_delivery_pct）；给出时与交付达成率同时满足才算达标
+    target_otd_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    # 留空则按 [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0] × W_0 自动生成去重递增整数点
+    wip_points: list[int] | None = None
+    # 扫描点的仿真配置（默认 replications=5 / sim_days=20 / warmup_days=3）；
+    # wip_cap_mode 必须保持 "none"，每个扫描点由引擎统一设置 conwip 与上限
+    sim_config: SimulationConfigIn = Field(default_factory=SimulationConfigIn)
+
+    @field_validator("wip_points")
+    @classmethod
+    def _validate_wip_points(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        if not value:
+            raise ValueError("wip_points 不能为空数组；需要自动生成扫描点时请不要传该字段")
+        if len(value) > 30:
+            raise ValueError("wip_points 最多支持 30 个扫描点")
+        for point in value:
+            if point < 1 or point > 1_000_000:
+                raise ValueError("wip_points 的每个扫描点必须是 1 ~ 1000000 之间的整数")
+        return value
+
+
+class WipSweepPointOut(BaseModel):
+    """单个扫描点（WIP 上限）的统计结果。"""
+
+    wip_cap: int
+    # 停滞点：统计期内制造边界既无进入也无合格离界（装配网络支路独占通行卡的固有现象）；
+    # 停滞点不计入推荐区间，也不得当作有效产能
+    stalled: bool = False
+    # 多次复制的均值与 95% 置信区间半宽（t_{0.975, n-1}，n 为复制数）
+    th_mean: float
+    th_ci95: float
+    ct_mean_days: float
+    ct_ci95_days: float
+    ct_p95_days: float
+    # 制造边界时间平均在制品（与 W_0 同口径）
+    avg_wip_observed: float
+    service_level_pct: float
+    on_time_delivery_pct: float
+    final_delivery_rate_pct: float | None = None
+    bottleneck_label: str | None = None
+    bottleneck_util_pct: float = 0.0
+    # CONWIP 回执：通行卡占用峰值 / 入口被拦截次数（用于判断上限是否吃紧）
+    conwip_active_max_units: float | None = None
+    conwip_blocked_starts: float | None = None
+
+
+class WipSweepRecommendationOut(BaseModel):
+    target_achievable: bool
+    wip_cap_low: int | None = None
+    wip_cap_high: int | None = None
+    # 不可达标时必须给出原因（严禁胡乱推荐数字）
+    reason: str | None = None
+    target_service_level_pct: float
+    target_otd_pct: float | None = None
+
+
+class WipSweepResultOut(BaseModel):
+    boundary: FlowBoundaryKind = "manufacturing"
+    w0_units: float
+    rb_per_day: float
+    points: list[WipSweepPointOut] = Field(default_factory=list)
+    recommendation: WipSweepRecommendationOut
+    # 瓶颈迁移摘要（上限变化导致瓶颈节点改变时逐条列出）
+    bottleneck_shifts: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class WipSweepJobOut(BaseModel):
+    job_id: str
+    alternative_id: str
+    status: Literal["pending", "running", "completed", "cancelled", "failed"]
+    completed_runs: int = 0
+    total_runs: int = 0
+    progress_pct: float = 0.0
+    result: WipSweepResultOut | None = None
+    error: str | None = None
+
+
+class WipSweepApplyRequest(BaseModel):
+    """基于扫描推荐上限一键克隆未来状态方案。"""
+
+    name: str = Field(min_length=1, max_length=200)
+    recommended_wip_cap: int = Field(ge=1, le=1_000_000)
+    description: str = ""
 
 
 # ---------- Phase 3: VSM 4.0 Information Flow Diagram ----------

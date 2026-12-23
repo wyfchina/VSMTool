@@ -729,6 +729,26 @@ class FlowBoundarySimStatsOut(BaseModel):
   - 实现 `run_wip_sweep_experiment(...)`：对每个 `wip_cap` 点运行多复制 DES，计算均值与 95% 置信区间（内置 $t$ 分布临界值表，零新增依赖），追踪每档的瓶颈节点变化（识别瓶颈转移），给出满足目标交付率的推荐 `[wip_cap_low, wip_cap_high]` 区间。
   - **停滞点标记（T3.1 复审整改新增要求）**：装配网络在极小上限下可能因支路独占通行卡而停滞（统计期内进入量与产出为 0），扫描需显式标记此类点（`stalled`），不计入推荐区间、不当作有效产能；配置层已保证 `conwip` 必须给出正数上限，扫描不会出现「静默使用无上限仿真」。
   - 在 `backend/routes.py` 新增 `_WIP_SWEEP_JOBS` 异步接口（启动、轮询、取消）以及 `POST /api/alternatives/{alt_id}/wip-sweep/apply-candidate`（一键克隆未来状态方案，将推荐 WIP 上限与改善说明写入方案描述与对应看板/缓冲建议属性）。
+- **实际实现（2026-12-23）**：
+  - **引擎**：`backend/factory_physics.py` 新增 `run_wip_sweep_experiment(...)`、`default_wip_sweep_points(w0)`、`manufacturing_boundary_buffer_ids(graph)`；零新增依赖，95% 置信区间用内置 $t$ 临界表（`df=1..30`，超出按 1.96）。
+  - **类型衔接**：请求侧 `wip_points: list[int]`（1~1_000_000，去重递增，最多 30 点），引擎按 `float(cap)` 写入 `SimulationConfigIn.wip_cap_units`（T3.1 实际为 float）；默认点按 `[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0] × W_0` **四舍五入**（非银行家舍入）去重，保底 1。
+  - **停滞点判据**：`flow_boundaries["manufacturing"].entries_count == 0` 且 `exits_count == 0`（统计期内制造边界既无进入也无合格离界）→ `stalled=True`；停滞点不计入推荐区间、不当作有效产能，并在 `notes` 提示。实测：停滞点可能因边界外成品缓冲而显示较高 `service_level_pct`，因此推荐前先判 `stalled`。
+  - **推荐区间**：取满足目标（`service_level_pct`，设了 OTD 目标则同时满足）的最小 `wip_cap_low`；上界取「扫描表下一档」与 `ceil(low × 1.2)` 中**较紧**的一个（对计划「或」的收敛，避免扫描点稀疏时给出过宽区间）。
+  - **不可达标原因**三分支：全部停滞 / 需求超过瓶颈有效产能上限（$D > r_b$）/ 最高扫描点仍未达标；此时 `wip_cap_low` 与 `wip_cap_high` 均为 `null`，不给出任何推荐数字。
+  - **口径提示**（`notes`）：`avg_wip_observed` 为制造边界时间平均在制品（与 $W_0$ 同口径）；`service_level_pct` 为**即时满足率**（欠交补交不计入），需要含补交口径时看 `final_delivery_rate_pct`；含装配合流时提示保守口径。
+  - **异步作业**：`backend/routes.py` 新增独立线程池 `_WIP_SWEEP_EXECUTOR(max_workers=1)` 与 `_WIP_SWEEP_JOBS` / `_WIP_SWEEP_JOBS_LOCK`（与仿真作业隔离，避免长扫描饿死普通仿真）；进度按「已完成扫描点数 × 复制数 / 总次数」更新；扫描作业**不落库**（不写 `SimulationRun` 与输入快照），不污染仿真历史。
+  - **校验**：`sim_config.wip_cap_mode="conwip"` → 400（扫描点由引擎统一设置上限）；`conwip` 缺上限 → 422（T3.1 成对校验）；空 `wip_points` / 越界扫描点 → 422；未知作业 ID → 404；引擎层同样拒绝自带 conwip 的基础配置与非法扫描点。
+  - **一键建方案**：`apply-candidate` 克隆方案（非主方案），把推荐上限写入方案描述与**制造边界内**看板/缓冲节点的 `data.wipCapSuggestion = {wipCapUnits, note}`，源方案不被改动；用户给出 `description` 时以用户文案为准。
+  - **Schema**：`WipSweepRequest` / `WipSweepPointOut` / `WipSweepRecommendationOut` / `WipSweepResultOut` / `WipSweepJobOut` / `WipSweepApplyRequest`。
+  - **验证**：`ruff check backend tests` 全绿；新增 8 项 `test_t32_*`（默认点、推荐区间与进度、停滞点标记、产能不足拦截、非法配置、取消、异步作业全链路、一键建方案）；全量 `pytest` **218 项全绿**（T3.1 后 210 + 本轮 8）。本轮无前端改动（未重跑 build / e2e）；用户手册「WIP 控投实验」章节与 MCP 工具按计划留到 T3.3 / T3.4。
+  - **独立复审整改（2026-12-23；复审结论「有条件通过：修复引擎非法点校验后提交，可进入 T3.3」）**：
+    - **S1 引擎层严格扫描点校验（P1，已修复）**：校验前移到引擎入口（先于诊断与任何仿真计算），与 API 层同一套边界 —— 空数组 / 超过 30 个 / 非整数 / `< 1` / `> 1_000_000` 一律抛 `ValueError`；**不再** `int()` 强制转换、不再 `min(p, 1_000_000)` 截断、不再把空数组静默回退为默认点；通过校验后才 `sorted(set(...))` 去重排序（合法重复点仍去重）。边界常量：`WIP_SWEEP_MAX_POINTS = 30`、`WIP_SWEEP_MAX_UNITS = 1_000_000`。
+    - 新增测试 `test_t32_engine_strictly_rejects_illegal_points`（越界、31 个点、非整数、空数组报错；合法重复点去重仍可用）。
+    - **阶段边界（S2）**：T3.2 只提供 REST API，**不**具备完整用户界面；前端「WIP 控投实验」面板在 T3.3，MCP 工具、用户手册章节与端到端测试在 T3.4。
+    - **作业状态边界（N2）**：`_WIP_SWEEP_JOBS` 为进程内存字典 —— 服务重启后作业消失、多进程部署无法共享、扫描结果不恢复；当前定位为本地分析工具，不是持久化后台任务系统（用户手册章节随 T3.4 补充）。
+    - **校验规则一致性（N1，不阻塞）**：API 与引擎两处保持同一套边界数值（1~1_000_000、最多 30 点、整数）；提取共享纯校验函数留待后续，避免跨模块耦合。
+    - **前端需明示（T3.3）**：推荐上界是裕度值（`ceil(low × 1.2)` 与扫描表下一档取较紧者），**不一定是已实际仿真的扫描点**。
+    - **验证**：`ruff check backend tests` 全绿；`test_t32_*` **9 项全绿**（8 + 本轮 1）；全量 `pytest` **219 项全绿**（218 + 本轮 1）。本轮仍无前端改动。
 
 #### `T3.3` 前端「WIP 控投实验」同图对比与一键建方案
 - **改动文件**：

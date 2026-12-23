@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,10 @@ from backend.factory_physics import (
     FLOW_BASIS_CURRENT,
     build_benchmark_curves,
     compute_flow_diagnostics,
+    default_wip_sweep_points,
     evaluate_at_wip,
+    manufacturing_boundary_buffer_ids,
+    run_wip_sweep_experiment,
 )
 from backend.field_capture import build_skeleton_graph
 from backend.kpi_engine import calculate_vsm_kpis, vut_queue_sec
@@ -33,7 +37,7 @@ from backend.schemas import (
     VsmGraph,
 )
 from backend.seed import build_multiproduct_branch_graph
-from backend.sim_engine import run_discrete_simulation
+from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
 
 AVAIL = 28800.0
 
@@ -941,3 +945,240 @@ def test_t31_multi_input_gate_uses_actual_source():
     assert mixed.avg_daily_throughput == base.avg_daily_throughput
     assert mixed.avg_lead_time_days == base.avg_lead_time_days
     assert mixed.avg_wip_units == base.avg_wip_units
+
+
+# ---------- V1.3 T3.2：异步 WIP 扫描实验引擎与 API ----------
+
+
+def test_t32_default_points_are_deduped_and_floored():
+    """默认扫描点按 W_0 的倍数四舍五入、去重递增，保底最小 1。"""
+    assert default_wip_sweep_points(10.0) == [5, 8, 10, 13, 15, 20, 25, 30, 40]
+    assert default_wip_sweep_points(1.0) == [1, 2, 3, 4]
+    assert default_wip_sweep_points(0.0) == [1]
+    pts = default_wip_sweep_points(7.3)
+    assert pts == sorted(set(pts))
+    assert pts[0] >= 1
+
+
+def test_t32_sweep_recommendation_picks_smallest_qualifying_cap():
+    """可达标时推荐区间取满足目标的最小上限；所有更低的非停滞点都不达标。"""
+    graph = _serial_line([360.0] * 5)
+    seen: list[tuple[int, int]] = []
+    res = run_wip_sweep_experiment(
+        graph=graph,
+        customer_demand_per_day=60.0,
+        available_time_sec_per_day=AVAIL,
+        config=_cfg(sim_days=10.0, warmup_days=2.0, replications=3),
+        target_service_level_pct=95.0,
+        wip_points=[1, 3, 10, 60],
+        progress_cb=lambda done, total: seen.append((done, total)),
+    )
+
+    assert [p.wip_cap for p in res.points] == [1, 3, 10, 60]
+    assert res.w0_units > 0 and res.rb_per_day > 0
+    for point in res.points:
+        assert point.th_ci95 >= 0.0 and point.ct_ci95_days >= 0.0
+        assert point.conwip_active_max_units is not None
+        assert point.conwip_active_max_units <= point.wip_cap + 1e-6
+        assert not point.stalled
+
+    rec = res.recommendation
+    assert rec.target_achievable is True
+    assert rec.wip_cap_low is not None and rec.wip_cap_high is not None
+    assert rec.wip_cap_low <= rec.wip_cap_high
+    # 上界取「扫描表下一档」与「20% 裕度」中较紧的一个：下一档 60 超出裕度，故取 ceil(10 × 1.2)
+    assert rec.wip_cap_low == 10
+    assert rec.wip_cap_high == 12
+    low_point = next(p for p in res.points if p.wip_cap == rec.wip_cap_low)
+    assert low_point.service_level_pct >= 95.0 - 1e-9
+    for point in res.points:
+        if point.wip_cap < rec.wip_cap_low:
+            assert point.service_level_pct < 95.0 - 1e-9
+
+    # 进度按「扫描点数 × 复制数」推进，且单调不减
+    assert seen and seen[-1] == (12, 12)
+    assert all(seen[i][0] <= seen[i + 1][0] for i in range(len(seen) - 1))
+
+
+def test_t32_sweep_marks_stalled_points_and_excludes_them():
+    """停滞点（统计期内制造边界无进入与产出）显式标记，且不计入推荐区间。"""
+    graph = _combined_release_graph(with_bypass=False)
+    res = run_wip_sweep_experiment(
+        graph=graph,
+        customer_demand_per_day=40.0,
+        available_time_sec_per_day=AVAIL,
+        config=_cfg(sim_days=12.0, warmup_days=1.0, replications=2),
+        wip_points=[1, 12],
+    )
+
+    stalled = [p for p in res.points if p.stalled]
+    assert stalled and stalled[0].wip_cap == 1
+    assert stalled[0].th_mean == 0.0
+    assert res.recommendation.wip_cap_low != 1
+    assert any("停滞" in note for note in res.notes)
+
+
+def test_t32_sweep_reports_unachievable_when_demand_exceeds_rb():
+    """需求超过瓶颈有效产能上限时明确返回不可达标与原因，不给出任何推荐数字。"""
+    graph = _serial_line([360.0] * 5)
+    res = run_wip_sweep_experiment(
+        graph=graph,
+        customer_demand_per_day=500.0,
+        available_time_sec_per_day=AVAIL,
+        config=_cfg(sim_days=8.0, warmup_days=1.0, replications=2),
+        wip_points=[5, 50],
+    )
+
+    rec = res.recommendation
+    assert rec.target_achievable is False
+    assert rec.wip_cap_low is None and rec.wip_cap_high is None
+    assert rec.reason is not None and "r_b" in rec.reason
+
+
+def test_t32_sweep_rejects_conwip_base_config_and_bad_points():
+    """扫描点由引擎统一设置上限：基础配置自带 conwip 或扫描点非法时直接报错。"""
+    graph = _serial_line([360.0, 360.0])
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(
+            graph=graph,
+            customer_demand_per_day=80.0,
+            available_time_sec_per_day=AVAIL,
+            config=_conwip_cfg(10.0),
+            wip_points=[5],
+        )
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(
+            graph=graph,
+            customer_demand_per_day=80.0,
+            available_time_sec_per_day=AVAIL,
+            config=_cfg(),
+            wip_points=[0, -3],
+        )
+
+
+def test_t32_engine_strictly_rejects_illegal_points():
+    """引擎层与 API 层同一套边界：非法扫描点直接报错，不截断、不强制转换。"""
+    graph = _serial_line([360.0, 360.0])
+    kwargs = {
+        "graph": graph,
+        "customer_demand_per_day": 80.0,
+        "available_time_sec_per_day": AVAIL,
+        "config": _cfg(sim_days=3.0, warmup_days=1.0, replications=1),
+    }
+    # 越界：此前会被静默截断为 1_000_000
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(**kwargs, wip_points=[1_000_001])
+    # 超过 30 个扫描点：此前全部接受
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(**kwargs, wip_points=list(range(1, 32)))
+    # 非整数：此前会被 int() 强制转换为 1
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(**kwargs, wip_points=[1.9])
+    # 空数组：此前会静默回退到默认扫描点
+    with pytest.raises(ValueError):
+        run_wip_sweep_experiment(**kwargs, wip_points=[])
+
+    # 合法重复点仍按「先校验、后去重排序」处理
+    res = run_wip_sweep_experiment(**kwargs, wip_points=[2, 1, 2])
+    assert [p.wip_cap for p in res.points] == [1, 2]
+
+
+def test_t32_sweep_can_be_cancelled():
+    """取消检查生效时抛出 SimulationCancelledError，后台作业据此标记为已取消。"""
+    graph = _serial_line([360.0] * 5)
+    calls: list[int] = []
+
+    def _cancel() -> bool:
+        calls.append(1)
+        return len(calls) >= 2
+
+    with pytest.raises(SimulationCancelledError):
+        run_wip_sweep_experiment(
+            graph=graph,
+            customer_demand_per_day=60.0,
+            available_time_sec_per_day=AVAIL,
+            config=_cfg(sim_days=8.0, warmup_days=1.0, replications=5),
+            wip_points=[5, 20],
+            cancel_check=_cancel,
+        )
+
+
+def test_t32_wip_sweep_job_api(client: TestClient):
+    """异步作业全链路：启动 → 轮询 → 完成；并校验配置与作业 ID 的错误分支。"""
+    projects = client.get("/api/projects").json()
+    alt_id = projects[0]["alternatives"][0]["id"]
+    body: dict[str, Any] = {
+        "target_service_level_pct": 90.0,
+        "wip_points": [2, 8],
+        "sim_config": {"sim_days": 6, "warmup_days": 1, "replications": 2, "base_seed": 42},
+    }
+    started = client.post(f"/api/alternatives/{alt_id}/wip-sweep/jobs", json=body)
+    assert started.status_code == 202, started.text
+    job_id = started.json()["job_id"]
+
+    cur: dict[str, Any] = {}
+    for _ in range(300):
+        cur = client.get(f"/api/wip-sweep-jobs/{job_id}").json()
+        if cur["status"] in {"completed", "failed", "cancelled"}:
+            break
+        time.sleep(0.1)
+    assert cur["status"] == "completed", cur
+    assert cur["progress_pct"] == 100.0
+    assert cur["total_runs"] == 4 and cur["completed_runs"] == 4
+    result = cur["result"]
+    assert [p["wip_cap"] for p in result["points"]] == [2, 8]
+    assert result["recommendation"]["target_service_level_pct"] == 90.0
+    assert result["w0_units"] > 0 and result["rb_per_day"] > 0
+
+    # 基础配置自带 conwip → 400；conwip 缺少上限 → 422（模型校验）
+    conwip_body = {
+        **body,
+        "sim_config": {**body["sim_config"], "wip_cap_mode": "conwip", "wip_cap_units": 5},
+    }
+    assert client.post(f"/api/alternatives/{alt_id}/wip-sweep/jobs", json=conwip_body).status_code == 400
+    no_cap = {**body, "sim_config": {**body["sim_config"], "wip_cap_mode": "conwip"}}
+    rejected = client.post(f"/api/alternatives/{alt_id}/wip-sweep/jobs", json=no_cap)
+    assert rejected.status_code == 422 and "wip_cap_units" in rejected.text
+    # 空扫描点数组 → 422
+    assert client.post(f"/api/alternatives/{alt_id}/wip-sweep/jobs", json={**body, "wip_points": []}).status_code == 422
+    # 未知作业 → 404
+    assert client.get("/api/wip-sweep-jobs/does-not-exist").status_code == 404
+    assert client.post("/api/wip-sweep-jobs/does-not-exist/cancel").status_code == 404
+
+
+def test_t32_apply_candidate_clones_with_boundary_suggestion(client: TestClient):
+    """一键建方案：克隆方案并把推荐上限写入描述与制造边界内看板/缓冲的建议属性，源方案不变。"""
+    projects = client.get("/api/projects").json()
+    alt_id = projects[0]["alternatives"][0]["id"]
+    src = client.get(f"/api/alternatives/{alt_id}").json()
+    boundary_buffers = set(manufacturing_boundary_buffer_ids(VsmGraph.model_validate(src["graph"])))
+    assert boundary_buffers
+
+    created = client.post(
+        f"/api/alternatives/{alt_id}/wip-sweep/apply-candidate",
+        json={"name": "未来状态 WIP12", "recommended_wip_cap": 12},
+    )
+    assert created.status_code == 201, created.text
+    body = created.json()
+    assert body["id"] != alt_id
+    assert body["is_main"] is False
+    assert "12" in body["description"]
+
+    for node in body["graph"]["nodes"]:
+        data = node.get("data") or {}
+        if node["id"] in boundary_buffers:
+            assert data.get("wipCapSuggestion", {}).get("wipCapUnits") == 12
+        else:
+            assert "wipCapSuggestion" not in data
+
+    src_after = client.get(f"/api/alternatives/{alt_id}").json()
+    for node in src_after["graph"]["nodes"]:
+        assert "wipCapSuggestion" not in (node.get("data") or {})
+
+    # 用户给出改善说明时以用户文案为准
+    custom = client.post(
+        f"/api/alternatives/{alt_id}/wip-sweep/apply-candidate",
+        json={"name": "未来状态 WIP8", "recommended_wip_cap": 8, "description": "自定义改善说明"},
+    )
+    assert custom.status_code == 201, custom.text
+    assert custom.json()["description"] == "自定义改善说明"

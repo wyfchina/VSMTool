@@ -26,6 +26,10 @@ from backend.comparison import compare_alternatives, compare_simulations
 from backend.config import get_evidence_root
 from backend.db import get_db, get_session_factory
 from backend.excel_io import export_alternative_to_xlsx, import_xlsx_into_graph
+from backend.factory_physics import (
+    manufacturing_boundary_buffer_ids,
+    run_wip_sweep_experiment,
+)
 from backend.field_capture import (
     build_skeleton_graph,
     build_verification_checklist,
@@ -106,6 +110,9 @@ from backend.schemas import (
     Vsm4DiagramOut,
     VsmGraph,
     VsmKpiOut,
+    WipSweepApplyRequest,
+    WipSweepJobOut,
+    WipSweepRequest,
 )
 from backend.seed import (
     create_multiproduct_branch_project,
@@ -2103,6 +2110,256 @@ def cancel_simulation_job(job_id: str) -> SimJobOut:
         if job["status"] == "pending":
             job["status"] = "cancelled"
         return _job_to_out(job)
+
+
+# ---------- V1.3 T3.2：异步 WIP 控投（CONWIP）扫描实验作业 ----------
+
+# 扫描作业单线程串行执行，避免长时间占用仿真作业线程池
+_WIP_SWEEP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vsm-wip-sweep")
+_WIP_SWEEP_JOBS_LOCK = threading.Lock()
+_WIP_SWEEP_JOBS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_wip_sweep_jobs_cache() -> None:
+    """限制内存中的扫描作业数不超过 50 个，清理最旧的已完结作业。"""
+    if len(_WIP_SWEEP_JOBS) <= 50:
+        return
+    finished = [
+        (j["created_at"], jid)
+        for jid, j in _WIP_SWEEP_JOBS.items()
+        if j["status"] in {"completed", "cancelled", "failed"}
+    ]
+    finished.sort()
+    for _, jid in finished[: max(0, len(_WIP_SWEEP_JOBS) - 40)]:
+        _WIP_SWEEP_JOBS.pop(jid, None)
+
+
+def _wip_sweep_job_to_out(job: dict[str, Any]) -> WipSweepJobOut:
+    total = int(job["total_runs"])
+    comp = int(job["completed_runs"])
+    if job["status"] == "completed":
+        pct = 100.0
+    elif total <= 0:
+        pct = 0.0
+    else:
+        pct = round(min(99.0, comp / total * 100.0), 1)
+    return WipSweepJobOut(
+        job_id=job["job_id"],
+        alternative_id=job["alternative_id"],
+        status=job["status"],
+        completed_runs=comp,
+        total_runs=total,
+        progress_pct=pct,
+        result=job.get("result"),
+        error=job.get("error"),
+    )
+
+
+def _run_wip_sweep_worker(
+    job_id: str,
+    graph: VsmGraph,
+    demand: float,
+    avail_sec: float,
+    config: SimulationConfigIn,
+    products: list[ProductOut],
+    daily_sec_override: float | None,
+    cal_map: dict[str, float],
+    target_service_level_pct: float,
+    target_otd_pct: float | None,
+    wip_points: list[int] | None,
+) -> None:
+    with _WIP_SWEEP_JOBS_LOCK:
+        job = _WIP_SWEEP_JOBS.get(job_id)
+        if not job:
+            return
+        cancel_event: threading.Event = job["cancel_event"]
+        if cancel_event.is_set() or job["status"] == "cancelled":
+            job["status"] = "cancelled"
+            return
+        job["status"] = "running"
+
+    def _on_progress(done: int, total: int) -> None:
+        with _WIP_SWEEP_JOBS_LOCK:
+            j = _WIP_SWEEP_JOBS.get(job_id)
+            if j:
+                j["completed_runs"] = int(done)
+                j["total_runs"] = int(total)
+
+    try:
+        result = run_wip_sweep_experiment(
+            graph=graph,
+            customer_demand_per_day=demand,
+            available_time_sec_per_day=avail_sec,
+            config=config,
+            products=products,
+            daily_working_sec_override=daily_sec_override,
+            shift_calendars=cal_map,
+            target_service_level_pct=target_service_level_pct,
+            target_otd_pct=target_otd_pct,
+            wip_points=wip_points,
+            progress_cb=_on_progress,
+            cancel_check=cancel_event.is_set,
+        )
+        if cancel_event.is_set():
+            raise SimulationCancelledError("WIP 扫描已取消")
+        with _WIP_SWEEP_JOBS_LOCK:
+            j = _WIP_SWEEP_JOBS.get(job_id)
+            if j:
+                j["result"] = result
+                j["completed_runs"] = j["total_runs"]
+                j["status"] = "completed"
+                _prune_wip_sweep_jobs_cache()
+    except SimulationCancelledError:
+        with _WIP_SWEEP_JOBS_LOCK:
+            j = _WIP_SWEEP_JOBS.get(job_id)
+            if j:
+                j["status"] = "cancelled"
+                _prune_wip_sweep_jobs_cache()
+    except Exception as exc:
+        with _WIP_SWEEP_JOBS_LOCK:
+            j = _WIP_SWEEP_JOBS.get(job_id)
+            if j:
+                j["status"] = "failed"
+                j["error"] = f"WIP 扫描执行失败：{exc}"
+                _prune_wip_sweep_jobs_cache()
+
+
+@router.post("/alternatives/{alt_id}/wip-sweep/jobs", response_model=WipSweepJobOut, status_code=202)
+def start_wip_sweep_job(
+    alt_id: str, payload: WipSweepRequest, db: Session = Depends(get_db)
+) -> WipSweepJobOut:
+    """异步提交 WIP 控投扫描实验，立即返回 job_id 供前端轮询进度或取消。"""
+    alt = _get_alt_or_404(db, alt_id)
+    config = payload.sim_config
+    if config.warmup_days >= config.sim_days:
+        raise HTTPException(status_code=400, detail="预热天数必须小于总仿真天数")
+    if config.wip_cap_mode == "conwip":
+        raise HTTPException(
+            status_code=400,
+            detail="WIP 扫描会按每个扫描点设置上限，sim_config 请保持 wip_cap_mode='none'",
+        )
+
+    proj = _get_project_or_404(db, alt.project_id)
+    graph = VsmGraph.model_validate(json.loads(alt.graph_json))
+
+    daily_sec_override: float | None = None
+    if config.shift_calendar_id:
+        cal = db.get(ShiftCalendar, config.shift_calendar_id)
+        if cal is None or cal.project_id != proj.id:
+            raise HTTPException(status_code=404, detail="指定的班次日历不存在")
+        daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
+
+    products = [ProductOut.model_validate(p) for p in proj.products]
+    cal_map = _project_cal_map(proj)
+    job_id = str(uuid.uuid4())
+    cancel_event = threading.Event()
+    job_rec: dict[str, Any] = {
+        "job_id": job_id,
+        "alternative_id": alt.id,
+        "status": "pending",
+        "completed_runs": 0,
+        "total_runs": 0,
+        "cancel_event": cancel_event,
+        "result": None,
+        "error": None,
+        "created_at": time.monotonic(),
+    }
+    with _WIP_SWEEP_JOBS_LOCK:
+        _WIP_SWEEP_JOBS[job_id] = job_rec
+        out = _wip_sweep_job_to_out(job_rec)
+
+    _WIP_SWEEP_EXECUTOR.submit(
+        _run_wip_sweep_worker,
+        job_id,
+        graph,
+        alt.customer_demand_per_day,
+        alt.available_time_sec_per_day,
+        config,
+        products,
+        daily_sec_override,
+        cal_map,
+        payload.target_service_level_pct,
+        payload.target_otd_pct,
+        payload.wip_points,
+    )
+    return out
+
+
+@router.get("/wip-sweep-jobs/{job_id}", response_model=WipSweepJobOut)
+def get_wip_sweep_job(job_id: str) -> WipSweepJobOut:
+    with _WIP_SWEEP_JOBS_LOCK:
+        job = _WIP_SWEEP_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="WIP 扫描任务不存在或已过期")
+        return _wip_sweep_job_to_out(job)
+
+
+@router.post("/wip-sweep-jobs/{job_id}/cancel", response_model=WipSweepJobOut)
+def cancel_wip_sweep_job(job_id: str) -> WipSweepJobOut:
+    with _WIP_SWEEP_JOBS_LOCK:
+        job = _WIP_SWEEP_JOBS.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="WIP 扫描任务不存在或已过期")
+        job["cancel_event"].set()
+        if job["status"] == "pending":
+            job["status"] = "cancelled"
+        return _wip_sweep_job_to_out(job)
+
+
+@router.post(
+    "/alternatives/{alt_id}/wip-sweep/apply-candidate",
+    response_model=AlternativeOut,
+    status_code=201,
+)
+def apply_wip_sweep_candidate(
+    alt_id: str, payload: WipSweepApplyRequest, db: Session = Depends(get_db)
+) -> AlternativeOut:
+    """克隆方案并写入推荐 CONWIP 上限建议（方案描述 + 制造边界内看板/缓冲的建议属性）。"""
+    src = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, src.project_id)
+    graph = VsmGraph.model_validate(json.loads(src.graph_json))
+
+    cap = int(payload.recommended_wip_cap)
+    note = (payload.description or "").strip() or (
+        f"复制自：{src.name}；WIP 控投实验建议制造边界在制品上限 {cap} 件（CONWIP 通行卡）"
+    )
+    boundary_buffers = set(manufacturing_boundary_buffer_ids(graph))
+    for node in graph.nodes:
+        if node.id in boundary_buffers:
+            node.data = {
+                **(node.data or {}),
+                "wipCapSuggestion": {"wipCapUnits": cap, "note": note},
+            }
+
+    next_idx = max((a.sort_index for a in proj.alternatives), default=-1) + 1
+    cloned = Alternative(
+        project_id=src.project_id,
+        name=payload.name,
+        description=note,
+        is_main=False,
+        sort_index=next_idx,
+        customer_demand_per_day=src.customer_demand_per_day,
+        available_time_sec_per_day=src.available_time_sec_per_day,
+        graph_json=graph.model_dump_json(),
+    )
+    db.add(cloned)
+    db.flush()
+    vsm4 = db.scalar(
+        select(InformationFlowModel).where(InformationFlowModel.alternative_id == src.id)
+    )
+    if vsm4 is not None:
+        db.add(
+            InformationFlowModel(
+                alternative_id=cloned.id,
+                model_json=vsm4.model_json,
+                digital_score=vsm4.digital_score,
+            )
+        )
+    _copy_alternative_evidences(db, src.id, cloned.id)
+    proj.updated_at = _utcnow()
+    db.commit()
+    db.refresh(cloned)
+    return _to_alt_out(cloned)
 
 
 @router.get("/alternatives/{alt_id}/simulations", response_model=list[SimulationRunOut])

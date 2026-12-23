@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -69,7 +70,11 @@ from backend.schemas import (
     VsmGraph,
     VsmKpiOut,
     VsmNode,
+    WipSweepPointOut,
+    WipSweepRecommendationOut,
+    WipSweepResultOut,
 )
+from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
 
 PROCESS_TYPES = frozenset({"process", "assembly_process", "lead_process"})
 BUFFER_TYPES = frozenset({"inventory", "supermarket", "fifo_lane"})
@@ -2192,4 +2197,279 @@ def compute_flow_diagnostics(
         process_variability=process_variability,
         utilization_sensitivity=utilization_sensitivity,
         findings=findings,
+    )
+
+
+# ---------- V1.3 T3.2：WIP 控投（CONWIP）扫描实验 ----------
+
+# 双侧 95% 置信区间的 t 临界值（df = 1..30）；df > 30 时按大样本取 1.96
+_T_CRIT_975: dict[int, float] = {
+    1: 12.706,
+    2: 4.303,
+    3: 3.182,
+    4: 2.776,
+    5: 2.571,
+    6: 2.447,
+    7: 2.365,
+    8: 2.306,
+    9: 2.262,
+    10: 2.228,
+    11: 2.201,
+    12: 2.179,
+    13: 2.160,
+    14: 2.145,
+    15: 2.131,
+    16: 2.120,
+    17: 2.110,
+    18: 2.101,
+    19: 2.093,
+    20: 2.086,
+    21: 2.080,
+    22: 2.074,
+    23: 2.069,
+    24: 2.064,
+    25: 2.060,
+    26: 2.056,
+    27: 2.052,
+    28: 2.048,
+    29: 2.045,
+    30: 2.042,
+}
+
+# 默认扫描点：理想临界在制品 W_0 的倍数（去重递增，保底最小 1）
+WIP_SWEEP_DEFAULT_RATIOS: tuple[float, ...] = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0)
+
+# 扫描点硬边界：与 API 层 WipSweepRequest 保持同一套规则（引擎层同样严格拒绝，不截断、不强制转换）
+WIP_SWEEP_MAX_POINTS = 30
+WIP_SWEEP_MAX_UNITS = 1_000_000
+
+
+def default_wip_sweep_points(w0_units: float) -> list[int]:
+    """按 W_0 的倍数生成去重递增的整数扫描点（四舍五入，保底最小 1）。"""
+    base = max(float(w0_units), 0.0)
+    return sorted({max(1, int(math.floor(ratio * base + 0.5))) for ratio in WIP_SWEEP_DEFAULT_RATIOS})
+
+
+def _sweep_mean(values: list[float], fallback: float) -> float:
+    return sum(values) / len(values) if values else fallback
+
+
+def _ci95_halfwidth(values: list[float]) -> float:
+    """样本均值的 95% 置信区间半宽（t_{0.975, n-1} · s / √n）；样本不足 2 个时为 0。"""
+    n = len(values)
+    if n < 2:
+        return 0.0
+    mean = sum(values) / n
+    variance = sum((v - mean) ** 2 for v in values) / (n - 1)
+    t_crit = _T_CRIT_975.get(n - 1, 1.96)
+    return t_crit * math.sqrt(variance) / math.sqrt(n)
+
+
+def manufacturing_boundary_buffer_ids(graph: VsmGraph) -> list[str]:
+    """制造边界内的缓冲 / 看板节点 ID（CONWIP 通行卡上限所覆盖的范围）。"""
+    ordered = _order_material_nodes(graph)
+    net = _build_flow_net(graph, ordered)
+    if not net.nodes:
+        return []
+    return list(_manufacturing_boundary(net).buffer_ids)
+
+
+def run_wip_sweep_experiment(
+    graph: VsmGraph,
+    customer_demand_per_day: float,
+    available_time_sec_per_day: float,
+    config: SimulationConfigIn | None = None,
+    products: list[ProductOut] | None = None,
+    shift_calendars: dict[str, float] | None = None,
+    daily_working_sec_override: float | None = None,
+    target_service_level_pct: float = 95.0,
+    target_otd_pct: float | None = None,
+    wip_points: list[int] | None = None,
+    progress_cb: Callable[[int, int], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> WipSweepResultOut:
+    """对一组 WIP 上限逐点运行多复制 DES，给出达标推荐区间与瓶颈迁移摘要。
+
+    - 每个扫描点都以 ``wip_cap_mode="conwip"`` + 该点上限重新仿真，配置层保证不会出现「静默使用无上限仿真」。
+    - 停滞点（统计期内制造边界既无进入也无合格离界）显式标记，不计入推荐区间、不当作有效产能。
+    - 最高扫描点仍不达标时返回 ``target_achievable=False`` 与原因，不给出任何推荐数字。
+    - 扫描点在入口严格校验：空数组 / 超过 30 个 / 非整数 / 越界一律抛 ``ValueError``，不截断、不强制转换。
+    """
+    base_cfg = config or SimulationConfigIn()
+    if base_cfg.wip_cap_mode == "conwip":
+        raise ValueError("WIP 扫描会按每个扫描点设置上限，sim_config 请保持 wip_cap_mode='none'")
+    if base_cfg.warmup_days >= base_cfg.sim_days:
+        raise ValueError("预热天数必须小于总仿真天数")
+
+    # 扫描点严格校验（先于诊断与任何仿真计算）：与 API 层同一套边界，
+    # 不截断、不强制转换，避免绕过接口的内部调用得到与请求不同的扫描实验
+    points: list[int] | None = None
+    if wip_points is not None:
+        if not wip_points:
+            raise ValueError("wip_points 不能为空数组；需要自动生成扫描点时请不要传该字段")
+        if len(wip_points) > WIP_SWEEP_MAX_POINTS:
+            raise ValueError(f"wip_points 最多支持 {WIP_SWEEP_MAX_POINTS} 个扫描点")
+        for point in wip_points:
+            if type(point) is not int or point < 1 or point > WIP_SWEEP_MAX_UNITS:
+                raise ValueError(f"wip_points 的每个扫描点必须是 1 ~ {WIP_SWEEP_MAX_UNITS} 之间的整数")
+        points = sorted(set(wip_points))
+
+    avail_sec = float(daily_working_sec_override or available_time_sec_per_day)
+    diag = compute_flow_diagnostics(
+        graph=graph,
+        customer_demand_per_day=customer_demand_per_day,
+        available_time_sec_per_day=available_time_sec_per_day,
+        shift_calendars=shift_calendars,
+        products=products,
+        boundary="manufacturing",
+        static_basis="current",
+        effective_available_time_sec_per_day=avail_sec,
+        simulation_config=base_cfg,
+    )
+    w0 = float(diag.core.w0_units or 0.0)
+    rb = float(diag.core.rb_per_day or 0.0)
+
+    if points is None:
+        points = default_wip_sweep_points(w0)
+
+    reps = int(base_cfg.replications)
+    total_runs = len(points) * reps
+    out_points: list[WipSweepPointOut] = []
+
+    for idx, cap in enumerate(points):
+        if cancel_check is not None and cancel_check():
+            raise SimulationCancelledError("WIP 扫描已取消")
+        cfg = SimulationConfigIn.model_validate(
+            {**base_cfg.model_dump(), "wip_cap_mode": "conwip", "wip_cap_units": float(cap)}
+        )
+
+        def _on_progress(done: int, _total: int, _idx: int = idx) -> None:
+            if progress_cb is not None:
+                progress_cb(min(total_runs, _idx * reps + int(done)), total_runs)
+
+        res = run_discrete_simulation(
+            graph=graph,
+            customer_demand_per_day=customer_demand_per_day,
+            available_time_sec_per_day=available_time_sec_per_day,
+            config=cfg,
+            products=products,
+            daily_working_sec_override=daily_working_sec_override,
+            shift_calendars=shift_calendars,
+            progress_cb=_on_progress,
+            cancel_check=cancel_check,
+        )
+        if progress_cb is not None:
+            progress_cb(min(total_runs, (idx + 1) * reps), total_runs)
+
+        rep_rows = list(res.replication_summaries or [])
+        th_vals = [float(r.daily_throughput) for r in rep_rows]
+        ct_vals = [float(r.avg_lead_time_days) for r in rep_rows]
+        p95_vals = [float(r.p95_lead_time_days) for r in rep_rows]
+        mfg = (res.flow_boundaries or {}).get("manufacturing")
+        # 停滞点：统计期内制造边界既无进入也无合格离界（装配网络某支路独占通行卡的固有现象）
+        stalled = bool(mfg is not None and mfg.entries_count <= 1e-9 and mfg.exits_count <= 1e-9)
+        out_points.append(
+            WipSweepPointOut(
+                wip_cap=cap,
+                stalled=stalled,
+                th_mean=_sweep_mean(th_vals, float(res.avg_daily_throughput)),
+                th_ci95=_ci95_halfwidth(th_vals),
+                ct_mean_days=_sweep_mean(ct_vals, float(res.avg_lead_time_days)),
+                ct_ci95_days=_ci95_halfwidth(ct_vals),
+                ct_p95_days=_sweep_mean(p95_vals, float(res.p95_lead_time_days)),
+                avg_wip_observed=(
+                    float(mfg.wip_total_avg) if mfg is not None else float(res.avg_wip_units)
+                ),
+                service_level_pct=float(res.service_level_pct),
+                on_time_delivery_pct=float(res.on_time_delivery_pct),
+                final_delivery_rate_pct=res.final_delivery_rate_pct,
+                bottleneck_label=res.sim_bottleneck_label,
+                bottleneck_util_pct=float(res.sim_bottleneck_util_pct),
+                conwip_active_max_units=res.conwip_active_max_units,
+                conwip_blocked_starts=res.conwip_blocked_starts,
+            )
+        )
+
+    def _meets(point: WipSweepPointOut) -> bool:
+        if point.stalled:
+            return False
+        if point.service_level_pct < target_service_level_pct - 1e-9:
+            return False
+        if target_otd_pct is not None and point.on_time_delivery_pct < target_otd_pct - 1e-9:
+            return False
+        return True
+
+    valid = [p for p in out_points if not p.stalled]
+    hit = next((p for p in out_points if _meets(p)), None)
+    if hit is not None:
+        hit_idx = out_points.index(hit)
+        nxt = next((q for q in out_points[hit_idx + 1 :] if not q.stalled), None)
+        low = hit.wip_cap
+        # 上界取「扫描表下一档」与「20% 缓冲裕度」中较紧的一个：下一档在裕度内直接用实测档，
+        # 否则用 ceil(low × 1.2)，避免扫描点稀疏时给出过宽的推荐区间
+        margin = max(low + 1, int(math.ceil(low * 1.2)))
+        high = nxt.wip_cap if (nxt is not None and nxt.wip_cap <= margin) else margin
+        recommendation = WipSweepRecommendationOut(
+            target_achievable=True,
+            wip_cap_low=low,
+            wip_cap_high=high,
+            reason=None,
+            target_service_level_pct=target_service_level_pct,
+            target_otd_pct=target_otd_pct,
+        )
+    else:
+        demand = max(float(customer_demand_per_day), 0.0)
+        if not valid:
+            reason = (
+                "所有扫描点均停滞（统计期内制造边界无进入与产出），"
+                "请提高扫描上限或检查装配合流支路平衡"
+            )
+        elif rb > 0 and demand > rb + 1e-9:
+            reason = (
+                f"需求 {demand:g} 件/天 超过瓶颈有效产能上限 r_b = {rb:.2f} 件/天，"
+                "限 WIP 无法解决产能不足"
+            )
+        else:
+            reason = "最高扫描点仍未达到目标交付率，请提高扫描上限或先解决产能与波动问题"
+        recommendation = WipSweepRecommendationOut(
+            target_achievable=False,
+            wip_cap_low=None,
+            wip_cap_high=None,
+            reason=reason,
+            target_service_level_pct=target_service_level_pct,
+            target_otd_pct=target_otd_pct,
+        )
+
+    shifts: list[str] = []
+    prev_label: str | None = None
+    for point in out_points:
+        if point.stalled or not point.bottleneck_label:
+            continue
+        if prev_label is not None and point.bottleneck_label != prev_label:
+            shifts.append(
+                f"上限 {point.wip_cap} 件：瓶颈由「{prev_label}」迁移到「{point.bottleneck_label}」"
+                f"（利用率 {point.bottleneck_util_pct:.1f}%）"
+            )
+        prev_label = point.bottleneck_label
+
+    notes: list[str] = [
+        f"静态理想临界在制品 W_0 = {w0:.2f} 件，瓶颈有效产能上限 r_b = {rb:.2f} 件/天",
+        "avg_wip_observed 为制造边界时间平均在制品（与 W_0 同口径）",
+        "service_level_pct 为即时满足率（欠交补交不计入）；需要含补交口径时看 final_delivery_rate_pct",
+    ]
+    if any(node.type == "assembly_process" for node in graph.nodes):
+        notes.append(
+            "装配合流按 1 / proc_unit_factor 计入通行卡占用，口径偏保守；极小上限下可能出现停滞点"
+        )
+    if any(point.stalled for point in out_points):
+        notes.append("存在停滞点（统计期内无进入与产出）：不计入推荐区间，也不得当作有效产能")
+
+    return WipSweepResultOut(
+        boundary="manufacturing",
+        w0_units=round(w0, 6),
+        rb_per_day=round(rb, 6),
+        points=out_points,
+        recommendation=recommendation,
+        bottleneck_shifts=shifts,
+        notes=notes,
     )
