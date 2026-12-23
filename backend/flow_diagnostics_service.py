@@ -207,6 +207,13 @@ def build_flow_diagnostics_for_alternative(
 
     sim_result = load_stored_sim_result(json.loads(run.result_json))
     snap = db.get(InputSnapshot, run.snapshot_id) if run.snapshot_id else None
+    # V1.2 T2.2：波动性推导需要该次仿真的配置（ct_cv / mttr_min / 是否启用故障）；
+    # 配置缺失或无法解析时按静态默认值计算（compute_flow_diagnostics 内部仅在采用仿真运行点时使用）
+    sim_config: SimulationConfigIn | None = None
+    try:
+        sim_config = SimulationConfigIn.model_validate(json.loads(run.config_json or "{}"))
+    except (ValidationError, json.JSONDecodeError, TypeError, ValueError):
+        sim_config = None
 
     base_graph = current_graph
     base_demand = alt.customer_demand_per_day
@@ -276,4 +283,5 @@ def build_flow_diagnostics_for_alternative(
         input_changed_reasons=reasons,
         data_source_note=note,
         effective_available_time_sec_per_day=effective_avail,
+        simulation_config=sim_config,
     )

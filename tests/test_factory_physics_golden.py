@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -15,10 +16,22 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
-from backend.factory_physics import FLOW_BASIS_CURRENT, compute_flow_diagnostics, evaluate_at_wip
-from backend.kpi_engine import calculate_vsm_kpis
+from backend.factory_physics import (
+    FLOW_BASIS_CURRENT,
+    build_benchmark_curves,
+    compute_flow_diagnostics,
+    evaluate_at_wip,
+)
+from backend.field_capture import build_skeleton_graph
+from backend.kpi_engine import calculate_vsm_kpis, vut_queue_sec
 from backend.routes import _load_stored_sim_result
-from backend.schemas import ProductOut, SimulationConfigIn, VsmGraph
+from backend.schemas import (
+    FieldCapturePayload,
+    FieldCardIn,
+    ProductOut,
+    SimulationConfigIn,
+    VsmGraph,
+)
 from backend.seed import build_multiproduct_branch_graph
 from backend.sim_engine import run_discrete_simulation
 
@@ -303,9 +316,10 @@ def test_g5_assembly_merge_is_restricted():
     assert d.core.t0_basis == "critical_path"
     assert d.unit_basis_note == "按 BOM 折算成品等价件"
 
-    # 受限口径下只有 force_curves 才给当前 WIP 的基准点
+    # 受限口径下只有 force_curves 才给当前 WIP 的基准点与三条基准曲线
     forced = compute_flow_diagnostics(_g5_graph(), 200.0, AVAIL, force_curves=True)
     assert forced.benchmark_at_current_wip is not None
+    assert 40 <= len(forced.curves) <= 60
 
 
 # ---------- G6：缺新字段的历史仿真 JSON ----------
@@ -420,7 +434,14 @@ def test_flow_diagnostics_api(client: TestClient):
     assert body["littles_law"]["status"] == "skipped_static"
     assert body["core"]["rb_per_day"] > 0
     assert body["core"]["w0_units"] > 0
-    assert body["curves"] == []
+    # T2.1：适用性门禁通过时返回三条基准曲线采样点（40–60 点、严格递增、含 W0 与当前在制品插点）；
+    # 受限口径默认仍为 []（见 G5）
+    assert body["applicability"]["level"] in {"high", "reference"}
+    assert 40 <= len(body["curves"]) <= 60
+    curve_wips = [p["wip"] for p in body["curves"]]
+    assert all(curve_wips[i] < curve_wips[i + 1] for i in range(len(curve_wips) - 1))
+    assert any(abs(w - body["core"]["w0_units"]) < 1e-6 for w in curve_wips)
+    assert any(abs(w - max(1.0, body["core"]["wip_units"])) < 1e-6 for w in curve_wips)
 
     # 跑一次仿真后自动关联最新记录
     sim = client.post(
@@ -458,3 +479,237 @@ def test_flow_diagnostics_api(client: TestClient):
         json={"boundary": "custom_range", "subrange_start_id": "proc-weld", "subrange_end_id": "nope"},
     )
     assert r4.status_code == 400
+
+
+# ---------- V1.2 T2.3：数学黄金案例 G17–G19 ----------
+
+
+def test_g17_three_curves_exact_values():
+    """G17：r_b = 10 件/h、T0 = 0.5 h、W0 = 5、WIP = 20 的三曲线数值精确核验。"""
+    rb_per_day = 10.0 * 24.0  # 10 件/h
+    t0_days = 0.5 / 24.0  # 0.5 h
+    assert rb_per_day * t0_days == pytest.approx(5.0)  # W0 = 5
+
+    vals = evaluate_at_wip(rb_per_day, t0_days, 20.0)
+    # Best：TH = 10.00 件/h，CT = 2.00 h
+    assert vals["th_best"] / 24.0 == pytest.approx(10.0)
+    assert vals["ct_best_days"] * 24.0 == pytest.approx(2.0)
+    # PWC：TH = 8.33 ± 0.01 件/h，CT = 2.40 ± 0.01 h
+    assert abs(vals["th_pwc"] / 24.0 - 8.33) < 0.01
+    assert abs(vals["ct_pwc_days"] * 24.0 - 2.40) < 0.01
+    # Worst：TH = 2.00 件/h，CT = 10.00 h
+    assert vals["th_worst"] / 24.0 == pytest.approx(2.0)
+    assert vals["ct_worst_days"] * 24.0 == pytest.approx(10.0)
+
+    # T2.1：曲线在当前在制品处强制插点，数值与公式一致
+    points = {round(p.wip, 6): p for p in build_benchmark_curves(rb_per_day, t0_days, 20.0)}
+    at_wip = points[20.0]
+    assert at_wip.th_best / 24.0 == pytest.approx(10.0)
+    assert at_wip.ct_best_days * 24.0 == pytest.approx(2.0)
+    assert at_wip.ct_pwc_days * 24.0 == pytest.approx(2.40, abs=0.01)
+
+
+def test_g18_vut_single_and_multi_machine():
+    """G18：单机 VUT 精确核验（3.75 / 10.0 / 22.5 / 47.5 分钟）；多机台显著更小且随利用率单调。"""
+    te_sec = 600.0  # 10 分钟
+    for u, minutes in ((0.6, 3.75), (0.8, 10.0), (0.9, 22.5), (0.95, 47.5)):
+        q = vut_queue_sec(0.5, 0.5, u, 1, te_sec)
+        assert q is not None
+        assert abs(q / 60.0 - minutes) < 0.01
+
+    prev_single = prev_multi = 0.0
+    for u in (0.5, 0.6, 0.7, 0.8, 0.9, 0.95):
+        q_single = vut_queue_sec(0.5, 0.5, u, 1, te_sec)
+        q_multi = vut_queue_sec(0.5, 0.5, u, 2, te_sec)
+        assert q_single is not None and q_multi is not None
+        assert q_multi < q_single
+        assert q_single > prev_single
+        assert q_multi > prev_multi
+        prev_single, prev_multi = q_single, q_multi
+
+    # 利用率 ≥ 99%：稳态公式发散，不给估算
+    assert vut_queue_sec(0.5, 0.5, 0.99, 1, te_sec) is None
+
+
+def test_g19_stopwatch_samples_cv0():
+    """G19：现场秒表样本自动算 CV_0（field_capture 导入 → 流动诊断）。"""
+    payload = FieldCapturePayload(
+        factoryName="测试工厂",
+        productFamily="壳体",
+        cards=[
+            FieldCardIn(
+                id="c1",
+                kind="process",
+                name="机加工",
+                ctSamplesSec=[10, 12, 8, 14, 6],
+                machines=1,
+                operators=1,
+            )
+        ],
+    )
+    graph, card_map = build_skeleton_graph(payload)
+    node_id = card_map["c1"]
+    node = next(n for n in graph.nodes if n.id == node_id)
+    assert node.data["fieldCtSamplesSec"] == [10.0, 12.0, 8.0, 14.0, 6.0]
+
+    d = compute_flow_diagnostics(graph, 400.0, AVAIL)
+    row = next(r for r in d.process_variability if r.node_id == node_id)
+    assert row.cv0_source == "stopwatch_samples"
+    assert row.cv0_sample_count == 5
+    samples = [10.0, 12.0, 8.0, 14.0, 6.0]
+    mean = sum(samples) / len(samples)
+    expected = math.sqrt(sum((x - mean) ** 2 for x in samples) / (len(samples) - 1)) / mean
+    assert row.cv0 == pytest.approx(expected, abs=1e-6)
+    assert row.cv0 == pytest.approx(0.316, abs=1e-3)
+
+
+# ---------- V1.2 T2.2 行为：实测 vs 静态回退、样本下限、发散保护与新诊断 ----------
+
+
+def test_t22_des_online_cv_and_static_fallback():
+    """有仿真：CV_a 取实测值、CV_0 回退到该次仿真配置；无仿真：走 linking equation。"""
+    graph = _serial_line([600.0, 900.0])
+    cfg = _cfg(sim_days=20.0, warmup_days=3.0, replications=2)
+    cfg.ct_cv = 0.3
+    sim = run_discrete_simulation(graph, 80.0, AVAIL, cfg)
+    by_id = {p.node_id: p for p in sim.process_metrics}
+    assert by_id["p1"].sim_cv_e is not None and by_id["p1"].sim_cv_e > 0
+    assert by_id["p2"].sim_cv_a is not None and by_id["p2"].sim_cv_a > 0
+    assert by_id["p2"].sim_cv_d is not None and by_id["p2"].sim_cv_d > 0
+
+    d = compute_flow_diagnostics(graph, 80.0, AVAIL, simulation=sim, simulation_config=cfg)
+    rows = {r.node_id: r for r in d.process_variability}
+    assert rows["p2"].cv_a_source == "simulation"
+    assert rows["p2"].cv_a == pytest.approx(rows["p2"].sim_cv_a, abs=1e-6)
+    assert rows["p1"].cv0_source == "global_default"
+    assert rows["p1"].cv0 == pytest.approx(0.3, abs=1e-6)
+    # 无故障、无换型：解析 CV_e 等于 CV_0，另两项分解为 0
+    assert rows["p1"].cv_e == pytest.approx(0.3, abs=1e-6)
+    assert set(rows["p1"].cv_e_breakdown) == {"cv0_sq", "breakdown_sq", "changeover_sq"}
+    assert rows["p1"].cv_e_breakdown["breakdown_sq"] == 0.0
+    assert rows["p1"].cv_e_breakdown["changeover_sq"] == 0.0
+
+    static = compute_flow_diagnostics(graph, 80.0, AVAIL)
+    srows = {r.node_id: r for r in static.process_variability}
+    assert srows["p1"].cv_a_source == "static_first_process"
+    assert srows["p1"].cv_a == pytest.approx(0.5, abs=1e-6)
+    assert srows["p2"].cv_a_source == "static_linking"
+    assert srows["p1"].sim_cv_a is None and srows["p1"].sim_cv_e is None
+    assert srows["p1"].cv0_source == "global_default"
+    assert srows["p1"].cv0 == pytest.approx(0.10, abs=1e-6)
+
+
+def test_t22_cv_sample_floor_and_unstable_queue():
+    """样本不足（n < 5）不输出 CV；利用率 ≥ 99% 标 queue_unstable 且不给排队估算。"""
+    # 无供应商计划（无限入口）+ 每天 1 件：2 天内每台机最多 2 件，全部 CV 样本不足 5
+    slow = VsmGraph.model_validate(
+        {
+            "nodes": [
+                _buffer("b0", 0.0),
+                _process("p1", 28800.0),
+                _buffer("b1", 0.0),
+                _process("p2", 28800.0),
+                _customer("cust"),
+            ],
+            "edges": [
+                _edge("e-b0-p1", "b0", "p1"),
+                _edge("e-p1-b1", "p1", "b1"),
+                _edge("e-b1-p2", "b1", "p2"),
+                _edge("e-p2-cust", "p2", "cust"),
+            ],
+        }
+    )
+    cfg = _cfg(sim_days=2.0, warmup_days=0.0, replications=1)
+    cfg.ct_cv = 0.3
+    sim = run_discrete_simulation(slow, 80.0, AVAIL, cfg)
+    by_id = {p.node_id: p for p in sim.process_metrics}
+    for pid in ("p1", "p2"):
+        assert by_id[pid].sim_cv_a is None
+        assert by_id[pid].sim_cv_e is None
+        assert by_id[pid].sim_cv_d is None
+
+    # 静态过载：利用率 ≥ 99% 时不给排队估算
+    overloaded = compute_flow_diagnostics(_serial_line([600.0, 900.0]), 80.0, AVAIL)
+    assert overloaded.process_variability
+    for row in overloaded.process_variability:
+        assert row.utilization_pct >= 99.0
+        assert row.queue_unstable is True
+        assert row.estimated_queue_sec is None
+        assert row.queue_share_pct == 0.0
+
+
+def test_t22_variability_and_tail_risk_findings():
+    """波动放大排队只命中高负荷工序；观测前置期 P95/平均 ≥ 1.8 时报长尾风险。"""
+    graph = _serial_line([600.0, 900.0])
+    p2 = next(n for n in graph.nodes if n.id == "p2")
+    p2.data["processCtCv"] = 0.6
+    d = compute_flow_diagnostics(graph, 28.8, AVAIL)
+    rows = {r.node_id: r for r in d.process_variability}
+
+    assert rows["p2"].cv0_source == "node_config"
+    assert rows["p2"].cv0 == pytest.approx(0.6, abs=1e-6)
+    assert rows["p2"].utilization_pct == pytest.approx(90.0, abs=0.5)
+    assert rows["p2"].queue_unstable is False
+    assert rows["p2"].estimated_queue_sec is not None
+    assert rows["p2"].estimated_queue_sec / rows["p2"].te_sec >= 2.0
+    assert rows["p1"].utilization_pct < 85.0
+
+    amp = [f for f in d.findings if f.code == "variability_queue_amplification"]
+    assert len(amp) == 1
+    assert amp[0].related_node_ids == ["p2"]
+    assert amp[0].severity == "warning"
+
+    # 敏感度曲线：目标工序 = 排队估算最重者，且随利用率单调递增
+    sens = d.utilization_sensitivity
+    assert sens
+    assert all(p.node_id == "p2" for p in sens)
+    assert all(sens[i].estimated_queue_sec < sens[i + 1].estimated_queue_sec for i in range(len(sens) - 1))
+
+    # 长尾风险：换型 + 故障使观测前置期分布右偏
+    tail_graph = _serial_line([600.0, 900.0])
+    for node in tail_graph.nodes:
+        if node.id == "p2":
+            node.data["changeoverTimeSec"] = 1800.0
+            node.data["batchSize"] = 5.0
+            node.data["uptimePct"] = 60.0
+    cfg = _cfg(sim_days=20.0, warmup_days=3.0, replications=3)
+    cfg.ct_cv = 0.5
+    cfg.enable_breakdowns = True
+    cfg.mttr_min = 240.0
+    sim = run_discrete_simulation(tail_graph, 20.0, AVAIL, cfg)
+    d2 = compute_flow_diagnostics(tail_graph, 20.0, AVAIL, simulation=sim, simulation_config=cfg)
+    assert d2.core.ct_days and d2.core.ct_p95_days
+    assert d2.core.ct_p95_days / d2.core.ct_days >= 1.8
+    tail = [f for f in d2.findings if f.code == "lead_time_tail_risk"]
+    assert len(tail) == 1
+    assert tail[0].severity == "warning"
+    assert tail[0].evidence["p95_to_avg_ratio"] >= 1.8
+
+
+def test_t22_legacy_sim_has_no_measured_variability():
+    """旧口径历史结果：没有实测 CV，波动性按静态推导，也不进入长尾诊断。"""
+    graph = _serial_line([600.0, 900.0])
+    sim = run_discrete_simulation(graph, 80.0, AVAIL, _cfg(sim_days=5.0, warmup_days=1.0, replications=1))
+    raw = json.loads(sim.model_dump_json())
+    for key in (
+        "flow_metrics_basis",
+        "lead_time_basis",
+        "system_avg_wip_units",
+        "in_process_avg_wip_units",
+        "flow_boundaries",
+    ):
+        raw.pop(key, None)
+    for pm in raw.get("process_metrics", []):
+        pm.pop("avg_in_process_wip", None)
+        pm.pop("sim_cv_a", None)
+        pm.pop("sim_cv_e", None)
+        pm.pop("sim_cv_d", None)
+
+    legacy = _load_stored_sim_result(raw)
+    assert legacy.lead_time_basis == "legacy"
+    d = compute_flow_diagnostics(graph, 80.0, AVAIL, simulation=legacy)
+    assert d.process_variability
+    for row in d.process_variability:
+        assert row.sim_cv_a is None and row.sim_cv_e is None and row.sim_cv_d is None
+        assert row.cv_a_source != "simulation"
+    assert all(f.code != "lead_time_tail_risk" for f in d.findings)

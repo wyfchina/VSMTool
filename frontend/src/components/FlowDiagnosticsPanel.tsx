@@ -10,6 +10,13 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import { useVsmStore } from '../store/useVsmStore';
+import { FlowBenchmarkChart } from './FlowBenchmarkChart';
+import {
+  CV0_SOURCE_LABEL,
+  CV_A_SOURCE_LABEL,
+  VariabilityQueueChart,
+  fmtSec,
+} from './VariabilityQueueChart';
 import type {
   FlowBalanceStatus,
   FlowBoundaryKind,
@@ -235,6 +242,12 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
   const applicability = data?.applicability;
   // 旧口径历史结果只读展示：不参与基准比较，也不参与依赖仿真工序统计的动态诊断
   const isLegacy = core?.in_process_basis === 'legacy';
+  // V1.2 T2.1：当前实际点按口径择一绘制（后端不同时返回静态与仿真两套实际值）
+  const actualPoint = core
+    ? { wip: core.wip_units, thPerDay: core.th_per_day, ctDays: core.ct_days }
+    : null;
+  const staticPoint = data?.data_source_mode === 'static_estimate' ? actualPoint : null;
+  const simPoint = data?.data_source_mode === 'simulation' ? actualPoint : null;
 
   const handleLocate = (nodeId: string) => {
     useVsmStore.getState().setSelectedNode(nodeId);
@@ -640,6 +653,108 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
                   )}
               </>
             )}
+          </div>
+
+          {/* 三基准曲线（V1.2 T2.1）：TH / CT 随在制品变化 */}
+          <div className="card-block">
+            <div className="card-header">
+              <h3>三基准曲线</h3>
+              <span className="vsm-badge badge-muted">
+                {data.curves.length > 0 ? `${data.curves.length} 个采样点` : '不适用'}
+              </span>
+            </div>
+            <FlowBenchmarkChart
+              curves={data.curves}
+              staticPoint={staticPoint}
+              simPoint={simPoint}
+              demandPerDay={core.customer_demand_per_day}
+              w0={core.w0_units}
+              availSec={availSec}
+              unit={unit}
+            />
+          </div>
+
+          {/* 波动性与排队估算（V1.2 T2.2） */}
+          <div className="card-block">
+            <div className="card-header">
+              <h3>波动性与排队估算</h3>
+              <span className="vsm-badge badge-muted">{data.process_variability.length} 道工序</span>
+            </div>
+            <VariabilityQueueChart
+              rows={data.process_variability}
+              sensitivity={data.utilization_sensitivity}
+            />
+            {data.process_variability.length > 0 && (
+              <div className="table-scroll" style={{ marginTop: 8 }}>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>工序</th>
+                      <th>利用率</th>
+                      <th>CV₀（来源）</th>
+                      <th>CV_e</th>
+                      <th>CV_a（来源）</th>
+                      <th>估算排队</th>
+                      <th>排队占比</th>
+                      <th>实测 CV_a / CV_e / CV_d</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.process_variability.map((row) => (
+                      <tr key={row.node_id} className={row.queue_unstable ? 'row-danger' : undefined}>
+                        <td>
+                          <button
+                            type="button"
+                            className="btn-secondary snapshot-bar-btn"
+                            onClick={() => handleLocate(row.node_id)}
+                            title="在画布中选中该节点"
+                          >
+                            <LocateFixed size={12} />
+                            {row.label}
+                          </button>
+                          <span className="text-muted">（{row.machines} 台）</span>
+                        </td>
+                        <td>{pct(row.utilization_pct)}</td>
+                        <td>
+                          {row.cv0.toFixed(3)}
+                          <span className="text-muted">
+                            （{CV0_SOURCE_LABEL[row.cv0_source] ?? row.cv0_source}
+                            {row.cv0_sample_count ? `，${row.cv0_sample_count} 个样本` : ''}）
+                          </span>
+                        </td>
+                        <td
+                          title={`方差构成：纯加工 ${(row.cv_e_breakdown?.cv0_sq ?? 0).toFixed(4)} · 故障 ${(
+                            row.cv_e_breakdown?.breakdown_sq ?? 0
+                          ).toFixed(4)} · 换型 ${(row.cv_e_breakdown?.changeover_sq ?? 0).toFixed(4)}`}
+                        >
+                          {row.cv_e.toFixed(3)}
+                        </td>
+                        <td>
+                          {row.cv_a.toFixed(3)}
+                          <span className="text-muted">
+                            （{CV_A_SOURCE_LABEL[row.cv_a_source] ?? row.cv_a_source}）
+                          </span>
+                        </td>
+                        <td>{row.queue_unstable ? '发散（利用率 ≥ 99%）' : fmtSec(row.estimated_queue_sec)}</td>
+                        <td>{row.queue_unstable ? '—' : pct(row.queue_share_pct)}</td>
+                        <td>
+                          {row.sim_cv_a === null && row.sim_cv_e === null && row.sim_cv_d === null
+                            ? '—'
+                            : `${row.sim_cv_a === null ? '—' : row.sim_cv_a.toFixed(3)} / ${
+                                row.sim_cv_e === null ? '—' : row.sim_cv_e.toFixed(3)
+                              } / ${row.sim_cv_d === null ? '—' : row.sim_cv_d.toFixed(3)}`}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <p className="muted-note" style={{ maxWidth: 'none', marginTop: 8 }}>
+              排队估算采用多机台 VUT 稳态近似（CT_q ≈ ((CV_a² + CV_e²)/2) ·
+              u^(√(2(m+1))−1)/(m(1−u)) · t_e），仅在利用率低于 99% 时给出；
+              CV₀ 优先取现场秒表样本（至少 3 个正样本），其次节点手工指定，最后取仿真配置或默认 0.10。
+            </p>
           </div>
 
           {/* 自动诊断 */}

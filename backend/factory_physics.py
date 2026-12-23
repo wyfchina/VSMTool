@@ -9,8 +9,8 @@
 瓶颈速率 r_b（单品种取边界内网络最大流，多品种取固定配比满载上限 λmax × D）、临界在制品 W0。
 动态侧只复用与请求边界身份（类型、起止、包含节点）完全一致、且统计口径为
 ``FLOW_BASIS_CURRENT`` 的仿真结果；历史结果（缺新字段 / 旧口径）按旧口径降级展示，
-不参与流量守恒与利特尔检验。V1.1.1 只输出基础诊断规则与当前 WIP 下的三类基准点，
-三条基准曲线与波动性拆解留给 V1.2。
+不参与流量守恒与利特尔检验。V1.1.1 输出基础诊断规则与当前 WIP 下的三类基准点；
+V1.2 T2.1 起输出三条基准曲线采样点（``curves``，受限口径默认留空），波动性拆解见 T2.2。
 
 V1.1.1 独立审核整改（见 docs/factory-physics-dev-plan.md）：
 - T1.9 无输入快照且无法核验输入一致性时，不使用历史仿真运行点，只按当前画布做静态诊断；
@@ -28,12 +28,14 @@ V1.1.1 收尾复审整改：
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from backend.kpi_engine import (
     MATERIAL_FLOW_KINDS,
+    QUEUE_UNSTABLE_UTILIZATION,
     _build_product_catalog,
     _collect_node_capacities,
     _compute_bom_multipliers,
@@ -45,9 +47,11 @@ from backend.kpi_engine import (
     _resolve_node_accepted_products,
     _to_float,
     calculate_vsm_kpis,
+    vut_queue_sec,
 )
 from backend.schemas import (
     BenchmarkAtWipOut,
+    BenchmarkCurvePointOut,
     CurveApplicabilityOut,
     FlowBalanceOut,
     FlowBoundaryKind,
@@ -57,8 +61,11 @@ from backend.schemas import (
     FlowDiagnosticsOut,
     LittlesLawCheckOut,
     ProcessMetricOut,
+    ProcessVariabilityOut,
     ProductOut,
+    SimulationConfigIn,
     SimulationResultOut,
+    UtilSensitivityPointOut,
     VsmGraph,
     VsmKpiOut,
     VsmNode,
@@ -867,6 +874,340 @@ def evaluate_at_wip(rb_per_day: float, t0_days: float, wip_units: float) -> dict
     }
 
 
+# 基准曲线采样点数（40–60 之间，另在 W0 与当前在制品处强制插点）
+CURVE_BASE_SAMPLES = 48
+
+
+def build_benchmark_curves(
+    rb_per_day: float, t0_days: float, current_wip: float
+) -> list[BenchmarkCurvePointOut]:
+    """三类基准曲线（Best / PWC / Worst）在 w ∈ [1, w_max] 上的采样点（V1.2 T2.1）。
+
+    横轴上限 w_max = max(4·W0, 1.4·当前在制品, 10)；等距采样后**在 W0 与当前在制品处强制插点**，
+    保证 Best / PWC 曲线在 W0 处的折点精确（Best 的 CT 与 TH 都在 W0 处转折）。
+    """
+    if rb_per_day <= 0 or t0_days <= 0:
+        return []
+    w0 = rb_per_day * t0_days
+    wip_now = max(1.0, current_wip)
+    w_max = max(4.0 * w0, 1.4 * wip_now, 10.0)
+    xs = [1.0 + (w_max - 1.0) * i / (CURVE_BASE_SAMPLES - 1) for i in range(CURVE_BASE_SAMPLES)]
+    xs.extend([w0, wip_now])
+    samples: list[float] = []
+    for x in sorted(v for v in xs if 1.0 <= v <= w_max):
+        if samples and x - samples[-1] <= 1e-6:
+            continue
+        samples.append(x)
+
+    points: list[BenchmarkCurvePointOut] = []
+    for w in samples:
+        vals = evaluate_at_wip(rb_per_day, t0_days, w)
+        points.append(
+            BenchmarkCurvePointOut(
+                wip=round(w, 6),
+                th_best=round(vals["th_best"], 6),
+                th_pwc=round(vals["th_pwc"], 6),
+                th_worst=round(vals["th_worst"], 6),
+                ct_best_days=round(vals["ct_best_days"], 9),
+                ct_pwc_days=round(vals["ct_pwc_days"], 9),
+                ct_worst_days=round(vals["ct_worst_days"], 9),
+            )
+        )
+    return points
+
+
+# ---------- V1.2 T2.2：波动性（CV_0 / CV_e / CV_a）与多机台 VUT 排队 ----------
+
+# 无仿真配置时 CV_0 的全局默认（与 SimulationConfigIn.ct_cv 默认一致）
+CV0_DEFAULT = 0.10
+# 无仿真配置时的 MTTR 默认（分钟，与 SimulationConfigIn.mttr_min 默认一致）
+MTTR_DEFAULT_MIN = 20.0
+# 修复时间变异系数 c_r 与换型自身变异 c_co（规格 2.5(2)）
+CV_REPAIR_C = 1.0
+CV_CHANGEOVER_C = 0.25
+# 静态首工序到达变异：默认 0.5；供应商准交率 < 95% 时上调，上限 1.5（规格 2.5(3)）
+CV_A_FIRST_DEFAULT = 0.5
+CV_A_FIRST_MAX = 1.5
+# 利用率-排队敏感度曲线采样点（规格 2.5(4)）
+UTIL_SENSITIVITY_GRID = (0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.93, 0.95, 0.97)
+# variability_queue_amplification 触发阈值（规格 2.6）
+QUEUE_AMPLIFICATION_UTIL_PCT = 85.0
+QUEUE_AMPLIFICATION_CV_E = 0.5
+QUEUE_AMPLIFICATION_QUEUE_MULTIPLE = 2.0
+# lead_time_tail_risk 触发阈值（规格 2.6）
+TAIL_RISK_RATIO = 1.8
+
+
+def _resolve_cv0(data: dict[str, Any], cfg_ct_cv: float | None) -> tuple[float, str, int | None]:
+    """单工序纯加工变异系数 CV_0（规格 2.5(1) 三级优先级）。
+
+    1. ``fieldCtSamplesSec`` 为长度 ≥ 3 的正数列表 → 样本标准差 / 均值（``stopwatch_samples``）；
+    2. ``processCtCv`` 显式设置且 ≥ 0 → 直接采用（``node_config``）；
+    3. 仿真配置 ``ct_cv``，无仿真时用默认 0.10（``global_default``）。
+    """
+    samples = data.get("fieldCtSamplesSec")
+    if isinstance(samples, list) and len(samples) >= 3:
+        vals = [_to_float(x, 0.0) for x in samples]
+        if all(v > 0 for v in vals):
+            n = len(vals)
+            mean = sum(vals) / n
+            if mean > 0:
+                var = sum((v - mean) ** 2 for v in vals) / (n - 1)
+                return math.sqrt(var) / mean, "stopwatch_samples", n
+    node_cv = _to_float(data.get("processCtCv"), -1.0)
+    if node_cv >= 0:
+        return node_cv, "node_config", None
+    if cfg_ct_cv is not None:
+        return max(0.0, float(cfg_ct_cv)), "global_default", None
+    return CV0_DEFAULT, "global_default", None
+
+
+def _resolve_mttr_sec(data: dict[str, Any], cfg_mttr_min: float | None) -> float:
+    """故障平均修复时间（秒）：节点 ``mttrSec``（引擎实际读取）> 节点 ``mttrMin`` > 仿真配置 > 默认。"""
+    node_sec = _to_float(data.get("mttrSec"), 0.0)
+    if node_sec > 0:
+        return node_sec
+    node_min = _to_float(data.get("mttrMin"), 0.0)
+    if node_min > 0:
+        return node_min * 60.0
+    return (cfg_mttr_min if cfg_mttr_min is not None else MTTR_DEFAULT_MIN) * 60.0
+
+
+def _cv_e_terms(
+    cv0: float,
+    t0_sec: float,
+    availability: float,
+    co_sec: float,
+    batch: float,
+    mttr_sec: float,
+    breakdowns_on: bool,
+) -> tuple[float, dict[str, float]]:
+    """有效加工变异系数 CV_e 及三项方差贡献（规格 2.5(2)）。
+
+    故障项 (1 + c_r²)·A(1 − A)·MTTR / t0；换型项 [p_co(1 − p_co)CO² + p_co(c_co·CO)²] / t_e,base²，
+    其中 p_co = 1 / B、t_e,base = t0 / A + CO / B。
+    """
+    a = min(1.0, max(0.05, availability))
+    bd_sq = 0.0
+    if breakdowns_on and a < 0.9999 and t0_sec > 0 and mttr_sec > 0:
+        bd_sq = (1.0 + CV_REPAIR_C**2) * a * (1.0 - a) * mttr_sec / t0_sec
+    co_sq = 0.0
+    if co_sec > 0 and batch >= 1:
+        p_co = 1.0 / batch
+        te_base = t0_sec / a + co_sec / batch
+        if te_base > 0:
+            co_sq = (
+                p_co * (1.0 - p_co) * co_sec**2 + p_co * (CV_CHANGEOVER_C * co_sec) ** 2
+            ) / (te_base**2)
+    cv_e = math.sqrt(cv0**2 + bd_sq + co_sq)
+    return cv_e, {
+        "cv0_sq": round(cv0**2, 6),
+        "breakdown_sq": round(bd_sq, 6),
+        "changeover_sq": round(co_sq, 6),
+    }
+
+
+def _static_cv_d(cv_a: float, cv_e: float, utilization: float, machines: int) -> float:
+    """上游离去变异（Linking Equation，规格 2.5(3)）：CV_d² ≈ (1−u²)CV_a² + u²(CV_e²/√m + 1 − 1/√m)。"""
+    m = max(1, machines)
+    u = min(1.0, max(0.0, utilization))
+    root_m = math.sqrt(m)
+    return math.sqrt(
+        max(0.0, (1.0 - u**2) * cv_a**2 + u**2 * (cv_e**2 / root_m + 1.0 - 1.0 / root_m))
+    )
+
+
+def _upstream_supplier_reliability(graph: VsmGraph, pid: str) -> float | None:
+    """工序上游供应商的最低准交率（0–1）；上游没有供应商时返回 None。
+
+    只穿透非工序节点（缓冲 / 运输）回溯，遇到工序即停止，避免把上游工序的供应商算进来。
+    """
+    rev: dict[str, list[str]] = defaultdict(list)
+    for edge in graph.edges:
+        if str((edge.data or {}).get("flowKind", "push")) not in MATERIAL_FLOW_KINDS:
+            continue
+        rev[edge.target].append(edge.source)
+    node_map = {n.id: n for n in graph.nodes}
+    seen = {pid}
+    queue = deque([pid])
+    rels: list[float] = []
+    while queue:
+        cur = queue.popleft()
+        for src in rev.get(cur, []):
+            if src in seen:
+                continue
+            seen.add(src)
+            node = node_map.get(src)
+            if node is None:
+                continue
+            if node.type == "supplier":
+                rel = _to_float((node.data or {}).get("reliabilityPct"), 100.0) / 100.0
+                rels.append(min(1.0, max(0.0, rel)))
+            elif node.type not in PROCESS_TYPES:
+                queue.append(src)
+    return min(rels) if rels else None
+
+
+def _first_process_cv_a(graph: VsmGraph, pid: str) -> float:
+    """首工序静态到达变异：默认 0.5；供应商准交率 < 95% 时按 0.5 + (1 − 准交率) × 2.0 上调（上限 1.5）。"""
+    rel = _upstream_supplier_reliability(graph, pid)
+    if rel is not None and rel < 0.95:
+        return min(CV_A_FIRST_MAX, CV_A_FIRST_DEFAULT + (1.0 - rel) * 2.0)
+    return CV_A_FIRST_DEFAULT
+
+
+def _topological_processes(process_ids: list[str], up_map: dict[str, list[str]]) -> list[str]:
+    """按上游 → 下游排序（``up_map`` 为边界内工序级前驱）；遇到环路时跳过该回边。"""
+    order: list[str] = []
+    state: dict[str, int] = {}
+    id_set = set(process_ids)
+
+    def visit(pid: str) -> None:
+        st = state.get(pid, 0)
+        if st != 0:
+            return
+        state[pid] = 1
+        for up in up_map.get(pid, []):
+            if up in id_set and state.get(up, 0) == 0:
+                visit(up)
+        state[pid] = 2
+        order.append(pid)
+
+    for pid in process_ids:
+        visit(pid)
+    return order
+
+
+def _build_process_variability(
+    *,
+    graph: VsmGraph,
+    net: _FlowNet,
+    bnd: _Boundary,
+    pm_by_id: dict[str, ProcessMetricOut],
+    te_map: dict[str, float],
+    tnet_map: dict[str, float],
+    up_map: dict[str, list[str]],
+    sim_proc_by_id: dict[str, Any],
+    cfg: SimulationConfigIn | None,
+) -> list[ProcessVariabilityOut]:
+    """边界内各工序的波动拆解与多机台 VUT 排队估算（V1.2 T2.2）。
+
+    - CV_a 优先取 DES 实测 ``sim_cv_a``；没有实测值时按 Linking Equation 由上游离去变异传递，
+      首工序取 0.5（供应商准交率不足时上调）。
+    - 利用率优先取仿真工序实测值，否则取静态负荷率。
+    - 外协（``lead_process``）没有机台与加工波动，不参与波动拆解。
+    """
+    rows: list[ProcessVariabilityOut] = []
+    computed: dict[str, dict[str, float]] = {}
+    for pid in _topological_processes(bnd.process_ids, up_map):
+        node = net.node_map[pid]
+        pm = pm_by_id.get(pid)
+        if pm is None or node.type == "lead_process":
+            continue
+        data = node.data or {}
+        t0 = float(tnet_map.get(pid, pm.cycle_time_sec))
+        te = float(te_map.get(pid, 0.0))
+        machines = max(1, int(pm.machines))
+        availability = pm.uptime_pct / 100.0
+        co = float(pm.changeover_time_sec)
+        batch = max(1.0, float(pm.batch_size))
+        cv0, cv0_source, cv0_n = _resolve_cv0(data, None if cfg is None else cfg.ct_cv)
+        breakdowns_on = True if cfg is None else bool(cfg.enable_breakdowns)
+        mttr_sec = _resolve_mttr_sec(data, None if cfg is None else cfg.mttr_min)
+        cv_e, breakdown = _cv_e_terms(cv0, t0, availability, co, batch, mttr_sec, breakdowns_on)
+
+        sim_row = sim_proc_by_id.get(pid)
+        sim_cv_a = getattr(sim_row, "sim_cv_a", None) if sim_row is not None else None
+        sim_cv_e = getattr(sim_row, "sim_cv_e", None) if sim_row is not None else None
+        sim_cv_d = getattr(sim_row, "sim_cv_d", None) if sim_row is not None else None
+        utilization_pct = (
+            float(sim_row.utilization_pct) if sim_row is not None else float(pm.load_ratio_pct)
+        )
+        u = utilization_pct / 100.0
+
+        if sim_cv_a is not None:
+            cv_a, cv_a_source = float(sim_cv_a), "simulation"
+        else:
+            ups = [up for up in up_map.get(pid, []) if up in computed]
+            if ups:
+                cv_a = max(computed[up]["cv_d"] for up in ups)
+                cv_a_source = "static_linking"
+            else:
+                cv_a = _first_process_cv_a(graph, pid)
+                cv_a_source = "static_first_process"
+
+        queue_unstable = u >= QUEUE_UNSTABLE_UTILIZATION
+        queue_sec = None if queue_unstable else vut_queue_sec(cv_a, cv_e, u, machines, te)
+        queue_share = (
+            queue_sec / (queue_sec + te) * 100.0
+            if (queue_sec is not None and (queue_sec + te) > 0)
+            else 0.0
+        )
+        computed[pid] = {
+            "cv_a": cv_a,
+            "cv_e": cv_e,
+            "cv_d": _static_cv_d(cv_a, cv_e, u, machines),
+        }
+        rows.append(
+            ProcessVariabilityOut(
+                node_id=pid,
+                label=_node_label(node),
+                t0_sec=round(t0, 3),
+                te_sec=round(te, 3),
+                machines=machines,
+                utilization_pct=round(utilization_pct, 2),
+                cv0=round(cv0, 6),
+                cv0_source=cv0_source,
+                cv0_sample_count=cv0_n,
+                cv_e_breakdown=breakdown,
+                cv_e=round(cv_e, 6),
+                cv_a=round(cv_a, 6),
+                cv_a_source=cv_a_source,
+                estimated_queue_sec=None if queue_sec is None else round(queue_sec, 3),
+                queue_unstable=queue_unstable,
+                queue_share_pct=round(queue_share, 2),
+                sim_cv_a=None if sim_cv_a is None else round(float(sim_cv_a), 6),
+                sim_cv_e=None if sim_cv_e is None else round(float(sim_cv_e), 6),
+                sim_cv_d=None if sim_cv_d is None else round(float(sim_cv_d), 6),
+            )
+        )
+    return rows
+
+
+def _build_util_sensitivity(
+    rows: list[ProcessVariabilityOut], bottleneck_id: str | None
+) -> list[UtilSensitivityPointOut]:
+    """为主放大工序生成「利用率-排队时长」敏感度曲线（规格 2.5(4)）。
+
+    目标工序：排队估算最重者；没有可用估算时取瓶颈工序；再没有则取利用率最高者。
+    """
+    if not rows:
+        return []
+    target = max(
+        (r for r in rows if r.estimated_queue_sec is not None),
+        key=lambda r: r.estimated_queue_sec or 0.0,
+        default=None,
+    )
+    if target is None:
+        target = next((r for r in rows if r.node_id == bottleneck_id), None)
+    if target is None:
+        target = max(rows, key=lambda r: r.utilization_pct)
+    points: list[UtilSensitivityPointOut] = []
+    for u in UTIL_SENSITIVITY_GRID:
+        q = vut_queue_sec(target.cv_a, target.cv_e, u, target.machines, target.te_sec)
+        if q is None:
+            continue
+        points.append(
+            UtilSensitivityPointOut(
+                node_id=target.node_id,
+                label=target.label,
+                utilization_pct=round(u * 100.0, 2),
+                estimated_queue_sec=round(q, 3),
+            )
+        )
+    return points
+
+
 # ---------- 流量守恒与利特尔法则检验 ----------
 
 
@@ -1102,6 +1443,8 @@ def _generate_findings(
     broken_products: list[str],
     boundary_demand: float | None = None,
     dynamic_allowed: bool = True,
+    process_variability: list[ProcessVariabilityOut] | None = None,
+    lead_time_basis: str = "",
 ) -> list[FlowDiagnosticFindingOut]:
     findings: list[FlowDiagnosticFindingOut] = []
     th = core.th_per_day
@@ -1404,6 +1747,94 @@ def _generate_findings(
             )
         )
 
+    # 9) 波动放大排队（V1.2 T2.2）：高负荷 + 波动大或排队已达有效加工时间的 2 倍
+    for row in process_variability or []:
+        if row.utilization_pct < QUEUE_AMPLIFICATION_UTIL_PCT:
+            continue
+        multiple = (
+            row.estimated_queue_sec / row.te_sec
+            if (row.estimated_queue_sec is not None and row.te_sec > 0)
+            else None
+        )
+        if not (
+            row.cv_e >= QUEUE_AMPLIFICATION_CV_E
+            or (multiple is not None and multiple >= QUEUE_AMPLIFICATION_QUEUE_MULTIPLE)
+        ):
+            continue
+        is_high = row.utilization_pct >= 95.0 or (multiple is not None and multiple >= 4.0)
+        if multiple is not None:
+            queue_text = (
+                f"估算排队 {row.estimated_queue_sec:.0f} 秒，约为有效加工时间的 {multiple:.1f} 倍"
+            )
+        elif row.queue_unstable:
+            queue_text = "利用率已达 99% 以上，稳态排队公式不再适用（排队发散）"
+        else:
+            queue_text = "当前无法给出稳态排队估算"
+        findings.append(
+            FlowDiagnosticFindingOut(
+                code="variability_queue_amplification",
+                severity="high" if is_high else "warning",
+                title="波动放大排队：高负荷工序的等待被波动成倍放大",
+                trigger_phenomenon=(
+                    f"工序「{row.label}」利用率 {row.utilization_pct:.1f}%，"
+                    f"有效加工波动 CV_e = {row.cv_e:.2f}，{queue_text}。"
+                ),
+                diagnosis_summary=(
+                    "高负荷下排队时长与波动的平方成正比：即使产能不变，故障、换型与来料不均也会把等待时间成倍放大。"
+                ),
+                action_checklist=[
+                    "优先降低该工序的波动来源：提升可用率或缩短修复时间、减少换型次数与时间、均衡上游来料",
+                    "评估增加机台或分流负荷，把利用率降到 85% 以下",
+                    "用离散仿真复核排队与 P95 前置期，不要用静态均值承诺交期",
+                ],
+                related_node_ids=[row.node_id],
+                evidence={
+                    "utilization_pct": row.utilization_pct,
+                    "cv_e": row.cv_e,
+                    "cv_a": row.cv_a,
+                    "cv_a_source": row.cv_a_source,
+                    "cv0_source": row.cv0_source,
+                    "machines": row.machines,
+                    "estimated_queue_sec": row.estimated_queue_sec,
+                    "queue_multiple_of_te": None if multiple is None else round(multiple, 3),
+                    "queue_unstable": row.queue_unstable,
+                },
+            )
+        )
+
+    # 10) 前置期长尾风险（V1.2 T2.2）：仿真观测前置期 P95 / 平均 ≥ 1.8
+    if (
+        dynamic_allowed
+        and lead_time_basis == "observed"
+        and core.ct_days is not None
+        and core.ct_days > 0
+        and core.ct_p95_days is not None
+    ):
+        tail_ratio = core.ct_p95_days / core.ct_days
+        if tail_ratio >= TAIL_RISK_RATIO:
+            findings.append(
+                FlowDiagnosticFindingOut(
+                    code="lead_time_tail_risk",
+                    severity="warning",
+                    title="前置期长尾风险：P95 明显高于平均值",
+                    trigger_phenomenon=(
+                        f"仿真观测的平均流动时间 {core.ct_days:.2f} 天，P95 达 {core.ct_p95_days:.2f} 天，"
+                        f"为平均值的 {tail_ratio:.1f} 倍。"
+                    ),
+                    diagnosis_summary="流动时间分布右偏严重：按平均值承诺交期会让大量订单落在尾部而逾期。",
+                    action_checklist=[
+                        "排查造成长尾的波动源（故障、换型、缺料、批量与投料不均）",
+                        "对重点客户按 P95 而不是平均值承诺交期",
+                        "用仿真对比降低波动或增加产能后的 P95 变化",
+                    ],
+                    evidence={
+                        "avg_ct_days": core.ct_days,
+                        "p95_ct_days": core.ct_p95_days,
+                        "p95_to_avg_ratio": round(tail_ratio, 3),
+                    },
+                )
+            )
+
     order = {"high": 0, "warning": 1, "info": 2}
     findings.sort(key=lambda f: order.get(f.severity, 3))
     return findings
@@ -1431,12 +1862,16 @@ def compute_flow_diagnostics(
     input_changed_reasons: list[str] | None = None,
     data_source_note: str | None = None,
     effective_available_time_sec_per_day: float | None = None,
+    simulation_config: SimulationConfigIn | None = None,
 ) -> FlowDiagnosticsOut:
     """计算流动诊断（V1.1.1：半开统计窗口、边界身份对齐、流量守恒与利特尔检验）。
 
     ``effective_available_time_sec_per_day`` 为本次诊断实际使用的每日有效工作时间（秒），
     由调用方按唯一规则给定：该次仿真实际采用的有效工时（结果字段 ``daily_working_sec``）
     > 输入快照记录的班次覆盖工时 > 画布可用工时；r_b、T0 与 TH / CT 换算统一使用该值。
+
+    ``simulation_config`` 为该次仿真的配置（仅在仿真运行点被采用时传入），用于波动性推导
+    （CV_0 回退到 ``ct_cv``、故障项的 MTTR 与「是否启用故障」）；缺省时按静态默认值计算。
     """
     demand = max(float(customer_demand_per_day), 1e-6)
     # T1.10：统一有效工作时间（调用方给定值优先于画布可用工时）
@@ -1655,13 +2090,17 @@ def compute_flow_diagnostics(
     )
 
     benchmark: BenchmarkAtWipOut | None = None
-    # 旧口径历史结果只读展示，不参与当前基准比较（复审意见 B）
-    if (
+    curves: list[BenchmarkCurvePointOut] = []
+    # 旧口径历史结果只读展示，不参与当前基准比较（复审意见 B）；
+    # 受限口径默认不给曲线，需 force_curves=True 或改用 suggested_subrange 子区间
+    curves_allowed = (
         rb > 0
         and t0_eff_days > 0
         and not legacy_sim
         and (applicability.level != "restricted" or force_curves)
-    ):
+    )
+    if curves_allowed:
+        curves = build_benchmark_curves(rb, t0_eff_days, wip)
         vals = evaluate_at_wip(rb, t0_eff_days, wip)
         if data_source_mode != "simulation":
             # 静态推算值不用于评价实际运行优劣
@@ -1691,6 +2130,19 @@ def compute_flow_diagnostics(
         if (simulation is None or legacy_sim)
         else {p.node_id: p for p in simulation.process_metrics}
     )
+    # V1.2 T2.2：波动性拆解与多机台 VUT 排队（CV_a 优先取 DES 实测值，旧口径结果不提供实测值）
+    process_variability = _build_process_variability(
+        graph=graph,
+        net=net,
+        bnd=bnd,
+        pm_by_id=pm_by_id,
+        te_map=te_map,
+        tnet_map=tnet_map,
+        up_map=up_map,
+        sim_proc_by_id=sim_proc_by_id,
+        cfg=simulation_config if simulation is not None else None,
+    )
+    utilization_sensitivity = _build_util_sensitivity(process_variability, bottleneck_id)
     findings = _generate_findings(
         core=core,
         littles=littles,
@@ -1704,6 +2156,8 @@ def compute_flow_diagnostics(
         broken_products=broken,
         boundary_demand=boundary_demand,
         dynamic_allowed=not legacy_sim,
+        process_variability=process_variability,
+        lead_time_basis=lead_time_basis,
     )
 
     if legacy_sim and data_source_mode == "simulation":
@@ -1734,5 +2188,8 @@ def compute_flow_diagnostics(
         littles_law=littles,
         applicability=applicability,
         benchmark_at_current_wip=benchmark,
+        curves=curves,
+        process_variability=process_variability,
+        utilization_sensitivity=utilization_sensitivity,
         findings=findings,
     )

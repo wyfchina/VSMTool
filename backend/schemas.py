@@ -507,6 +507,14 @@ class ProcessSimMetricOut(BaseModel):
     foreign_completed_units: float = 0.0
     # V1.1：该工序在机件时间平均（件，不含外协件；统计窗口 = [warmup, sim_days]）
     avg_in_process_wip: float | None = None
+    # V1.2 T2.2：DES 在线 Welford 实测变异系数（样本标准差 / 均值），仅统计 warmup 之后的样本，
+    # 样本数 < 5 时为 None；多次仿真取各次有效值的均值
+    # sim_cv_a：工件到达本工序入缓冲（或按需直接开工）的时间间隔
+    # sim_cv_e：单件在机有效耗时（上料开工到完工，含故障中断与换型）
+    # sim_cv_d：完工离去时间间隔
+    sim_cv_a: float | None = None
+    sim_cv_e: float | None = None
+    sim_cv_d: float | None = None
 
 
 class BufferSimMetricOut(BaseModel):
@@ -1190,11 +1198,18 @@ class ProcessVariabilityOut(BaseModel):
     estimated_queue_sec: float | None = None
     queue_unstable: bool = False
     queue_share_pct: float = 0.0
+    # DES 实测值（存在带 V1.2 统计的仿真结果时才有；样本不足为 None）
+    sim_cv_a: float | None = None
+    sim_cv_e: float | None = None
+    sim_cv_d: float | None = None
 
 
 class UtilSensitivityPointOut(BaseModel):
     """利用率-排队时长敏感度点（V1.2 填充）。"""
 
+    # 该曲线所属工序（整条曲线为同一工序的利用率-排队敏感度）
+    node_id: str | None = None
+    label: str | None = None
     utilization_pct: float
     estimated_queue_sec: float
 

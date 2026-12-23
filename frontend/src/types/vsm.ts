@@ -95,6 +95,10 @@ export interface VsmNodeData extends Record<string, unknown> {
   reworkAtStation?: boolean;
   minReworkSec?: number;
   maxReworkSec?: number;
+  /** V1.2 T2.2：现场秒表周期样本（秒），≥3 个正样本时自动算净加工波动 CV₀ */
+  fieldCtSamplesSec?: number[];
+  /** V1.2 T2.2：手工指定净加工波动 CV₀（可选；未填时按秒表样本 → 仿真配置 → 默认 0.10） */
+  processCtCv?: number;
   exitStrategy?: ExitStrategy;
   allBaseProdInStorageNecessary?: boolean;
   // inventory & supermarket
@@ -1083,6 +1087,49 @@ export interface BenchmarkAtWip {
   position_level: 'better' | 'near' | 'worse';
 }
 
+/** V1.2 T2.1：基准曲线采样点（横轴在制品，纵轴吞吐 / 流动时间） */
+export interface BenchmarkCurvePoint {
+  wip: number;
+  th_best: number;
+  th_pwc: number;
+  th_worst: number;
+  ct_best_days: number;
+  ct_pwc_days: number;
+  ct_worst_days: number;
+}
+
+/** V1.2 T2.2：工序波动与排队估算 */
+export interface ProcessVariability {
+  node_id: string;
+  label: string;
+  t0_sec: number;
+  te_sec: number;
+  machines: number;
+  utilization_pct: number;
+  cv0: number;
+  cv0_source: string;
+  cv0_sample_count: number | null;
+  cv_e_breakdown: Record<string, number>;
+  cv_e: number;
+  cv_a: number;
+  cv_a_source: string;
+  estimated_queue_sec: number | null;
+  queue_unstable: boolean;
+  queue_share_pct: number;
+  /** DES 实测值（存在带 V1.2 统计的仿真结果时才有；样本不足为 null） */
+  sim_cv_a: number | null;
+  sim_cv_e: number | null;
+  sim_cv_d: number | null;
+}
+
+/** V1.2 T2.2：利用率-排队时长敏感度点（整条曲线属同一工序） */
+export interface UtilSensitivityPoint {
+  node_id: string | null;
+  label: string | null;
+  utilization_pct: number;
+  estimated_queue_sec: number;
+}
+
 export interface FlowDiagnosticFinding {
   code: string;
   severity: 'high' | 'warning' | 'info';
@@ -1118,9 +1165,9 @@ export interface FlowDiagnosticsDTO {
   littles_law: LittlesLawCheck;
   applicability: CurveApplicability;
   benchmark_at_current_wip: BenchmarkAtWip | null;
-  curves: unknown[];
-  process_variability: unknown[];
-  utilization_sensitivity: unknown[];
+  curves: BenchmarkCurvePoint[];
+  process_variability: ProcessVariability[];
+  utilization_sensitivity: UtilSensitivityPoint[];
   findings: FlowDiagnosticFinding[];
 }
 

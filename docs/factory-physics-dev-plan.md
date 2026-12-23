@@ -533,6 +533,7 @@ class FlowBoundarySimStatsOut(BaseModel):
 - 出界计量集中到「工件实际到达某个缓冲」事件（`_on_arrive_at_buffer`），`_Item` 增加三类「已记录出界」标记，`_record_mfg_exit` / `_record_delivery_exit` / `_record_custom_exit` 改为幂等，保证每个离界件只记录一次。
 - 覆盖：工序直入终点缓冲、缓冲直转下一缓冲、终点缓冲容量受限（已满不转移、已转移必计数且不重复）。
 - **已知缺口（不在本轮范围，登记为后续 P1）**：缓冲 → 缓冲转移落地后**不触发下游工序投料**（`try_feed_downstream` 只在供应商到货、`PROC_DONE` 与阻塞机台释放时调用），连续缓冲区场景下下游工序可能不会自动取料，影响仿真的实际生产流动。本轮 G16b 第三个用例改为验证「终点缓冲容量受限」，只能证明到达件数被完整记录、不重复计数、守恒成立，**不代表跨缓冲自动投料语义已完整支持**；修复前不得把连续缓冲区 / 跨缓冲自动投料模型作为完整生产能力案例对外展示。详见下文「收尾复审整改」D 项与阶段 V1.2 前置修复项。
+  > **后续**：该缺口已在 V1.2 `T2.0` 修复（2026-12-23，见阶段 V1.2 章节），本条保留为 V1.1.1 当时状态。
 
 #### `T1.12` 无 CT 样本时 P50 / P95 返回 null（G15b）
 - 有实测样本：平均 / P50 / P95 均取实测；无样本有流出：平均 CT 可由利特尔反推并标 `inferred_littles_law`，P50 / P95 为 `null`；无样本无流出：全部为 `null`（`no_output`）。
@@ -604,22 +605,35 @@ class FlowBoundarySimStatsOut(BaseModel):
 
 ### 阶段 V1.2：三类基准曲线 + 波动性拆解 + 多机台 VUT 排队分析（P1）
 
-#### `T2.0` 前置修复项（P1）：缓冲 → 缓冲转移后触发下游工序自动投料
+#### `T2.0` 前置修复项（P1）：缓冲 → 缓冲转移后触发下游工序自动投料 ✅ 已完成（2026-12-23）
 - **来源**：V1.1.1 收尾复审第 4 项决定 —— 不阻塞 V1.1.1 验收，但**必须记录为后续 P1，并在进入 V1.2 前修复**。
-- **现状缺口**：`try_feed_downstream` 只在供应商到货、`PROC_DONE`（`chosen_ob`）与 `try_release_blocked` 释放阻塞机台时调用；`_push_buf_and_forward` 与 `_try_forward_to_buf` 落地后不调用。连续缓冲区（缓冲 → 缓冲）转移后，下游工序可能不会自动取料，影响仿真的实际生产流动。
-- **修复要求**：
-  - 缓冲 → 缓冲转移落地后触发下游工序投料（保持「每个离界件只记一次」与流量守恒不变）；
-  - 补充**真实下游工序继续加工**的回归案例（不只是「到达终点缓冲被记录」）；
-  - 修复前不得宣称连续缓冲区 / 跨缓冲自动投料场景已完整支持，也不得把该类模型作为完整生产能力案例对外展示。
-- **对 V1.2 的约束**：三条基准曲线与波动性分析可以开始设计，但在连续缓冲区投料语义明确前，不得把该类模型作为完整生产能力案例对外展示。
+- **原现状缺口**：`try_feed_downstream` 只在供应商到货、`PROC_DONE`（`chosen_ob`）与 `try_release_blocked` 释放阻塞机台时调用；`_push_buf_and_forward` 与 `_try_forward_to_buf` 落地后不调用。连续缓冲区（缓冲 → 缓冲）转移后，下游工序可能不会自动取料，影响仿真的实际生产流动。
+- **修复实现（最小改动，只补真正缺投料的两条转发路径）**：
+  - `_push_buf_and_forward` 增加关键字参数 `from_forward`：**仅**在缓冲 → 缓冲**直接转移**的递归调用中，于落地后调用 `try_feed_downstream`。外部调用方（工序完工 / 供应商与运输到达 / 阻塞释放）本来就在调用后自行投料，此处不重复调用，避免改变既有事件顺序（尤其早于 `release_worker_and_wake` 派料、可能推迟工人池模型的下游开工）。
+  - `_try_forward_to_buf`（目标缓冲腾出空间后的**排队转发**）在 `tb.push` 落地后调用 `try_feed_downstream(target_buf_idx, now)`；该路径此前无人投料。
+  - 「每个离界件只记一次」与流量守恒口径不变（`_on_arrive_at_buffer` 仍是唯一出界计量点），`FLOW_BASIS_CURRENT` 不变。
+  - `SIM_ENGINE_VERSION` 最终为 `"v1.2-flow-variability-cv"`（T2.0 单独验证期间先用 `"v1.2-buffer-auto-feed-1"`，T2.2 完成时统一升到含在线 CV 统计的版本；缓存指纹含引擎版本，旧缓存自动失效）。
+- **回归案例**（`tests/test_factory_physics_v111_audit.py`）：
+  - 新增 `test_t20_buffer_to_buffer_feeds_downstream_process`：连续缓冲区场景下 P2 `completed_units > 0`、客户日产出 > 0、守恒成立、利特尔检验非 `inconsistent`（真实下游工序继续加工，而不只是「到达被记录」）。
+  - 新增 `test_t20_capacity_limited_buffer_keeps_flowing`：容量受限终点缓冲在统计期内到达件数 > 容量（下游持续取料）、下游真实加工、不重复计数。
+  - 原 `test_g16b_capacity_limited_end_buffer_counts_each_exit_once` 的断言由「恰好 5 件」改为新语义（不漏记 / 不重复 / 守恒成立），docstring 同步。
+- **影响面核验**：无「缓冲 → 缓冲」边的模型行为与修复前**逐位一致**（以 `simvsm-example` 三方案对比核验：吞吐 360.0 / 360.0 / 360.0、服务水平 3.92 / 5.37 / 0.35、平均在制品 513.60 / 512.90 / 152.20 完全相同）；全量 `pytest` 194 项全绿、`ruff check backend tests` 全绿。
+- **对 V1.2 的约束（已解除）**：连续缓冲区 / 跨缓冲自动投料语义已明确并修复，该类模型可作为完整生产能力案例。
+- **文档同步**：用户手册 10.5「已知限制」与 `.agents/skills/vsmtool-modeling/SKILL.md` 的对应条目已改为「已支持」口径。
 
-#### `T2.1` 基准曲线引擎与子区间分析
-- **改动文件**：`backend/factory_physics.py`, `backend/schemas.py`
+#### `T2.1` 基准曲线引擎与子区间分析 ✅ 已完成（2026-12-23）
+- **改动文件**：`backend/factory_physics.py`, `backend/schemas.py`（`curves` 字段已存在，仅填充）
 - **实现要点**：
-  - 实现 `build_benchmark_curves(rb, t0, current_wip)` 与 `evaluate_at_wip(rb, t0, w)`。
+  - 实现 `build_benchmark_curves(rb, t0, current_wip)` 与 `evaluate_at_wip(rb, t0, w)`（后者 V1.1 已有）。
   - 当 `applicability.level == "restricted"` 时，默认 `curves=[]`；前端点击 `suggested_subrange` 后传入 `subrange_start_id` / `subrange_end_id` 重新请求，对该纯串联子区间生成三曲线。
+- **实际实现**：
+  - 横轴 `w_max = max(4·W0, 1.4·当前在制品, 10)`，48 个等距采样点 + 在 `W0` 与当前在制品处强制插点（去重后 48–50 点，严格递增）；逐点复用 `evaluate_at_wip`。
+  - 门禁与既有基准点一致：仅在 `r_b > 0`、`T0 > 0`、非 legacy、且（`level != "restricted"` 或 `force_curves=True`）时输出；否则 `curves=[]`。
+  - 子区间链路已核验：前端点击「改用建议的串联子段」会同时切到 `custom_range` 并带上首尾节点 ID，后端按诱导子图重算适用性与曲线。
+  - 数值自检（G17 口径 `r_b=10 件/h`、`T0=0.5h`、`W0=5`、`WIP=20`）：`WIP=20` 处 Best `TH=10.00 / CT=2.00`、PWC `TH=8.333333 / CT=2.40`、Worst `TH=2.00 / CT=10.00`；`rb<=0` 或 `t0<=0` 返回空数组。
+  - 测试同步：`tests/test_factory_physics_golden.py` 中 V1.1 时期「静态接口 `curves == []`」的断言改为 T2.1 语义（40–60 点、严格递增、含 W0 与当前在制品插点）；G5 受限口径仍为 `[]`，`force_curves=True` 时同时给出基准点与曲线。
 
-#### `T2.2` 变异系数计算、DES 在线 CV 统计与多机台 VUT 排队引擎
+#### `T2.2` 变异系数计算、DES 在线 CV 统计与多机台 VUT 排队引擎 ✅ 已完成（2026-12-23）
 - **改动文件**：`backend/sim_engine.py`, `backend/sim_cache.py`, `backend/factory_physics.py`, `backend/kpi_engine.py`, `backend/schemas.py`
 - **实现要点**：
   1. 在 `_ProcessSim` 新增在线 Welford 统计器（`WelfordStats`：`_n`, `_mean`, `_m2`），统计：
@@ -634,8 +648,16 @@ class FlowBoundarySimStatsOut(BaseModel):
      - 多服务台 Sakasegawa / Kingman 排队时长 $CT_q$ 与利用率敏感度曲线；
      - 补全剩余诊断规则（`variability_queue_amplification`、`lead_time_tail_risk`）。
   4. 在 `backend/kpi_engine.py` 的 `_detect_static_formula_deviations` 中，对高负荷工序追加定量排队倍数参考（保留原告警 code 兼容既有测试）。
+- **实际实现**：
+  - `backend/sim_engine.py`：模块级 `_Welford`（`n`/`mean`/`m2`，`n < 5` 或 `mean <= 0` 返回 `None`，CV = 样本标准差 / 均值）与辅助 `_cv_or_none`、`_avg_optional`；`_ProcessSim` 增 `cv_a_stats`/`cv_e_stats`/`cv_d_stats`、`last_arrival_at`/`last_departure_at`，`_MachineSim` 增 `item_loaded_at`。采样钩子：`_on_arrive_at_buffer` 对该缓冲的每个下游工序记到达（外来件跳过）、`try_start_machine` 对「按需直接开工」记到达、`PROC_DONE` 处按「上料开工到完工」记 `CV_e`（含换型全额、故障中断与返工，报废件不采样）、三处 `completed_units += 1` 记 `CV_d`；`now < warmup_sec` 不采样且不更新上次时间戳；单次复制填三个 CV，跨复制聚合取非 `None` 均值。
+  - `backend/sim_cache.py`：`SIM_ENGINE_VERSION = "v1.2-flow-variability-cv"`（`tests/test_p2_backorder.py` 版本断言同步）。
+  - `backend/schemas.py`：`ProcessSimMetricOut` 与 `ProcessVariabilityOut` 增可选 `sim_cv_a`/`sim_cv_e`/`sim_cv_d`；`UtilSensitivityPointOut` 增可选 `node_id`/`label`。
+  - `backend/kpi_engine.py`：公共 `vut_queue_sec(cv_a, cv_e, utilization, machines, te_sec)`（$CT_q \approx \frac{CV_a^2+CV_e^2}{2}\cdot\frac{u^{\sqrt{2(m+1)}-1}}{m(1-u)}\cdot t_e$，$m=1$ 退化为经典 VUT；$u \notin (0,0.99)$ 或 $t_e \le 0$ 返回 `None`）、`QUEUE_UNSTABLE_UTILIZATION = 0.99`、名义 $CV_a = CV_e = 0.5$；静态偏差第 2 项（`non_steady_state`，保留原 code）对负荷最高的至多 2 个高负荷工序追加「按名义波动估算，工序「X」排队约为其有效加工时间的 N 倍」。
+  - `backend/factory_physics.py`：常量 `CV0_DEFAULT=0.10`、`MTTR_DEFAULT_MIN=20.0`、`CV_REPAIR_C=1.0`、`CV_CHANGEOVER_C=0.25`、`CV_A_FIRST_DEFAULT=0.5`、`CV_A_FIRST_MAX=1.5`、`UTIL_SENSITIVITY_GRID=(0.50…0.97 共 10 点)`、`QUEUE_AMPLIFICATION_UTIL_PCT=85.0`、`QUEUE_AMPLIFICATION_CV_E=0.5`、`QUEUE_AMPLIFICATION_QUEUE_MULTIPLE=2.0`、`TAIL_RISK_RATIO=1.8`；函数 `_resolve_cv0`（现场秒表样本 ≥3 个正样本 → `stopwatch_samples`；节点 `processCtCv >= 0` → `node_config`；仿真配置 `ct_cv` 或默认 0.10 → `global_default`）、`_resolve_mttr_sec`（节点 `mttrSec` > `mttrMin×60` > 配置 `mttr_min×60` > 默认 20 分钟）、`_cv_e_terms`（故障项 $(1+c_r^2)A(1-A)\cdot MTTR/t_0$，$A$ 钳制到 $[0.05,1]$；换型项 $[p_{co}(1-p_{co})CO^2 + p_{co}(c_{co}CO)^2]/t_{e,base}^2$；返回 `cv_e` 与 `{"cv0_sq","breakdown_sq","changeover_sq"}`）、`_static_cv_d`、`_upstream_supplier_reliability`、`_first_process_cv_a`（默认 0.5；准交率 <95% 时 $0.5+(1-\text{rel})\cdot 2.0$，上限 1.5）、`_topological_processes`、`_build_process_variability`（`CV_a` 优先仿真实测 → `simulation`，否则上游 `CV_d` 最大值 → `static_linking`，首工序 → `static_first_process`；利用率优先仿真工序 `utilization_pct`，否则静态 `load_ratio_pct`；$u \ge 0.99$ 记 `queue_unstable=True` 且不估算排队；`queue_share_pct = CT_q/(CT_q+t_e)×100`）、`_build_util_sensitivity`（目标工序 = 排队估算最重者 → 瓶颈 → 利用率最高者）。`_generate_findings` 新增规则 9 `variability_queue_amplification`（利用率 ≥85% 且（`cv_e >= 0.5` 或 排队 ≥2×$t_e$）；利用率 ≥95% 或 排队 ≥4×$t_e$ 为 high，否则 warning）与规则 10 `lead_time_tail_risk`（动态口径、`lead_time_basis == "observed"`、`avg_ct > 0` 且 `p95/avg >= 1.8`，warning）；`compute_flow_diagnostics` 增可选 `simulation_config`（由 `flow_diagnostics_service` 解析 `run.config_json` 传入）。
+  - 数值自检：G18 单机 $t_e=600s$、$CV_a=CV_e=0.5$ 时 $u=0.6/0.8/0.9/0.95 \Rightarrow 225.00/600.00/1350.00/2850.00s$，$m=2$ 同 $u$ 下更小且单调，$u=0.99 \Rightarrow$ `None`；G19 `fieldCtSamplesSec=[10,12,8,14,6]` → `cv0=0.3162`、`cv0_source=stopwatch_samples`、`n=5`。
+  - 本轮自定（规格未规定）项：`cv_e_breakdown` 键名、`queue_share_pct` 定义、敏感度曲线目标工序选择、`variability_queue_amplification` 的 high/warning 分界；节点 MTTR 以引擎实际读取的 `mttrSec` 优先、`mttrMin` 兼容。
 
-#### `T2.3` V1.2 数学黄金案例测试
+#### `T2.3` V1.2 数学黄金案例测试 ✅ 已完成（2026-12-23）
 - **改动文件**：`tests/test_factory_physics_golden.py`
 - **编号说明**：V1.1.1 已占用 G7–G16，本节案例编号顺延为 **G17–G19**，避免与 `tests/test_factory_physics_v111_golden.py` 冲突。
 - **必须覆盖的黄金案例**：
@@ -647,14 +669,30 @@ class FlowBoundarySimStatsOut(BaseModel):
      - $m=1, t_e=10\text{ min}, CV_a=CV_e=0.5$：$u=0.6 \Rightarrow 3.75$、$u=0.8 \Rightarrow 10.0$、$u=0.9 \Rightarrow 22.5$、$u=0.95 \Rightarrow 47.5$（误差 $< 0.01$）。
      - 同条件下 $m=2$：排队时间显著小于单机且单调随 $u$ 增长。
   3. **案例 G19（现场秒表样本自动算 $CV_0$）**：通过 `field_capture.py` 导入含 `ctSamplesSec=[10, 12, 8, 14, 6]` 的工序节点，断言 `cv0_source == "stopwatch_samples"` 且 $CV_0$ 等于样本标准差除以均值（$\approx 0.316$）。
+- **实际实现**（`tests/test_factory_physics_golden.py` 新增 7 项，全量 `pytest` 由 194 增至 **201 项全绿**）：
+  - `test_g17_three_curves_exact_values`（含 `build_benchmark_curves` 在当前在制品处的强制插点与数值一致）、`test_g18_vut_single_and_multi_machine`、`test_g19_stopwatch_samples_cv0`。
+  - 行为测试 4 项：`test_t22_des_online_cv_and_static_fallback`（实测 `CV_a` → `simulation`；无故障无换型时 `cv_e_breakdown` 后两项为 0；静态口径回退）、`test_t22_cv_sample_floor_and_unstable_queue`（样本不足三个 CV 全 `None`；静态过载 $u \ge 99\%$ → `queue_unstable=True`、不估算排队）、`test_t22_variability_and_tail_risk_findings`（唯一命中 `variability_queue_amplification` / `lead_time_tail_risk` 且敏感度曲线目标工序正确、单调）、`test_t22_legacy_sim_has_no_measured_variability`（旧口径无实测 CV、无长尾诊断）。
 
-#### `T2.4` 前端三曲线与波动可视化 + 工序高级参数
+#### `T2.4` 前端三曲线与波动可视化 + 工序高级参数 ✅ 已完成（2026-12-23）
 - **改动文件**：
-  - 新建 `frontend/src/components/FlowBenchmarkChart.tsx`（ECharts：支持切换 TH–WIP / CT–WIP，叠画 Best / PWC / Worst、当前静态点、当前仿真点、客户需求水平线、$W_0$ 竖向标记线）
+  - 新建 `frontend/src/components/FlowBenchmarkChart.tsx`（ECharts：支持切换 TH–WIP / CT–WIP，叠画 Best / PWC / Worst、当前实际点、客户需求水平线、$W_0$ 竖向标记线；当前实际点按数据口径择一绘制，见下方「已批准的产品决定」）
   - 新建 `frontend/src/components/VariabilityQueueChart.tsx`（ECharts：工序排队耗时与波动构成拆解图 + 主放大工序「利用率–排队时长」非线性曲线）
   - 更新 `frontend/src/components/FlowDiagnosticsPanel.tsx` 与 `frontend/src/components/inspector/ProcessInspector.tsx`（高级折叠区增加可选 `processCtCv` 与秒表自动 CV 徽章）
   - 更新 `backend/mcp_server.py`（`diagnose_flow_physics` 增加 `include_curves` 与 `process_variability` 输出）
-- **V1.2 DoD**：`pytest -q` 全绿、`npm run build` 零报错、使用内置示例项目核验三曲线、子区间降级提示与波动图表正常渲染。
+- **V1.2 DoD**：`pytest -q` 全绿、`npm run build` 零报错、使用内置示例项目核验三曲线、子区间降级提示与波动图表正常渲染、曲线卡按当前数据口径**仅绘制一个**当前实际点（见下方「已批准的产品决定」）。
+- **实际实现**：
+  - `frontend/src/types/vsm.ts`：新增 `BenchmarkCurvePoint`、`ProcessVariability`、`UtilSensitivityPoint` 三个接口，`FlowDiagnosticsDTO` 的 `curves`/`process_variability`/`utilization_sensitivity` 由 `unknown[]` 改为具体类型；`VsmNodeData` 增可选 `fieldCtSamplesSec`、`processCtCv`。
+  - `FlowBenchmarkChart.tsx`（新建）：吞吐–在制品 / 流动时间–在制品双模式；Best / PWC / Worst 三条线；当前实际点（按口径择一）、客户需求水平线（吞吐模式）、$W_0$ 竖向标记线；流动时间轴按量级自动选秒/分钟/小时/天；`curves` 为空时只渲染说明文字。
+  - `VariabilityQueueChart.tsx`（新建）：图 1「有效加工 $t_e$ + 估算排队 $CT_q$」堆叠柱（左轴耗时）+ `CV_a`/`CV_e`（及仿真实测 `CV_e` 虚线）右轴折线，tooltip 给出 $CV_0$ 来源、$CV_e$ 方差三项、$CV_a$ 来源与实测值，`queue_unstable` 工序柱顶标「排队发散」；图 2 主放大工序「利用率–排队时长」曲线 + 当前利用率竖线。导出 `CV0_SOURCE_LABEL`、`CV_A_SOURCE_LABEL`、`fmtSec` 供面板复用。
+  - `FlowDiagnosticsPanel.tsx`：在「当前在制品对标三基准」之后、「自动诊断」之前新增「三基准曲线」与「波动性与排队估算」两张卡（后者含图表 + 8 列明细表：工序 / 利用率 / $CV_0$（来源）/ $CV_e$ / $CV_a$（来源）/ 估算排队 / 排队占比 / 实测 `CV_a·e·d`，含定位按钮与 VUT 公式说明）。
+  - `inspector/ProcessInspector.tsx`：「产能与换型」分页末尾新增「高级（波动性）」折叠区 —— 徽章显示「秒表自动 CV₀ = X（N 个样本）」（≥3 个正样本，前端按样本标准差 / 均值计算，与后端 `_resolve_cv0` 同口径）/「手工指定 CV₀ = X」/「无秒表样本」；勾选框切换 `processCtCv`（取消时写 `undefined`），勾选后显示 0–3、步长 0.05 的数值框。
+  - `backend/mcp_server.py`：`include_curves` / `include_all_processes` 入参描述更新为 V1.2 实际语义（原「当前版本恒为空数组」已过时）；工具 docstring 升为 V1.2；`metric_definitions` 增 `curves` / `process_variability` / `utilization_sensitivity` 三条。
+  - **已批准的产品决定（2026-12-23，V1.2 独立复审确认）**：曲线卡只绘制**一个**当前实际点，按当前数据口径择一 —— 静态估算口径画静态点、仿真实测口径画仿真点，**不同时叠画两点**；原规格中「同时叠画当前静态点与当前仿真点」自本决定起作废。
+    - 理由：后端 `FlowDiagnosticsOut` 只有一套 `core`（同一计量边界、同一有效工时口径下的单一实际值）；静态点按当前画布 / 输入快照推算、仿真点按该次运行实测，两者不同源，同时叠画容易被误读为可直接比较的同口径两点。「静态能力与实际运行的差距」由「当前在制品对标三基准」表与自动诊断卡片承担。
+    - 实现口径：`FlowBenchmarkChart` 保留 `staticPoint` / `simPoint` 两个可选入参，同一时刻只传一个；`FlowDiagnosticsPanel` 按 `data_source_mode` 择一。
+    - 验收标准：任一数据口径下曲线卡只出现一个当前实际点；切换口径后点随之替换，不残留上一点。
+    - 后续若要恢复两点叠加：需后端同时返回两套实际值（如 `static_point` / `simulation_point`，可分别为空）并明确两者口径差异的展示方式，另行评审。
+- **本轮 DoD 核验**：`ruff check backend tests` 全绿；全量 `pytest` **201 项全绿**；`npm run build`（`tsc -b && vite build`）零错误；`npm run typecheck:e2e` 通过；`npm run e2e:fast` **20 项全过**；内置示例项目可视核验（静态口径 / 仿真口径 / 受限拓扑降级 / 改用建议串联子段 / 秒表样本写入后重跑仿真）全部正常渲染且浏览器控制台无错误；曲线卡在静态与仿真两种口径下均只绘制一个当前实际点（与已批准的产品决定一致）。**完成后停下等待用户确认或独立复审，不自行提交 Git。**
 
 ---
 

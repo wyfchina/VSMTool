@@ -17,7 +17,7 @@ description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、�
 4. **离散仿真与渐进式诊断**：
    - 涉及排队阻塞、随机停机（MTTR/可用率）、良率返修或服务水平结论时，调用 `run_discrete_simulation`（默认 `include_timeseries=False` 以精简主上下文，完整时序会自动写入数据库）与 `compare_alternatives`（`include_simulation=True`），禁止把静态计算值当作动态仿真结果。
    - 需要追查具体瓶颈原因、阻塞/饥饿/返工排行、缓冲断货/低于 `safetyStock` 区间或哪几天产出异常时，优先调用 `query_simulation_summary` 与 `diagnose_simulation_timeseries` 获取确定性 Python 聚合结果，避免在主上下文中重复跑仿真或手算长数组。
-5. **流动诊断（工厂物理学 V1.1.1）**：需要回答「当前在制品处在什么水平、离理想临界在制品多远、瓶颈有效产能上限是多少」时，调用 `diagnose_flow_physics`（`alternative_id` 必填，`boundary` 默认 `manufacturing`，默认取最新一条仿真记录，`include_curves` 默认 False）。读结果时必须遵守：
+5. **流动诊断（工厂物理学 V1.2）**：需要回答「当前在制品处在什么水平、离理想临界在制品多远、瓶颈有效产能上限是多少、波动把排队放大了多少」时，调用 `diagnose_flow_physics`（`alternative_id` 必填，`boundary` 默认 `manufacturing`，默认取最新一条仿真记录；`include_curves` 默认 False，为 True 时返回 `curves` 三基准曲线采样点；`include_all_processes` 默认 False，`process_variability` 只给前 5 道工序）。读结果时必须遵守：
    - `core` 中的 `wip_units`、`ct_days`、`th_per_day` 与 `t0_eff_days`、`rb_per_day`、`w0_units` 同属一个计量边界（缓冲排队 + 在机件，折算成品等价件），可以互相比较；不要把仿真结果里的 `avg_wip_units`（仅缓冲排队）与之混用。`core.th_per_day` 是**合格品**吞吐。
    - 计量单位：自定义子段内部无装配且内部 BOM 配比均为 1 时，按**该子段实际零件单位**计量（`unit_basis_note` 会写明），此时 `core.boundary_demand_per_day` 与成品客户需求不同，汇报时必须说明用的是哪一个。
    - **换算工时统一**：`effective_available_time_sec_per_day` 是本次诊断实际使用的每日有效工作时间，唯一规则为**该次仿真实际采用的有效工时优先**（结果字段 `daily_working_sec` → 输入快照记录的班次覆盖工时 → 画布可用工时），r_b、T₀ 与吞吐 / 流动时间换算都以它为准；不得自行用画布可用工时换算。
@@ -34,6 +34,15 @@ description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、�
    - **无快照且未核验时禁止跨版本混算**：`static_basis == "current_unverified"`（无输入快照且指纹失配 / 无法核验）时，响应**不使用**该次仿真的运行点，全部指标按当前画布静态估算；此时不得引用跨版本的 TH/r_b、WIP/W₀、基准优劣评级或依赖两套输入的诊断。`run_discrete_simulation`（`save_run=True`）现已同时保存输入快照与指纹，历史记录可被核验。
    - 统计窗口：诊断指标按半开窗口［预热结束，仿真结束）计数，仿真结果里的历史字段仍按旧窗口统计；同一次仿真出现小幅差异属正常，汇报时按 `metric_definitions` 与窗口口径说明，不得把两个口径混为一谈。
    - `applicability.level` 为 `restricted` 时不得引用基准对照（此时 `benchmark_at_current_wip` 为空），应按 `suggested_subrange` 改用串联子段，或如实说明该拓扑不适合单品种串联基准；为 `reference` 时必须注明「仅作参考」。
+   - **三基准曲线（V1.2）**：`include_curves=True` 时 `curves` 为 40–60 个采样点（含 `W0` 与当前在制品插点），字段为 `wip` / `th_best` / `th_pwc` / `th_worst` 与对应 `ct_*_days`；`applicability.level == "restricted"` 且未指定子区间时 `curves` 为空数组，不得据此判断曲线缺失是缺陷。
+   - **波动性与排队估算（V1.2）**：`process_variability` 每道工序给出 `cv0`（`cv0_source`：`stopwatch_samples` / `node_config` / `global_default`）、`cv_e` 与 `cv_e_breakdown`（`cv0_sq` / `breakdown_sq` / `changeover_sq`）、`cv_a`（`cv_a_source`：`simulation` / `static_linking` / `static_first_process`）、`utilization_pct`、`estimated_queue_sec`、`queue_share_pct`、`queue_unstable` 与实测 `sim_cv_a` / `sim_cv_e` / `sim_cv_d`。读法：
+     - `queue_unstable == true`（利用率 ≥99%）时 `estimated_queue_sec` 为 `null`，只能表述为「排队发散」，不得给出排队时长数值。
+     - 排队估算用多机台 Sakasegawa / Kingman VUT 稳态近似，属稳态近似而非仿真实测；汇报时必须说明口径，不得当作仿真结果。
+     - `cv_a_source == "simulation"` 才是仿真实测；`static_linking` / `static_first_process` 为静态推算，供应商按批到货时首工序实测 `CV_a` 会因大量零间隔偏大（本版未做批量折算），汇报时需提示。
+     - 实测 CV 样本不足（<5）或均值为 0 时为 `null`，不得编造；首工序若统计窗口内没有预热后的到货事件，实测 `CV_a` 为空并回退「首工序默认」。
+     - `utilization_sensitivity` 是主放大工序（排队估算最重 → 瓶颈 → 利用率最高）的利用率–排队时长曲线，用于说明排队随利用率非线性陡增，不得当作多工序对比。
+   - **V1.2 新增诊断码**：`variability_queue_amplification`（利用率 ≥85% 且（`cv_e >= 0.5` 或 排队 ≥2 倍有效加工）；利用率 ≥95% 或 排队 ≥4 倍为 high）与 `lead_time_tail_risk`（实测口径下 `p95 / avg >= 1.8`）。两者都依赖波动性口径，汇报时与 `process_variability` 一起说明。
+   - **波动性输入取自该次仿真的输入快照**：节点上的秒表样本 `fieldCtSamplesSec` 或手工 `processCtCv` 改动后，需重新运行仿真，诊断才会按新快照采用；否则仍按旧快照口径计算，不得据此断言「秒表样本未生效」。
 6. **断链韧性与导出交付**：需要抗风险评估时调用 `run_resilience_analysis`（可开启 `compare_strategies=True` 横向比较安全库存、双源备援与临时加班）；需向用户交付文件时调用 `export_alternative_artifact` 导出至 `output/` 目录。
 
 ## 图谱节点与连线关键字段
@@ -42,7 +51,7 @@ description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、�
   - 物料流主体：`supplier`、`inventory`、`supermarket`、`fifo_lane`、`process`、`assembly_process`、`lead_process`、`transport_node`、`internal_transport`、`customer`
   - 控制与辅助：`control`、`heijunka`、`worker_pool`、`kaizen`、`comment`
 - **常用节点 `data` 字段**：
-  - 工序（`process` / `assembly_process`）：`label`、`cycleTimeSec`（秒）、`changeoverTimeSec`（秒）、`batchSize`、`machines`、`operators`、`uptimePct`（0–100）、`yieldPct`（0–100）、`bomMultiplier`、`foreignOccupiedPct`、`dataSource`（`system_export` / `stopwatch` / `estimate`）、`dataSourceNote`
+  - 工序（`process` / `assembly_process`）：`label`、`cycleTimeSec`（秒）、`changeoverTimeSec`（秒）、`batchSize`、`machines`、`operators`、`uptimePct`（0–100）、`yieldPct`（0–100）、`mttrSec`（秒，V1.2 波动性优先读取；`mttrMin` 兼容）、`bomMultiplier`、`foreignOccupiedPct`、`dataSource`（`system_export` / `stopwatch` / `estimate`）、`dataSourceNote`；V1.2 波动性可选字段：`fieldCtSamplesSec`（现场秒表净加工样本，秒，≥3 个正样本时自动算 `CV_0`）、`processCtCv`（手工指定净加工波动 `CV_0`）
   - 仓储/缓冲（`inventory` / `supermarket` / `fifo_lane`）：`label`、`quantity`、`maxCapacity`、`safetyStock`、`dataSource`
   - 供应商（`supplier`）：`label`、`deliveryFrequencyDays`、`batchSize`、`reliabilityPct`
   - 外部/内部物流（`transport_node` / `internal_transport`）：`label`、`transportTimeMin`、`roundTripMin`、`vehicles`、`carrierCapacity`
@@ -54,5 +63,5 @@ description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、�
 - **易混淆指标严格区分**：严禁混用 `scrap_units`（报废不可恢复件数）与 `rework_units`（返工回流件数）；严禁混用 `working_pct`（含外部订单的总加工占比）与 `internal_working_pct` / `foreign_working_pct`；严禁把 `static_daily_capacity`（静态理论日产能）当作 `avg_daily_throughput`（仿真实际日均产出）或 `customer_daily_shipments`（客户实际日发运量）。
 - **告警如实透传**：必须向用户完整传达 `warnings`、`formula_deviations` 与 `warmup_warning`，不得隐去结构断链或稳态公式偏差提示。
 - **流动诊断的汇报口径**：向用户汇报流动诊断时，用业务语言说明「实际吞吐 / 平均在制品 / 平均流动时间」与「原始流程时间（T₀）/ 瓶颈有效产能上限 / 理想临界在制品（W₀）」的差距，并先说明流量守恒是否成立、流动时间样本覆盖率与证据质量是否足够（`insufficient_evidence` 时不得表述为稳态）；无样本时不得给出 P50 / P95；不得给出「综合健康分数」或「应砍掉 X% 库存」这类结论；多品种、专用支路或含装配合流的图，必须同时说明 `rb_basis`（`mix_fixed_ratio` / `min_fallback`）与 `t0_basis` 的口径限制，不得把单一「全厂日产能」当作承诺值。
-- **已知仿真语义缺口（缓冲 → 缓冲）**：连续缓冲区（缓冲直接连到下一个缓冲）转移落地后不会触发下游工序投料，只有供应商到货、工序完工与阻塞机台释放时才触发。到达缓冲的件会被完整记录、不重复计数、流量守恒成立，但**跨缓冲自动投料语义尚未完整支持**：不得把该类模型当作完整生产能力案例对外展示，其产出与流动时间可能偏低；需要该能力时请保留「工序 → 缓冲 → 工序」的常规连接。
+- **连续缓冲区（缓冲 → 缓冲）自动投料（V1.2 T2.0 起已支持）**：缓冲直接连到下一个缓冲时，转移落地后会立即触发下游工序取料，不再需要保留「工序 → 缓冲 → 工序」的常规连接；到达缓冲的件仍只记录一次、流量守恒照常检验。历史仿真结果按当时引擎版本保存，跨版本比较前需重新运行仿真。
 - **人机权责边界**：AI 负责生成模型、运行定量仿真与对比改善效果；是否将候选方案设为主线执行、调整现行班制与库存策略，由人最终拍板。

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import type { Edge, Node } from '@xyflow/react';
-import { Grid3x3 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Grid3x3 } from 'lucide-react';
 import { useVsmStore } from '../../store/useVsmStore';
 import type { AvailabilityBasis, VsmEdgeData, VsmNodeData } from '../../types/vsm';
 import {
@@ -30,6 +30,7 @@ export function ProcessInspector({
   onOpenSetupMatrix,
 }: ProcessInspectorProps) {
   const [tab, setTab] = useState<'base' | 'cap' | 'multi' | 'src'>('cap');
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const kpis = useVsmStore((s) => s.kpis);
   const updateNodeData = useVsmStore((s) => s.updateNodeData);
 
@@ -37,6 +38,22 @@ export function ProcessInspector({
   const metric = kpis?.process_metrics.find((m) => m.node_id === node.id);
   const loadPct = metric?.load_ratio_pct ?? 0;
   const loadCls = loadPct > 100 ? 'is-bad' : loadPct >= 85 ? 'is-warn' : 'is-ok';
+
+  // V1.2 T2.2：现场秒表样本自动算净加工波动 CV₀（至少 3 个正样本，与后端 _resolve_cv0 同口径）
+  const ctSamples = Array.isArray(d.fieldCtSamplesSec)
+    ? d.fieldCtSamplesSec.filter(
+        (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
+      )
+    : [];
+  const autoCv0 = (() => {
+    if (ctSamples.length < 3) return null;
+    const mean = ctSamples.reduce((acc, v) => acc + v, 0) / ctSamples.length;
+    if (mean <= 0) return null;
+    const variance =
+      ctSamples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (ctSamples.length - 1);
+    return Math.sqrt(variance) / mean;
+  })();
+  const manualCv0 = typeof d.processCtCv === 'number' ? d.processCtCv : null;
 
   const hasEdgeBomOverride = edges.some(
     (edge) =>
@@ -352,6 +369,67 @@ export function ProcessInspector({
           )}
 
           <ForeignOrdersEditor nodeId={node.id} orders={d.foreignOrders} />
+
+          {/* V1.2 T2.4：波动性高级折叠区（可选 CV₀ + 秒表自动 CV 徽章） */}
+          <div className="insp-section-card">
+            <button
+              type="button"
+              className="link-btn"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              {showAdvanced ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+              高级（波动性）
+            </button>
+            {showAdvanced && (
+              <>
+                <div className="inspector-tip">
+                  <span
+                    className={`vsm-badge ${
+                      manualCv0 !== null
+                        ? 'badge-warn'
+                        : autoCv0 !== null
+                          ? 'badge-info'
+                          : 'badge-muted'
+                    }`}
+                  >
+                    {manualCv0 !== null
+                      ? `手工指定 CV₀ = ${manualCv0.toFixed(3)}`
+                      : autoCv0 !== null
+                        ? `秒表自动 CV₀ = ${autoCv0.toFixed(3)}（${ctSamples.length} 个样本）`
+                        : '无秒表样本（至少 3 个正样本才自动计算）'}
+                  </span>
+                  <div style={{ marginTop: 4 }}>
+                    净加工波动 CV₀ 优先级：现场秒表样本 → 节点手工指定 → 仿真配置或默认 0.10；
+                    流动诊断的波动性与排队估算按该口径读取。
+                  </div>
+                </div>
+                <label className="field-check">
+                  <input
+                    type="checkbox"
+                    checked={manualCv0 !== null}
+                    onChange={(e) =>
+                      updateNodeData(node.id, {
+                        processCtCv: e.target.checked ? Number((autoCv0 ?? 0.1).toFixed(3)) : undefined,
+                      })
+                    }
+                  />
+                  <span>手工指定净加工波动 CV₀（勾选后优先于秒表样本）</span>
+                </label>
+                {manualCv0 !== null && (
+                  <NumField
+                    label="净加工波动 CV₀"
+                    value={manualCv0}
+                    onChange={(v) =>
+                      updateNodeData(node.id, { processCtCv: Math.min(3, Math.max(0, v)) })
+                    }
+                    step={0.05}
+                    min={0}
+                  />
+                )}
+              </>
+            )}
+          </div>
         </Tabs.Content>
 
         <Tabs.Content value="multi" className="insp-tab-content">

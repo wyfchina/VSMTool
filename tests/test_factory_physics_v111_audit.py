@@ -156,8 +156,8 @@ def test_g16b_buffer_to_buffer_transfer_counts_exit():
 def test_g16b_capacity_limited_end_buffer_counts_each_exit_once():
     """终点缓冲区容量受限：缓冲已满时不得转移，已到达的件必须计数且不重复。
 
-    缓冲容量 5 → 统计期内最多 5 件到达终点缓冲；p2 在当前引擎下不会主动从该缓冲取料
-    （缓冲到缓冲转移不触发下游供料），因此到达件数是确定的 5 件。
+    T2.0 修复后下游工序会从终点缓冲取料，因此统计期内到达件数会超过缓冲容量 5；
+    这里验证「不漏记、不重复、守恒成立」，下游是否继续加工由 T2.0 回归用例单独断言。
     """
     graph = _chain_line(b2_cap=5.0)
     _set_measurement(graph, {"p1": "start", "b2": "end"})
@@ -165,13 +165,46 @@ def test_g16b_capacity_limited_end_buffer_counts_each_exit_once():
     st = sim.flow_boundaries["custom_range"]
     d = compute_flow_diagnostics(graph, 80.0, AVAIL, simulation=sim, boundary="custom_range")
 
-    # 每个离界件只记录一次：到达件数恰好等于终点缓冲容量
-    assert st.exits_count == pytest.approx(5.0)
-    assert st.entries_count > st.exits_count
-    # 不得重复计数：流出件数不超过「期初在制品 + 本期流入」
+    # 每个离界件只记录一次：流出件数不超过「期初在制品 + 本期流入」
+    assert st.exits_count > 0
     assert st.exits_count <= st.wip_window_start + st.entries_count + 1e-6
     assert d.flow_balance.status == "balanced"
     assert d.flow_balance.residual_units == pytest.approx(0.0, abs=1e-6)
+
+
+# ---------- T2.0：缓冲 → 缓冲转移后必须触发下游工序投料 ----------
+
+
+def test_t20_buffer_to_buffer_feeds_downstream_process():
+    """连续缓冲区（B1 → B2）转移落地后，下游工序 P2 必须继续加工并把件送到客户。"""
+    graph = _chain_line()
+    sim = run_discrete_simulation(graph, 80.0, AVAIL, _cfg(sim_days=4.0, warmup_days=1.0, replications=1))
+    p2 = next(pm for pm in sim.process_metrics if pm.node_id == "p2")
+
+    # 修复前 P2 永不取料（completed_units == 0），修复后必须真实加工
+    assert p2.completed_units > 0
+    assert sim.avg_daily_throughput > 0
+    assert sim.total_completed_units > 0
+
+    d = compute_flow_diagnostics(graph, 80.0, AVAIL, simulation=sim)
+    assert d.flow_balance.status == "balanced"
+    assert d.flow_balance.residual_units == pytest.approx(0.0, abs=1e-6)
+    assert d.littles_law.status != "inconsistent"
+
+
+def test_t20_capacity_limited_buffer_keeps_flowing():
+    """容量受限的连续缓冲区：下游取料后终点缓冲持续有件到达，且不重复计数。"""
+    graph = _chain_line(b2_cap=5.0)
+    _set_measurement(graph, {"p1": "start", "b2": "end"})
+    sim = run_discrete_simulation(graph, 80.0, AVAIL, _cfg(sim_days=2.0, warmup_days=0.0, replications=1))
+    st = sim.flow_boundaries["custom_range"]
+    p2 = next(pm for pm in sim.process_metrics if pm.node_id == "p2")
+
+    # 容量 5 的终点缓冲在统计期内到达件数必须超过容量（下游持续取料）
+    assert st.exits_count > 5.0
+    assert p2.completed_units > 0
+    # 不重复计数
+    assert st.exits_count <= st.wip_window_start + st.entries_count + 1e-6
 
 
 # ---------- T1.12 / G15b：无样本时不得给出分位数 ----------

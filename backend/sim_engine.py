@@ -388,6 +388,41 @@ class _BufferSim:
 
 
 @dataclass
+class _Welford:
+    """在线均值 / 方差统计器（V1.2 T2.2：工序到达、在机有效耗时与离去间隔的变异系数）。"""
+
+    n: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+
+    def add(self, x: float) -> None:
+        self.n += 1
+        delta = x - self.mean
+        self.mean += delta / self.n
+        self.m2 += delta * (x - self.mean)
+
+    def cv(self, min_n: int = 5) -> float | None:
+        """样本标准差 / 均值；样本不足或均值为 0 时返回 None。"""
+        if self.n < min_n or self.mean <= 0:
+            return None
+        var = self.m2 / (self.n - 1)
+        return math.sqrt(max(0.0, var)) / self.mean
+
+
+def _cv_or_none(stats: _Welford) -> float | None:
+    v = stats.cv()
+    return None if v is None else round(v, 4)
+
+
+def _avg_optional(values: list[float | None], ndigits: int = 4) -> float | None:
+    """多次仿真聚合：对非 None 的取值取均值（全部为 None 时返回 None）。"""
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return None
+    return round(sum(vals) / len(vals), ndigits)
+
+
+@dataclass
 class _MachineSim:
     state: str = "starved"  # working | changeover | breakdown | blocked | starved
     state_since: float = 0.0
@@ -418,6 +453,8 @@ class _MachineSim:
     # transition() 调用前就会被改写（开工取料 / 完工清空），直接读它会把上一段
     # 空转时间算成在机、把加工时间漏算。
     holding_item_for_wip: bool = False
+    # V1.2 T2.2：当前工件上料（开工取料）时刻，用于统计单件在机有效耗时（含换型与故障中断）
+    item_loaded_at: float | None = None
 
     def transition(self, new_state: str, now: float, warmup_sec: float) -> None:
         if now > self.state_since:
@@ -483,6 +520,12 @@ class _ProcessSim:
     # 装配争用时按品种需求比例轮转：品种下标 -> 需求权重 / 已开工套数（不设品种优先级）
     assembly_weights: dict[int, float] = field(default_factory=dict)
     assembly_started: dict[int, float] = field(default_factory=dict)
+    # V1.2 T2.2：到达 / 在机有效耗时 / 离去间隔的在线 Welford 统计（仅 warmup 之后采样）
+    cv_a_stats: _Welford = field(default_factory=_Welford)
+    cv_e_stats: _Welford = field(default_factory=_Welford)
+    cv_d_stats: _Welford = field(default_factory=_Welford)
+    last_arrival_at: float | None = None
+    last_departure_at: float | None = None
 
 
 def _resolve_sim_node_accepted(
@@ -1584,12 +1627,37 @@ def _run_single_replication(
                 custom_ct_all_samples.append(ct_d)
                 custom_ct_scrap_samples.append(ct_d)
 
+    def record_arrival(p: _ProcessSim, now: float) -> None:
+        """V1.2 T2.2：记录工件到达本工序的间隔样本（仅 warmup 之后；首个样本只建立基线）。"""
+        if now < warmup_sec:
+            return
+        if p.last_arrival_at is not None:
+            p.cv_a_stats.add(now - p.last_arrival_at)
+        p.last_arrival_at = now
+
+    def record_departure(p: _ProcessSim, now: float) -> None:
+        """V1.2 T2.2：记录工件完工离去的间隔样本（仅 warmup 之后；首个样本只建立基线）。"""
+        if now < warmup_sec:
+            return
+        if p.last_departure_at is not None:
+            p.cv_d_stats.add(now - p.last_departure_at)
+        p.last_departure_at = now
+
+    def record_item_effective(p: _ProcessSim, m: _MachineSim, now: float) -> None:
+        """V1.2 T2.2：记录单件在机有效耗时（上料开工到完工，含换型与故障中断）。"""
+        if now < warmup_sec or m.item_loaded_at is None:
+            return
+        p.cv_e_stats.add(now - m.item_loaded_at)
+
     def _on_arrive_at_buffer(buf_idx: int, item: _Item | None, now: float) -> None:
         """工件实际到达某个缓冲：登记度量起点进入与度量终点出界。
 
         V1.1.1 审核 T1.11：终点为缓冲时，「工件进入该缓冲」即为出界；连续缓冲区直接转移
         （B1 → B2）与阻塞解除后的转移同样必须登记。每个工件在每个边界只登记一次
         （见 ``_Item.*_exit_recorded``），因此与工序完工处的登记不会重复计数。
+
+        V1.2 T2.2：同时作为下游工序的到达事件，用于统计到达间隔变异系数 ``sim_cv_a``
+        （一个缓冲供给多个工序时，各工序都按该缓冲的到达流计）。
         """
         if item is None or item.is_foreign:
             return
@@ -1598,6 +1666,8 @@ def _run_single_replication(
             _mark_custom_entry(item, now)
         if has_measure_range and b.is_measure_end:
             _record_custom_exit(item, now)
+        for dp_idx in b.downstream_proc_indices:
+            record_arrival(processes[dp_idx], now)
 
     def _make_new_item(prod_idx: int, now: float, is_measure_start: bool) -> _Item:
         """t>=0 新投料 / 供应商到货工件：登记交付边界进入事件。"""
@@ -1829,7 +1899,13 @@ def _run_single_replication(
         _record_delivery_exit(item, now)
         return True
 
-    def _push_buf_and_forward(buf_idx: int, item: _Item, now: float) -> None:
+    def _push_buf_and_forward(buf_idx: int, item: _Item, now: float, *, from_forward: bool = False) -> None:
+        """把工件送入缓冲；缓冲 → 缓冲直接转移落地时补一次下游工序投料（T2.0）。
+
+        ``from_forward=True`` 只用于缓冲 → 缓冲直接转移的递归调用：外部调用方（工序完工、
+        供应商/运输到达、阻塞释放）调用后都会自行 ``try_feed_downstream``，此处不重复调用，
+        以免改变既有事件顺序（尤其早于 ``release_worker_and_wake`` 派料）。
+        """
         _on_arrive_at_buffer(buf_idx, item, now)
         if _try_ship_backorder(buf_idx, item, now):
             return
@@ -1842,9 +1918,12 @@ def _run_single_replication(
                 and len(buffers[db].queue) < buffers[db].max_cap
             ]
             if elig_b:
-                _push_buf_and_forward(elig_b[0], item, now)
+                _push_buf_and_forward(elig_b[0], item, now, from_forward=True)
                 return
         b.push(item, now, warmup_sec)
+        if from_forward:
+            # T2.0：缓冲 → 缓冲转移落地后必须触发下游工序投料，否则连续缓冲区下游不会取料
+            try_feed_downstream(buf_idx, now)
 
     def _try_forward_to_buf(target_buf_idx: int, now: float) -> None:
         tb = buffers[target_buf_idx]
@@ -1859,6 +1938,8 @@ def _run_single_replication(
                     try_release_blocked(ub_idx, now)
                     continue
                 tb.push(it, now, warmup_sec)
+                # T2.0：排队转发落地后同样唤醒下游工序（此前该路径无人投料）
+                try_feed_downstream(target_buf_idx, now)
                 try_release_blocked(ub_idx, now)
 
     def try_acquire_worker(p: _ProcessSim, m: _MachineSim) -> bool:
@@ -2095,6 +2176,12 @@ def _run_single_replication(
                 _mark_custom_entry(item, now)
 
         m.current_item = item
+        m.item_loaded_at = now
+        # V1.2 T2.2：按需直接开工（无限入口缓冲取料或无入缓冲）时，到达事件就是开工时刻
+        if not item.is_foreign and (
+            pulled_buf_idx is None or pulled_buf_idx in infinite_entry_set or not p.in_buf_indices
+        ):
+            record_arrival(p, now)
         m.is_foreign_work = item.is_foreign
         if item.is_foreign:
             co_dur = item.foreign_co_sec if (not m.last_was_foreign) else 0.0
@@ -2180,6 +2267,7 @@ def _run_single_replication(
                         daily_output[day_index(now)] += 1.0
                     if now >= warmup_sec:
                         up_p.completed_units += 1
+                        record_departure(up_p, now)
                         if up_p.is_terminal:
                             nonlocal total_completed_fg
                             total_completed_fg += 1
@@ -2501,6 +2589,7 @@ def _run_single_replication(
 
             if now >= warmup_sec and not is_foreign_item:
                 p.total_cycle_sec += now - m.proc_started_at
+                record_item_effective(p, m, now)
             m.remaining_proc_sec = 0.0
 
             if is_foreign_item:
@@ -2543,6 +2632,7 @@ def _run_single_replication(
                     daily_output[day_index(now)] += 1.0
                 if now >= warmup_sec:
                     p.completed_units += 1
+                    record_departure(p, now)
                     if p.is_terminal:
                         total_completed_fg += 1
                         prod_completed[item_prod] = prod_completed.get(item_prod, 0) + 1
@@ -2574,6 +2664,7 @@ def _run_single_replication(
                     daily_output[day_index(now)] += 1.0
                 if now >= warmup_sec:
                     p.completed_units += 1
+                    record_departure(p, now)
                     if p.is_terminal:
                         total_completed_fg += 1
                         prod_completed[item_prod] = prod_completed.get(item_prod, 0) + 1
@@ -2797,6 +2888,9 @@ def _run_single_replication(
                 foreign_working_pct=round(min(w_pct, fw_pct), 2),
                 foreign_completed_units=float(p.foreign_completed_units),
                 avg_in_process_wip=round(proc_in_process_avg[p.idx], 3),
+                sim_cv_a=_cv_or_none(p.cv_a_stats),
+                sim_cv_e=_cv_or_none(p.cv_e_stats),
+                sim_cv_d=_cv_or_none(p.cv_d_stats),
             )
         )
 
@@ -3088,6 +3182,9 @@ def run_discrete_simulation(
                     avg_in_process_wip=round(
                         sum((x.avg_in_process_wip or 0.0) for x in rows) / n_rep, 3
                     ),
+                    sim_cv_a=_avg_optional([x.sim_cv_a for x in rows]),
+                    sim_cv_e=_avg_optional([x.sim_cv_e for x in rows]),
+                    sim_cv_d=_avg_optional([x.sim_cv_d for x in rows]),
                 )
             )
 

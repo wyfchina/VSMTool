@@ -460,11 +460,18 @@ class DiagnoseFlowPhysicsIn(BaseModel):
     )
     subrange_end_id: str | None = Field(default=None, description="可选：显式子区间终点节点 ID")
     include_curves: bool = Field(
-        default=False, description="是否返回三条基准曲线采样点（V1.2 起提供，当前版本恒为空数组）"
+        default=False,
+        description=(
+            "是否返回三条基准曲线采样点（Best / PWC / Worst 的吞吐与流动时间随在制品变化，V1.2 T2.1 起提供）；"
+            "受限拓扑下只有传 true 才会输出曲线，默认不返回以控制体积"
+        ),
     )
     include_all_processes: bool = Field(
         default=False,
-        description="是否返回全部工序的排队贡献明细（V1.2 起提供）；默认仅返回排队贡献 Top 5",
+        description=(
+            "是否返回全部工序的波动与排队估算（process_variability，V1.2 T2.2 起提供）；"
+            "默认仅返回前 5 道工序"
+        ),
     )
 
 
@@ -1125,7 +1132,7 @@ def tool_diagnose_simulation_timeseries(args: DiagnoseSimulationTimeseriesIn) ->
 
 
 def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
-    """工厂物理学流动诊断（V1.1.1）：统一计量边界下的吞吐 / 在制品 / 流动时间与静态理论基准。"""
+    """工厂物理学流动诊断（V1.2）：统一计量边界下的吞吐 / 在制品 / 流动时间、静态理论基准、三基准曲线与工序波动排队估算。"""
     init_db()
     with get_session_factory()() as db:
         alt = _get_alt_or_raise(db, args.alternative_id)
@@ -1186,6 +1193,21 @@ def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
                 "static_basis": (
                     "静态基准的输入来源：snapshot（该次仿真的输入快照）/ fingerprint_matched（指纹一致）/ "
                     "current_unverified（无快照且无法核验，此时不使用历史仿真运行点，禁止跨版本混算）/ current"
+                ),
+                "curves": (
+                    "三基准曲线采样点：wip 为横轴在制品，th_* 为吞吐（件/天），ct_*_days 为流动时间（天）；"
+                    "仅在 r_b > 0、T0 > 0、非 legacy 且拓扑适用（或 include_curves=true）时给出，否则为空数组"
+                ),
+                "process_variability": (
+                    "逐工序波动与排队估算：cv0 为净加工波动（来源 cv0_source：stopwatch_samples 现场秒表样本 / "
+                    "node_config 节点手工指定 / global_default 仿真配置或默认 0.10）；cv_e 为含故障与换型的有效加工波动，"
+                    "cv_e_breakdown 为方差三项（cv0_sq / breakdown_sq / changeover_sq）；cv_a 为到达波动"
+                    "（cv_a_source：simulation 仿真实测 / static_linking 上游 CV_d 传递 / static_first_process 首工序默认）；"
+                    "estimated_queue_sec 为多机台 VUT 稳态近似排队时长，queue_unstable=true（利用率 ≥ 99%）时不给出；"
+                    "sim_cv_a / sim_cv_e / sim_cv_d 为 DES 实测值，样本不足 5 条或旧口径结果为 null"
+                ),
+                "utilization_sensitivity": (
+                    "主放大工序（排队估算最重者）的「利用率–排队时长」敏感度曲线，整条曲线属同一工序（node_id / label）"
                 ),
             },
         }

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict, deque
 from typing import Literal
 
@@ -1788,6 +1789,38 @@ def calculate_vsm_kpis(
     )
 
 
+# ---------- V1.2 T2.2：多服务台 Sakasegawa / Kingman 排队估算 ----------
+
+# 利用率达到该值时稳态排队公式发散，不给出估算
+QUEUE_UNSTABLE_UTILIZATION = 0.99
+# 静态告警里「定量排队倍数参考」使用的名义波动（节点没有波动数据时的中位假设）
+NOMINAL_CV_A = 0.5
+NOMINAL_CV_E = 0.5
+
+
+def vut_queue_sec(
+    cv_a: float, cv_e: float, utilization: float, machines: int, te_sec: float
+) -> float | None:
+    """多服务台 Sakasegawa / Kingman 排队时长（秒），稳态公式不适用时返回 ``None``。
+
+    CT_q ≈ ((CV_a² + CV_e²) / 2) · (u^(√(2(m+1)) − 1) / (m · (1 − u))) · t_e
+
+    - ``m = 1`` 时退化为经典 VUT 公式 ((CV_a² + CV_e²) / 2) · (u / (1 − u)) · t_e；
+    - ``t_e`` 必须是**单台机**的有效加工时间（不除机台数）；
+    - ``u`` ∉ (0, 0.99) 或 ``t_e <= 0`` 时不给出估算（排队发散或无负荷）。
+    """
+    if te_sec <= 0 or machines < 1:
+        return None
+    if utilization <= 0 or utilization >= QUEUE_UNSTABLE_UTILIZATION:
+        return None
+    expo = math.sqrt(2.0 * (machines + 1)) - 1.0
+    return (
+        ((cv_a**2 + cv_e**2) / 2.0)
+        * (utilization**expo / (machines * (1.0 - utilization)))
+        * te_sec
+    )
+
+
 def _detect_static_formula_deviations(
     ordered_nodes: list[VsmNode],
     process_metrics: list[ProcessMetricOut],
@@ -1871,6 +1904,20 @@ def _detect_static_formula_deviations(
             reasons.append(f"共享工人池「{wp.label}」分配负荷 {wp.allocated_pct:.0f}% / {wp.headcount} 人")
         if shift_ratio >= 1.3:
             reasons.append(f"跨工序班次有效工时极差比达 {shift_ratio:.2f}x（间歇停开易致 WIP 周期积压）")
+        # V1.2 T2.2：给高负荷工序追加定量排队倍数参考（保留原 code，兼容既有测试）
+        for pm in sorted(high_load, key=lambda x: x.load_ratio_pct, reverse=True)[:2]:
+            machines = max(1, int(pm.machines))
+            # effective_cycle_sec 已除机台数，VUT 需要单台机的有效加工时间
+            te_per_machine = pm.effective_cycle_sec * machines
+            queue_sec = vut_queue_sec(
+                NOMINAL_CV_A, NOMINAL_CV_E, pm.load_ratio_pct / 100.0, machines, te_per_machine
+            )
+            if queue_sec is None or te_per_machine <= 0:
+                continue
+            reasons.append(
+                f"按名义波动（CV_a=CV_e=0.5）估算，工序「{pm.label}」排队约为其有效加工时间的 "
+                f"{queue_sec / te_per_machine:.1f} 倍"
+            )
         if over_100 or any(wp.overloaded for wp in tight_pools):
             bias = "产线在制品持续发散，稳态利特尔法则失效，实际前置期可能高于静态测算 50% 以上"
             sev: Literal["info", "warning", "high"] = "high"
