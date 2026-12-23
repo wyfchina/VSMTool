@@ -431,6 +431,65 @@ class SimulationConfigIn(BaseModel):
     shift_calendar_id: str | None = None
 
 
+# ---------- 工厂物理学（Factory Physics）V1.1：统一计量边界 ----------
+
+FlowBoundaryKind = Literal["manufacturing", "delivery", "custom_range"]
+
+
+class FlowBoundarySimStatsOut(BaseModel):
+    """单个测量边界内的同口径 DES 统计（V1.1 新增，V1.1.1 口径修正）。
+
+    WIP 口径：边界内缓冲队列 + 在机件时间平均；统计窗口为半开区间 [warmup, sim_days)，
+    结束时刻的事件不计入。制造 / 交付边界的件数折算为成品等价件（BOM 配比）；
+    自定义子段内部无合流且内部 BOM 配比均为 1 时，统一使用该子段的实际零件单位。
+    计算层保留原始精度，展示层负责格式化。
+    """
+
+    boundary: FlowBoundaryKind
+    # 缓冲队列时间平均（成品等价件）
+    wip_buffer_avg: float = 0.0
+    # 在机件时间平均（成品等价件）
+    wip_in_process_avg: float = 0.0
+    wip_total_avg: float = 0.0
+    # 统计窗口起止时刻的 WIP 快照，用于非稳态判断与流量守恒
+    wip_window_start: float = 0.0
+    wip_window_end: float = 0.0
+    # 统计窗口长度（天）
+    window_days: float = 0.0
+    entries_count: float = 0.0
+    # 合格离界件数
+    exits_count: float = 0.0
+    # 报废流出件数（物理件）
+    scrap_out_count: float = 0.0
+    # 合格品吞吐（件/天）
+    throughput_per_day: float = 0.0
+    # 报废流出速率（件/天）
+    scrap_out_per_day: float = 0.0
+    # 全部离界速率 = 合格 + 报废（件/天）
+    outflow_per_day: float = 0.0
+    # 全部离界件（合格 + 报废）的流动时间分布（天）；仅对有明确进入时间戳的离界件统计。
+    # 无样本时平均 CT 可由利特尔反推（lead_time_basis = inferred_littles_law），分位数一律为 None。
+    avg_ct_days: float | None = None
+    p50_ct_days: float | None = None
+    p95_ct_days: float | None = None
+    # 合格离界件的流动时间（天），主界面「实际流动时间」采用；无样本时为 None（不得用全部离界件兜底）
+    avg_ct_good_days: float | None = None
+    p95_ct_good_days: float | None = None
+    # 报废离界件的流动时间（天）；无样本时为 None
+    avg_ct_scrap_days: float | None = None
+    p95_ct_scrap_days: float | None = None
+    ct_sample_count: int = 0
+    ct_sample_good_count: int = 0
+    ct_sample_scrap_count: int = 0
+    # 流动时间样本覆盖率 = 有进入时间戳的离界件 / 全部离界件（0~1）
+    ct_sample_coverage: float = 0.0
+    lead_time_basis: Literal["observed", "inferred_littles_law", "no_output"] = "observed"
+    # 边界身份：度量起点 / 终点节点 ID 与边界内包含的节点 ID（制造 / 交付边界起止为空）
+    start_node_id: str | None = None
+    end_node_id: str | None = None
+    included_node_ids: list[str] = Field(default_factory=list)
+
+
 class ProcessSimMetricOut(BaseModel):
     node_id: str
     label: str
@@ -446,6 +505,8 @@ class ProcessSimMetricOut(BaseModel):
     avg_cycle_sec: float
     foreign_working_pct: float = 0.0
     foreign_completed_units: float = 0.0
+    # V1.1：该工序在机件时间平均（件，不含外协件；统计窗口 = [warmup, sim_days]）
+    avg_in_process_wip: float | None = None
 
 
 class BufferSimMetricOut(BaseModel):
@@ -544,6 +605,17 @@ class SimulationResultOut(BaseModel):
     backorder_fulfilled_units: float | None = None
     backorder_avg_delay_days: float | None = None
     backorder_p95_delay_days: float | None = None
+    # V1.1 工厂物理学：flow_metrics_basis 标记边界统计口径
+    # （"v1.1.1_half_open_conservation" / 旧 V1.1 "v1.1_boundary_aligned" / "legacy_buffer_only"）
+    flow_metrics_basis: str = "legacy_buffer_only"
+    # lead_time_basis 标记 lead time 的来源：observed（有样本实测）/
+    # inferred_littles_law（无样本，按利特尔法则由 WIP / 吞吐反推）/ legacy（历史记录）
+    lead_time_basis: str = "observed"
+    # 全图口径 WIP：缓冲 + 在机（件，原始单位，不做 BOM 折算）；历史结果缺失时为 None
+    system_avg_wip_units: float | None = None
+    in_process_avg_wip_units: float | None = None
+    # V1.1：各测量边界同口径统计
+    flow_boundaries: dict[str, FlowBoundarySimStatsOut] = Field(default_factory=dict)
 
 
 class SimCompareRequest(BaseModel):
@@ -952,3 +1024,229 @@ class FieldImportResponse(BaseModel):
     imported_photos: int
     imported_audios: int
     checklist: VerificationChecklistOut
+
+
+# ---------- 工厂物理学（Factory Physics）V1.1：流动诊断 ----------
+
+
+CurveApplicabilityLevel = Literal["high", "reference", "restricted"]
+
+
+class FlowCoreMetricsOut(BaseModel):
+    """流动诊断核心指标：吞吐 / 在制品 / 流动时间 与静态理论基准。"""
+
+    th_per_day: float
+    wip_units: float
+    wip_buffer_units: float
+    # 在机件：仿真口径为实测；静态口径为 TH × T0 估算；无法可靠估算时为 None（暂无数据）
+    wip_in_process_units: float | None = None
+    in_process_basis: Literal["simulation", "static_estimate", "unavailable", "legacy"] = "simulation"
+    # 平均流动时间（合格离界件口径）；无独立样本或无法可靠估算时为 None（暂无数据）
+    ct_days: float | None = None
+    ct_p95_days: float | None = None
+    rb_per_day: float
+    t0_eff_days: float
+    t0_net_days: float
+    w0_units: float
+    wip_to_w0_ratio: float
+    ct_to_t0_ratio: float | None = None
+    th_to_rb_ratio: float
+    customer_demand_per_day: float
+    # 折算到本边界计量单位后的需求（BOM 独立子段按零件单位计量时与 customer_demand_per_day 不同）
+    boundary_demand_per_day: float | None = None
+    unconstrained_capacity_per_day: float
+    demand_constrained_deliverable_per_day: float
+    bottleneck_node_id: str | None = None
+    bottleneck_label: str | None = None
+    # single_path / main_path / critical_path / demand_weighted_mix / unavailable
+    t0_basis: str = "single_path"
+    # network_max_flow / mix_fixed_ratio / min_fallback / unavailable
+    rb_basis: str = "network_max_flow"
+    # 静态估算的限制说明（仅静态口径可能给出）
+    static_estimate_note: str | None = None
+
+
+class FlowBalanceOut(BaseModel):
+    """流量守恒检查（V1.1.1）：WIP_期末 = WIP_期初 + 流入 − 合格流出 − 报废流出。
+
+    守恒用于验证计量是否正确，先于利特尔法则；不成立时不再给出利特尔结论。
+    """
+
+    status: Literal[
+        "balanced",
+        "imbalanced",
+        "skipped_static",
+        "skipped_legacy_sim",
+        "skipped_incompatible_units",
+        "skipped_no_data",
+    ]
+    window_days: float | None = None
+    wip_start_units: float | None = None
+    entries_count: float | None = None
+    exits_good_count: float | None = None
+    scrap_out_count: float | None = None
+    wip_end_units: float | None = None
+    residual_units: float | None = None
+    residual_pct: float | None = None
+    # 分别保留的口径：合格品吞吐 / 报废流出 / 全部离界速率及其对应流动时间
+    good_throughput_per_day: float | None = None
+    scrap_out_per_day: float | None = None
+    outflow_per_day: float | None = None
+    avg_ct_good_days: float | None = None
+    avg_ct_scrap_days: float | None = None
+    avg_ct_all_days: float | None = None
+    # 三类流动时间样本量（合格 / 报废 / 全部离界），允许某一群体没有有效样本
+    ct_sample_good_count: int | None = None
+    ct_sample_scrap_count: int | None = None
+    ct_sample_all_count: int | None = None
+    explanation: str = ""
+
+
+class LittlesLawCheckOut(BaseModel):
+    """利特尔法则一致性检验（WIP = 流出速率 × 流动时间）。
+
+    检验使用全部离界件（合格 + 报废）的流出速率与流动时间，与包含全部在制品的 WIP 口径一致。
+    """
+
+    status: Literal[
+        "skipped_static",
+        "skipped_inferred_ct",
+        "skipped_legacy_sim",
+        "skipped_incompatible_units",
+        "consistent",
+        "transient_drift",
+        "inconsistent",
+        "insufficient_evidence",
+    ]
+    expected_wip: float | None = None
+    observed_wip: float | None = None
+    relative_error_pct: float | None = None
+    wip_window_start: float | None = None
+    wip_window_end: float | None = None
+    entries_count: float | None = None
+    exits_count: float | None = None
+    scrap_out_count: float | None = None
+    outflow_per_day: float | None = None
+    # 流动时间样本覆盖率（有进入时间戳的离界件占比），用于判断结论的样本代表性
+    ct_sample_coverage: float | None = None
+    # 证据质量与结论可信度（V1.1.1 审核 T1.14）：覆盖率低于阈值时只展示参考误差，不给出一致 / 稳态 / 不一致结论
+    evidence_quality: Literal["sufficient", "limited", "none"] = "none"
+    conclusion_reliable: bool = False
+    explanation: str = ""
+
+
+class CurveApplicabilityOut(BaseModel):
+    """三类基准曲线的适用性门禁。"""
+
+    level: CurveApplicabilityLevel
+    reasons: list[str] = Field(default_factory=list)
+    # 最长无合流 / 无分支串联子段的首尾节点 ID，前端可一键切换到该子区间
+    suggested_subrange: list[str] | None = None
+
+
+class BenchmarkAtWipOut(BaseModel):
+    """当前在制品水平下，理想 / 一般随机 / 最差三类基准的吞吐与流动时间。"""
+
+    wip_units: float
+    th_best_per_day: float
+    th_pwc_per_day: float
+    th_worst_per_day: float
+    ct_best_days: float
+    ct_pwc_days: float
+    ct_worst_days: float
+    position_label: str = ""
+    # better / near / worse：当前表现相对「一般随机参考」的位置
+    position_level: Literal["better", "near", "worse"] = "near"
+
+
+class BenchmarkCurvePointOut(BaseModel):
+    """基准曲线采样点（V1.2 填充）。"""
+
+    wip: float
+    th_best: float
+    th_pwc: float
+    th_worst: float
+    ct_best_days: float
+    ct_pwc_days: float
+    ct_worst_days: float
+
+
+class ProcessVariabilityOut(BaseModel):
+    """工序波动与排队估算（V1.2 填充）。"""
+
+    node_id: str
+    label: str
+    t0_sec: float
+    te_sec: float
+    machines: int
+    utilization_pct: float
+    cv0: float
+    cv0_source: str
+    cv0_sample_count: int | None = None
+    cv_e_breakdown: dict[str, float] = Field(default_factory=dict)
+    cv_e: float
+    cv_a: float
+    cv_a_source: str
+    estimated_queue_sec: float | None = None
+    queue_unstable: bool = False
+    queue_share_pct: float = 0.0
+
+
+class UtilSensitivityPointOut(BaseModel):
+    """利用率-排队时长敏感度点（V1.2 填充）。"""
+
+    utilization_pct: float
+    estimated_queue_sec: float
+
+
+class FlowDiagnosticFindingOut(BaseModel):
+    """一条自动诊断：触发现象 → 诊断判断 → 现场排查建议。"""
+
+    code: str
+    severity: Literal["high", "warning", "info"]
+    title: str
+    trigger_phenomenon: str
+    diagnosis_summary: str
+    action_checklist: list[str] = Field(default_factory=list)
+    related_node_ids: list[str] = Field(default_factory=list)
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class FlowDiagnosticsRequest(BaseModel):
+    """流动诊断请求体。"""
+
+    boundary: FlowBoundaryKind = "manufacturing"
+    simulation_run_id: str | None = None
+    subrange_start_id: str | None = None
+    subrange_end_id: str | None = None
+    force_curves: bool = False
+
+
+class FlowDiagnosticsOut(BaseModel):
+    """流动诊断响应。"""
+
+    boundary: FlowBoundaryKind
+    boundary_label: str
+    boundary_fallback_reason: str | None = None
+    data_source_mode: Literal["simulation", "static_estimate"]
+    simulation_run_id: str | None = None
+    simulation_graph_changed: bool = False
+    # 静态基准的输入来源：current（当前画布）/ snapshot（仿真当时的输入快照）/
+    # fingerprint_matched（指纹核对一致）/ current_unverified（无法确认一致，未使用仿真运行点）
+    static_basis: Literal["current", "snapshot", "fingerprint_matched", "current_unverified"] = "current"
+    input_changed_reasons: list[str] = Field(default_factory=list)
+    data_source_note: str | None = None
+    unit_basis_note: str = ""
+    # 本次诊断实际使用的每日有效工作时间（秒）：该次仿真实际采用的有效工时（结果字段 daily_working_sec）
+    # > 输入快照记录的班次覆盖工时 > 画布可用工时；
+    # r_b、T0 与 TH / CT 换算统一使用该值，前端换算口径与后端保持一致
+    effective_available_time_sec_per_day: float = 28800.0
+    core: FlowCoreMetricsOut
+    flow_balance: FlowBalanceOut
+    littles_law: LittlesLawCheckOut
+    applicability: CurveApplicabilityOut
+    benchmark_at_current_wip: BenchmarkAtWipOut | None = None
+    curves: list[BenchmarkCurvePointOut] = Field(default_factory=list)
+    process_variability: list[ProcessVariabilityOut] = Field(default_factory=list)
+    utilization_sensitivity: list[UtilSensitivityPointOut] = Field(default_factory=list)
+    findings: list[FlowDiagnosticFindingOut] = Field(default_factory=list)

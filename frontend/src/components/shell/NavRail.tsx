@@ -4,6 +4,7 @@ import {
   BarChart3,
   CalendarClock,
   FolderOpen,
+  Gauge,
   GitCompare,
   Keyboard,
   Layers,
@@ -18,7 +19,8 @@ export type ActiveTab =
   | 'infoflow'
   | 'compare'
   | 'simulation'
-  | 'resilience';
+  | 'resilience'
+  | 'flow_diagnostics';
 
 interface NavRailProps {
   activeTab: ActiveTab;
@@ -34,6 +36,7 @@ const MODULES: Array<{ id: ActiveTab; label: string; icon: typeof Layers }> = [
   { id: 'compare', label: '多方案对比', icon: GitCompare },
   { id: 'simulation', label: '离散仿真 (DES)', icon: Activity },
   { id: 'resilience', label: '韧性扰动', icon: ShieldAlert },
+  { id: 'flow_diagnostics', label: '流动诊断', icon: Gauge },
 ];
 
 function RailTooltipButton({

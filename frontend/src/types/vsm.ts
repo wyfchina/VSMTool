@@ -462,6 +462,8 @@ export interface ProcessSimMetric {
   avg_cycle_sec: number;
   foreign_working_pct?: number;
   foreign_completed_units?: number;
+  /** 在机件时间平均（成品等价件）；V1.1 之前的结果无此字段 */
+  avg_in_process_wip?: number | null;
 }
 
 export interface ProductSimMetric {
@@ -576,6 +578,15 @@ export interface SimulationResult {
   backorder_fulfilled_units?: number | null;
   backorder_avg_delay_days?: number | null;
   backorder_p95_delay_days?: number | null;
+  /** V1.1 工厂物理学：在制品是否含在机件（legacy_buffer_only 表示统一计量边界之前的历史结果） */
+  flow_metrics_basis?: 'v1.1_boundary_aligned' | 'legacy_buffer_only' | string;
+  /** V1.1 工厂物理学：前置期来源（observed 实测 / inferred_littles_law 反推 / legacy 历史） */
+  lead_time_basis?: 'observed' | 'inferred_littles_law' | 'legacy' | string;
+  /** 全图在制品 = 缓冲排队 + 在机件 */
+  system_avg_wip_units?: number;
+  in_process_avg_wip_units?: number;
+  /** 统一计量边界下的同口径统计；历史结果无此字段 */
+  flow_boundaries?: Partial<Record<FlowBoundaryKind, FlowBoundarySimStats>>;
 }
 
 export interface SimCompareRequest {
@@ -910,4 +921,213 @@ export interface FieldImportResponseDTO {
   imported_photos: number;
   imported_audios: number;
   checklist: VerificationChecklistDTO;
+}
+
+// ---------- 工厂物理学（Factory Physics）V1.1.1：流动诊断 ----------
+
+export type FlowBoundaryKind = 'manufacturing' | 'delivery' | 'custom_range';
+
+/** 单个计量边界内的同口径仿真统计（缓冲排队 + 在机件，均折算成品等价件；半开窗口 [预热结束, 仿真结束)） */
+export interface FlowBoundarySimStats {
+  boundary: FlowBoundaryKind;
+  wip_buffer_avg: number;
+  wip_in_process_avg: number;
+  wip_total_avg: number;
+  wip_window_start: number;
+  wip_window_end: number;
+  /** 以下为 V1.1.1 新增字段：旧口径的历史结果可能缺失 */
+  window_days?: number;
+  entries_count: number;
+  /** 合格离界件数 */
+  exits_count: number;
+  /** 报废流出件数 */
+  scrap_out_count?: number;
+  /** 合格品吞吐（件/天） */
+  throughput_per_day: number;
+  /** 报废流出速率（件/天） */
+  scrap_out_per_day?: number;
+  /** 全部离界速率 = 合格 + 报废（件/天） */
+  outflow_per_day?: number;
+  /** 全部离界件（合格 + 报废）的流动时间（天）；无样本时为 null，分位数一律为 null */
+  avg_ct_days: number | null;
+  p50_ct_days: number | null;
+  p95_ct_days: number | null;
+  /** 合格离界件的平均 / P95 流动时间（天）；无样本时为 null（不得用全部离界件兜底） */
+  avg_ct_good_days?: number | null;
+  p95_ct_good_days?: number | null;
+  /** 报废离界件的平均 / P95 流动时间（天）；无样本时为 null */
+  avg_ct_scrap_days?: number | null;
+  p95_ct_scrap_days?: number | null;
+  ct_sample_count: number;
+  ct_sample_good_count?: number;
+  ct_sample_scrap_count?: number;
+  /** 流动时间样本覆盖率 = 有进入时间戳的离界件 / 全部离界件（0~1） */
+  ct_sample_coverage?: number;
+  lead_time_basis: 'observed' | 'inferred_littles_law' | 'no_output';
+  /** 边界身份：度量起点 / 终点与边界内包含的节点（制造 / 交付边界起止为空） */
+  start_node_id?: string | null;
+  end_node_id?: string | null;
+  included_node_ids?: string[];
+}
+
+export type InProcessBasis = 'simulation' | 'static_estimate' | 'unavailable' | 'legacy';
+
+export interface FlowCoreMetrics {
+  /** 合格品吞吐量（件/天） */
+  th_per_day: number;
+  wip_units: number;
+  wip_buffer_units: number;
+  wip_in_process_units: number | null;
+  in_process_basis: InProcessBasis;
+  /** 合格品平均流动时间（天）；无法观测时为 null */
+  ct_days: number | null;
+  /** 合格品 P95 流动时间（天）；无样本时为 null */
+  ct_p95_days: number | null;
+  rb_per_day: number;
+  t0_eff_days: number;
+  t0_net_days: number;
+  w0_units: number;
+  wip_to_w0_ratio: number;
+  ct_to_t0_ratio: number | null;
+  th_to_rb_ratio: number;
+  customer_demand_per_day: number;
+  /** 折算到本边界计量单位后的需求（BOM 独立子段按零件单位计量时与客户需求不同） */
+  boundary_demand_per_day?: number | null;
+  unconstrained_capacity_per_day: number;
+  demand_constrained_deliverable_per_day: number;
+  bottleneck_node_id: string | null;
+  bottleneck_label: string | null;
+  t0_basis: string;
+  rb_basis: string;
+  static_estimate_note: string | null;
+}
+
+export type FlowBalanceStatus =
+  | 'balanced'
+  | 'imbalanced'
+  | 'skipped_static'
+  | 'skipped_legacy_sim'
+  | 'skipped_incompatible_units'
+  | 'skipped_no_data';
+
+/** 流量守恒：期末在制品 = 期初在制品 + 流入 − 合格流出 − 报废流出 */
+export interface FlowBalance {
+  status: FlowBalanceStatus;
+  window_days: number | null;
+  wip_start_units: number | null;
+  entries_count: number | null;
+  exits_good_count: number | null;
+  scrap_out_count: number | null;
+  wip_end_units: number | null;
+  residual_units: number | null;
+  residual_pct: number | null;
+  good_throughput_per_day: number | null;
+  scrap_out_per_day: number | null;
+  outflow_per_day: number | null;
+  avg_ct_good_days: number | null;
+  avg_ct_scrap_days: number | null;
+  avg_ct_all_days: number | null;
+  /** 三类流动时间样本量（合格 / 报废 / 全部离界），允许某一群体没有有效样本 */
+  ct_sample_good_count: number | null;
+  ct_sample_scrap_count: number | null;
+  ct_sample_all_count: number | null;
+  explanation: string;
+}
+
+export type LittlesLawStatus =
+  | 'skipped_static'
+  | 'skipped_inferred_ct'
+  | 'skipped_legacy_sim'
+  | 'skipped_incompatible_units'
+  | 'consistent'
+  | 'transient_drift'
+  | 'inconsistent'
+  /** 流动时间样本覆盖率过低且无在制品漂移直接证据：只给参考误差，不给稳态结论 */
+  | 'insufficient_evidence';
+
+export interface LittlesLawCheck {
+  status: LittlesLawStatus;
+  expected_wip: number | null;
+  observed_wip: number | null;
+  relative_error_pct: number | null;
+  wip_window_start: number | null;
+  wip_window_end: number | null;
+  entries_count: number | null;
+  exits_count: number | null;
+  scrap_out_count: number | null;
+  outflow_per_day: number | null;
+  /** 流动时间样本覆盖率（有进入时间戳的离界件占比） */
+  ct_sample_coverage: number | null;
+  /** 证据质量：sufficient 可下结论 / limited 仅参考 / none 无样本 */
+  evidence_quality: 'sufficient' | 'limited' | 'none';
+  /** 结论是否可信：覆盖率不足时为 false，界面需降级展示 */
+  conclusion_reliable: boolean;
+  explanation: string;
+}
+
+export interface CurveApplicability {
+  level: 'high' | 'reference' | 'restricted';
+  reasons: string[];
+  suggested_subrange: string[] | null;
+}
+
+export interface BenchmarkAtWip {
+  wip_units: number;
+  th_best_per_day: number;
+  th_pwc_per_day: number;
+  th_worst_per_day: number;
+  ct_best_days: number;
+  ct_pwc_days: number;
+  ct_worst_days: number;
+  position_label: string;
+  position_level: 'better' | 'near' | 'worse';
+}
+
+export interface FlowDiagnosticFinding {
+  code: string;
+  severity: 'high' | 'warning' | 'info';
+  title: string;
+  trigger_phenomenon: string;
+  diagnosis_summary: string;
+  action_checklist: string[];
+  related_node_ids: string[];
+  evidence: Record<string, unknown>;
+}
+
+export type StaticBasis = 'current' | 'snapshot' | 'fingerprint_matched' | 'current_unverified';
+
+export interface FlowDiagnosticsDTO {
+  boundary: FlowBoundaryKind;
+  boundary_label: string;
+  boundary_fallback_reason: string | null;
+  data_source_mode: 'simulation' | 'static_estimate';
+  simulation_run_id: string | null;
+  simulation_graph_changed: boolean;
+  /** 静态基准的输入来源：当前画布 / 该次仿真的输入快照 / 指纹匹配 / 当前画布（未核验） */
+  static_basis: StaticBasis;
+  input_changed_reasons: string[];
+  data_source_note: string | null;
+  unit_basis_note: string;
+  /**
+   * 本次诊断实际使用的每日有效工作时间（秒）：仿真覆盖工时 > 快照覆盖工时 > 画布可用工时。
+   * 前端所有「件/天 ↔ 件/小时」换算必须使用该值，不得自行取画布可用工时。
+   */
+  effective_available_time_sec_per_day: number;
+  core: FlowCoreMetrics;
+  flow_balance: FlowBalance;
+  littles_law: LittlesLawCheck;
+  applicability: CurveApplicability;
+  benchmark_at_current_wip: BenchmarkAtWip | null;
+  curves: unknown[];
+  process_variability: unknown[];
+  utilization_sensitivity: unknown[];
+  findings: FlowDiagnosticFinding[];
+}
+
+export interface FlowDiagnosticsRequest {
+  boundary?: FlowBoundaryKind;
+  simulation_run_id?: string | null;
+  subrange_start_id?: string | null;
+  subrange_end_id?: string | null;
+  force_curves?: boolean;
 }

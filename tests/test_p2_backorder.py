@@ -254,7 +254,7 @@ def test_same_seed_is_reproducible():
 
 def test_fingerprint_and_engine_version_change_with_switch():
     """开关变化必须改变仿真指纹（不复用旧缓存），且引擎版本已递增。"""
-    assert SIM_ENGINE_VERSION == "p2-backorder-asm-by-product"
+    assert SIM_ENGINE_VERSION == "v1.1.1-flow-conservation-2"
     graph = VsmGraph.model_validate(line_graph())
     on = build_sim_fingerprint(graph, DEMAND, AVAIL, SimulationConfigIn(enable_backorder=True))
     off = build_sim_fingerprint(graph, DEMAND, AVAIL, SimulationConfigIn(enable_backorder=False))

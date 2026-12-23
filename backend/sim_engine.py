@@ -27,6 +27,7 @@ from backend.schemas import (
     BufferSimMetricOut,
     DailySimPointOut,
     DisruptionSpec,
+    FlowBoundarySimStatsOut,
     FormulaDeviationNoticeOut,
     ProcessSimMetricOut,
     ProductOut,
@@ -71,6 +72,14 @@ class _Item:
     is_foreign: bool = False
     foreign_ct_sec: float = 0.0
     foreign_co_sec: float = 0.0
+    # V1.1 工厂物理学：各测量边界的进入时刻（None 表示该边界内无有效进入时刻，不参与 CT 统计）
+    mfg_entered_at: float | None = None  # 首道工序取料时刻（制造边界）
+    custom_entered_at: float | None = None  # 通过度量起点的时刻（自定义子区间）
+    delivery_entered_at: float | None = None  # 新投料/供应商到货时刻（交付边界）；预装件为 None
+    # V1.1.1 审核 T1.11：每个边界对同一工件只登记一次离界（工序完工与缓冲到达共用同一标记）
+    mfg_exit_recorded: bool = False
+    delivery_exit_recorded: bool = False
+    custom_exit_recorded: bool = False
 
 
 @dataclass
@@ -403,6 +412,12 @@ class _MachineSim:
     working_accum_since_bd: float = 0.0
     epoch: int = 0
     holding_worker_pool: str | None = None
+    # V1.1：在机件时间积分（秒·件），仅统计 warmup 之后、且非外协件的时段
+    in_process_area_wip: float = 0.0
+    # 进入当前状态时是否持有在机件。必须在状态切换点重新判定：current_item 在
+    # transition() 调用前就会被改写（开工取料 / 完工清空），直接读它会把上一段
+    # 空转时间算成在机、把加工时间漏算。
+    holding_item_for_wip: bool = False
 
     def transition(self, new_state: str, now: float, warmup_sec: float) -> None:
         if now > self.state_since:
@@ -412,8 +427,11 @@ class _MachineSim:
                 self.durations[self.state] += dt
                 if self.state == "working" and self.is_foreign_work:
                     self.foreign_working_sec += dt
+                if self.holding_item_for_wip:
+                    self.in_process_area_wip += dt
         self.state = new_state
         self.state_since = now
+        self.holding_item_for_wip = self.current_item is not None and not self.is_foreign_work
 
 
 @dataclass
@@ -1177,6 +1195,83 @@ def _lookup_changeover_sec(
     return p.co_sec
 
 
+@dataclass
+class _FlowBoundaryRepStats:
+    """单次复制在某个测量边界内的同口径统计（V1.1.1 工厂物理学）。"""
+
+    boundary: str
+    wip_buffer_avg: float
+    wip_in_process_avg: float
+    wip_window_start: float
+    wip_window_end: float
+    entries_count: float
+    exits_count: float
+    # 全部离界件（合格 + 报废）的流动时间样本（天）
+    ct_samples_days: list[float] = field(default_factory=list)
+    # 合格离界件的流动时间样本（天）
+    ct_samples_good_days: list[float] = field(default_factory=list)
+    # 报废离界件的流动时间样本（天）
+    ct_samples_scrap_days: list[float] = field(default_factory=list)
+    # 统计期内报废流出件数（物理件）
+    scrap_out_count: float = 0.0
+    # 边界身份：度量起点 / 终点节点 ID 与边界内包含的节点 ID（制造 / 交付边界起止为空）
+    start_node_id: str | None = None
+    end_node_id: str | None = None
+    included_node_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _FlowRepStats:
+    """单次复制的新增流动统计（V1.1）：全图在机件平均、各工序在机件平均、各边界统计。"""
+
+    in_process_avg_units: float
+    proc_in_process_avg: list[float]
+    boundaries: dict[str, _FlowBoundaryRepStats]
+
+
+def _compute_bom_unit_factors(
+    processes: list[_ProcessSim], buffers: list[_BufferSim]
+) -> tuple[list[float], list[float]]:
+    """返回 (各缓冲单件折合成品数, 各工序在机单件折合成品数)。
+
+    沿物料流自末端向上游传播：末端工序产出 1 件成品；缓冲单件 = 下游工序折算系数 ×
+    该缓冲被下游消耗的 BOM 配比；工序在机件 = 其产出缓冲的折算系数。
+    存在多条下游支路时取第一条（顺序由拓扑编译决定）；未被覆盖的节点按 1.0 处理。
+    """
+    buf_factor: list[float | None] = [None] * len(buffers)
+    proc_factor: list[float | None] = [None] * len(processes)
+    for p in processes:
+        if p.is_terminal or not p.out_buf_indices:
+            proc_factor[p.idx] = 1.0
+    for _ in range(len(processes) + len(buffers) + 2):
+        changed = False
+        for p in processes:
+            if proc_factor[p.idx] is None:
+                for ob in p.out_buf_indices:
+                    if buf_factor[ob] is not None:
+                        proc_factor[p.idx] = buf_factor[ob]
+                        changed = True
+                        break
+            pf = proc_factor[p.idx]
+            if pf is None:
+                continue
+            for ib in p.in_buf_indices:
+                if buf_factor[ib] is None:
+                    qty = max(1e-6, float(p.bom_requirements.get(ib, 1.0)))
+                    buf_factor[ib] = pf * qty
+                    changed = True
+        for bi, b in enumerate(buffers):
+            if buf_factor[bi] is None and not b.downstream_proc_indices:
+                buf_factor[bi] = 1.0
+                changed = True
+        if not changed:
+            break
+    return (
+        [f if f is not None else 1.0 for f in buf_factor],
+        [f if f is not None else 1.0 for f in proc_factor],
+    )
+
+
 def _run_single_replication(
     graph: VsmGraph,
     demand: float,
@@ -1207,6 +1302,7 @@ def _run_single_replication(
     int,
     dict[int, int],
     _BackorderRepStats,
+    _FlowRepStats,
 ]:
     rng = random.Random(seed)
     p_keys = product_keys or []
@@ -1280,17 +1376,292 @@ def _run_single_replication(
     daily_backlog_end = [0.0] * n_days
     fg_buf_set = set(fg_buf_indices)
 
+    # ---------- V1.1 工厂物理学：统一计量边界 ----------
+    def _has_upstream_proc(b_idx: int, _seen: set[int] | None = None) -> bool:
+        seen = _seen if _seen is not None else set()
+        if b_idx in seen:
+            return False
+        seen.add(b_idx)
+        b = buffers[b_idx]
+        if b.upstream_proc_indices:
+            return True
+        return any(_has_upstream_proc(ub, seen) for ub in b.upstream_buf_indices)
+
+    # 制造边界：首个加工节点入口 → 末端加工节点出口；不含原料入口缓冲与成品缓冲
+    raw_entry_buf_set = {bi for bi in range(len(buffers)) if not _has_upstream_proc(bi)}
+    mfg_buf_indices = [
+        bi for bi in range(len(buffers)) if bi not in raw_entry_buf_set and bi not in fg_buf_set
+    ]
+    mfg_proc_indices = [p.idx for p in processes]
+    mfg_entry_procs = {
+        p.idx
+        for p in processes
+        if not p.in_buf_indices or all(ib in raw_entry_buf_set for ib in p.in_buf_indices)
+    }
+    # 交付边界：供应商入库/首工序生成 → 客户发货；含原料仓与成品仓
+    delivery_buf_indices = list(range(len(buffers)))
+    delivery_proc_indices = [p.idx for p in processes]
+    buf_unit_factor, proc_unit_factor = _compute_bom_unit_factors(processes, buffers)
+
+    # 自定义子区间：度量起点到度量终点之间的诱导子图（复用 measurementPoint 标记）
+    custom_buf_indices: list[int] = []
+    custom_proc_indices: list[int] = []
+    measure_start_id: str | None = None
+    measure_end_id: str | None = None
+    if has_measure_range:
+        start_buf = next((bi for bi, b in enumerate(buffers) if b.is_measure_start), None)
+        start_proc = next((p.idx for p in processes if p.is_measure_start), None)
+        end_buf = next((bi for bi, b in enumerate(buffers) if b.is_measure_end), None)
+        end_proc = next((p.idx for p in processes if p.is_measure_end), None)
+        # 边界身份（V1.1.1）：度量起点 / 终点节点 ID，随统计一起输出，供下游按身份复用
+        if start_buf is not None:
+            measure_start_id = buffers[start_buf].node_id
+        elif start_proc is not None:
+            measure_start_id = processes[start_proc].node_id
+        if end_buf is not None:
+            measure_end_id = buffers[end_buf].node_id
+        elif end_proc is not None:
+            measure_end_id = processes[end_proc].node_id
+
+        def _walk(start_keys: list[tuple[str, int]], nxt) -> set[tuple[str, int]]:
+            seen = set(start_keys)
+            stack = list(start_keys)
+            while stack:
+                cur = stack.pop()
+                for nk in nxt(cur):
+                    if nk not in seen:
+                        seen.add(nk)
+                        stack.append(nk)
+            return seen
+
+        def _succ(key: tuple[str, int]) -> list[tuple[str, int]]:
+            kind, i = key
+            if kind == "b":
+                b = buffers[i]
+                return [("p", dp) for dp in b.downstream_proc_indices] + [
+                    ("b", db) for db in b.downstream_buf_indices
+                ]
+            return [("b", ob) for ob in processes[i].out_buf_indices]
+
+        def _pred(key: tuple[str, int]) -> list[tuple[str, int]]:
+            kind, i = key
+            if kind == "b":
+                b = buffers[i]
+                return [("p", up) for up in b.upstream_proc_indices] + [
+                    ("b", ub) for ub in b.upstream_buf_indices
+                ]
+            return [("b", ib) for ib in processes[i].in_buf_indices]
+
+        start_keys = ([("b", start_buf)] if start_buf is not None else []) + (
+            [("p", start_proc)] if start_proc is not None else []
+        )
+        end_keys = ([("b", end_buf)] if end_buf is not None else []) + (
+            [("p", end_proc)] if end_proc is not None else []
+        )
+        inside = _walk(start_keys, _succ) & _walk(end_keys, _pred)
+        # 终点为缓冲时，进入该缓冲即视为已出界，其队列不再计入边界内 WIP
+        custom_buf_indices = [bi for bi in range(len(buffers)) if ("b", bi) in inside and bi != end_buf]
+        custom_proc_indices = [pi for pi in range(len(processes)) if ("p", pi) in inside]
+
+    # V1.1.1 审核 T1.15：自定义子段内部无装配合流、且内部 BOM 配比均为 1 时，
+    # 该子段内部不存在单位转换，统一按「该子段实际零件单位」计量（折算系数取 1.0）。
+    custom_local_units = False
+    if has_measure_range and custom_proc_indices:
+        inside_buf_set = set(custom_buf_indices)
+        custom_local_units = True
+        for pi in custom_proc_indices:
+            p = processes[pi]
+            if p.is_assembly_type:
+                custom_local_units = False
+                break
+            for ib, qty in p.bom_requirements.items():
+                if ib in inside_buf_set and abs(float(qty) - 1.0) > 1e-9:
+                    custom_local_units = False
+                    break
+            if not custom_local_units:
+                break
+    if custom_local_units:
+        custom_buf_unit_factor = [1.0] * len(buffers)
+        custom_proc_unit_factor = [1.0] * len(processes)
+    else:
+        custom_buf_unit_factor = buf_unit_factor
+        custom_proc_unit_factor = proc_unit_factor
+
+    mfg_entries = 0
+    mfg_exits = 0
+    mfg_scrap = 0
+    mfg_ct_samples: list[float] = []
+    mfg_ct_all_samples: list[float] = []
+    mfg_ct_scrap_samples: list[float] = []
+    delivery_entries = 0
+    delivery_exits = 0
+    delivery_scrap = 0
+    delivery_ct_samples: list[float] = []
+    delivery_ct_all_samples: list[float] = []
+    delivery_ct_scrap_samples: list[float] = []
+    custom_entries = 0
+    custom_exits = 0
+    custom_scrap = 0
+    custom_ct_samples: list[float] = []
+    custom_ct_all_samples: list[float] = []
+    custom_ct_scrap_samples: list[float] = []
+    custom_proc_set = set(custom_proc_indices)
+    boundary_wip_start: dict[str, float] = {}
+    boundary_wip_end: dict[str, float] = {}
+
+    def _in_window(now: float) -> bool:
+        """统计窗口为半开区间 [预热结束, 仿真结束)：结束时刻的事件不计入统计。"""
+        return now >= warmup_sec and now < total_sec - 1e-9
+
+    def _mark_mfg_entry(item: _Item, now: float) -> None:
+        nonlocal mfg_entries
+        if item.is_foreign or item.mfg_entered_at is not None:
+            return
+        item.mfg_entered_at = now
+        if _in_window(now):
+            mfg_entries += 1
+
+    def _mark_custom_entry(item: _Item, now: float) -> None:
+        nonlocal custom_entries
+        if item.is_foreign or item.custom_entered_at is not None:
+            return
+        item.custom_entered_at = now
+        if _in_window(now):
+            custom_entries += 1
+
+    def _record_mfg_exit(item: _Item | None, now: float) -> None:
+        nonlocal mfg_exits
+        if item is None or item.is_foreign or item.mfg_exit_recorded or not _in_window(now):
+            return
+        item.mfg_exit_recorded = True
+        mfg_exits += 1
+        if item.mfg_entered_at is not None:
+            ct_d = (now - item.mfg_entered_at) / avail_sec
+            mfg_ct_samples.append(ct_d)
+            mfg_ct_all_samples.append(ct_d)
+
+    def _record_delivery_exit(item: _Item | None, now: float) -> None:
+        nonlocal delivery_exits
+        if item is None or item.is_foreign or item.delivery_exit_recorded or not _in_window(now):
+            return
+        item.delivery_exit_recorded = True
+        delivery_exits += 1
+        if item.delivery_entered_at is not None:
+            ct_d = (now - item.delivery_entered_at) / avail_sec
+            delivery_ct_samples.append(ct_d)
+            delivery_ct_all_samples.append(ct_d)
+
+    def _record_custom_exit(item: _Item | None, now: float) -> None:
+        nonlocal custom_exits
+        if item is None or item.is_foreign or item.custom_exit_recorded or not _in_window(now):
+            return
+        item.custom_exit_recorded = True
+        custom_exits += 1
+        if item.custom_entered_at is not None:
+            ct_d = (now - item.custom_entered_at) / avail_sec
+            custom_ct_samples.append(ct_d)
+            custom_ct_all_samples.append(ct_d)
+
+    def _record_scrap_out(item: _Item | None, p_idx: int, now: float) -> None:
+        """工序内报废：登记为各包含该工序的边界流出（不计入合格产出），并保留其流动时间样本。"""
+        nonlocal mfg_scrap, delivery_scrap, custom_scrap
+        if item is None or item.is_foreign or not _in_window(now):
+            return
+        mfg_scrap += 1
+        if item.mfg_entered_at is not None:
+            ct_d = (now - item.mfg_entered_at) / avail_sec
+            mfg_ct_all_samples.append(ct_d)
+            mfg_ct_scrap_samples.append(ct_d)
+        delivery_scrap += 1
+        if item.delivery_entered_at is not None:
+            ct_d = (now - item.delivery_entered_at) / avail_sec
+            delivery_ct_all_samples.append(ct_d)
+            delivery_ct_scrap_samples.append(ct_d)
+        if has_measure_range and p_idx in custom_proc_set:
+            custom_scrap += 1
+            if item.custom_entered_at is not None:
+                ct_d = (now - item.custom_entered_at) / avail_sec
+                custom_ct_all_samples.append(ct_d)
+                custom_ct_scrap_samples.append(ct_d)
+
+    def _on_arrive_at_buffer(buf_idx: int, item: _Item | None, now: float) -> None:
+        """工件实际到达某个缓冲：登记度量起点进入与度量终点出界。
+
+        V1.1.1 审核 T1.11：终点为缓冲时，「工件进入该缓冲」即为出界；连续缓冲区直接转移
+        （B1 → B2）与阻塞解除后的转移同样必须登记。每个工件在每个边界只登记一次
+        （见 ``_Item.*_exit_recorded``），因此与工序完工处的登记不会重复计数。
+        """
+        if item is None or item.is_foreign:
+            return
+        b = buffers[buf_idx]
+        if b.is_measure_start:
+            _mark_custom_entry(item, now)
+        if has_measure_range and b.is_measure_end:
+            _record_custom_exit(item, now)
+
+    def _make_new_item(prod_idx: int, now: float, is_measure_start: bool) -> _Item:
+        """t>=0 新投料 / 供应商到货工件：登记交付边界进入事件。"""
+        nonlocal delivery_entries
+        if _in_window(now):
+            delivery_entries += 1
+        item = _Item(
+            product_idx=prod_idx,
+            entered_at=now,
+            measure_started_at=now if is_measure_start else None,
+            delivery_entered_at=now,
+        )
+        if is_measure_start:
+            _mark_custom_entry(item, now)
+        return item
+
+    def _boundary_wip_now(
+        buf_idxs: list[int],
+        proc_idxs: list[int],
+        buf_factors: list[float] | None = None,
+        proc_factors: list[float] | None = None,
+    ) -> float:
+        """边界内当前 WIP 快照（按该边界计量单位）：缓冲队列 + 在机件，不含外协件。"""
+        bf = buf_factors if buf_factors is not None else buf_unit_factor
+        pf_list = proc_factors if proc_factors is not None else proc_unit_factor
+        total = 0.0
+        for bi in buf_idxs:
+            total += len(buffers[bi].queue) / bf[bi]
+        for pi in proc_idxs:
+            f = pf_list[pi]
+            for m in processes[pi].machines:
+                if m.current_item is not None and not m.current_item.is_foreign:
+                    total += 1.0 / f
+        return total
+
+    def _snapshot_wip_window_start() -> None:
+        boundary_wip_start["manufacturing"] = _boundary_wip_now(mfg_buf_indices, mfg_proc_indices)
+        boundary_wip_start["delivery"] = _boundary_wip_now(delivery_buf_indices, delivery_proc_indices)
+        if has_measure_range:
+            boundary_wip_start["custom_range"] = _boundary_wip_now(
+                custom_buf_indices, custom_proc_indices, custom_buf_unit_factor, custom_proc_unit_factor
+            )
+
+    def _snapshot_wip_window_end() -> None:
+        """统计窗口终点快照：半开区间下取「结束时刻事件处理之前」的状态。"""
+        boundary_wip_end["manufacturing"] = _boundary_wip_now(mfg_buf_indices, mfg_proc_indices)
+        boundary_wip_end["delivery"] = _boundary_wip_now(delivery_buf_indices, delivery_proc_indices)
+        if has_measure_range:
+            boundary_wip_end["custom_range"] = _boundary_wip_now(
+                custom_buf_indices, custom_proc_indices, custom_buf_unit_factor, custom_proc_unit_factor
+            )
+
     def day_index(t_sec: float) -> int:
         return min(n_days - 1, max(0, int(t_sec // avail_sec)))
 
     ev_seq = 0
-    pq: list[tuple[float, int, str, int, int]] = []
+    # 事件堆按 (时刻, 优先级, 序号) 排序：优先级 0 为统计窗口快照事件，同一时刻先于普通事件处理
+    pq: list[tuple[float, int, int, str, int, int]] = []
 
-    def push_ev(at: float, kind: str, a1: int = 0, a2: int = 0) -> None:
+    def push_ev(at: float, kind: str, a1: int = 0, a2: int = 0, prio: int = 1) -> None:
         nonlocal ev_seq
         if at <= total_sec + 1e-9:
             ev_seq += 1
-            heapq.heappush(pq, (at, ev_seq, kind, a1, a2))
+            heapq.heappush(pq, (at, prio, ev_seq, kind, a1, a2))
 
     def pack_pm(p_idx: int, m_idx: int) -> int:
         return (p_idx << 12) | m_idx
@@ -1455,9 +1826,11 @@ def _run_single_replication(
         if lt_threshold_days > 0.0 and wait_days <= lt_threshold_days:
             on_time_events += 1
             prod_on_time[prod_idx] = prod_on_time.get(prod_idx, 0) + 1
+        _record_delivery_exit(item, now)
         return True
 
     def _push_buf_and_forward(buf_idx: int, item: _Item, now: float) -> None:
+        _on_arrive_at_buffer(buf_idx, item, now)
         if _try_ship_backorder(buf_idx, item, now):
             return
         b = buffers[buf_idx]
@@ -1481,6 +1854,7 @@ def _run_single_replication(
                 it = ub.pop_for_products(tb.accepted_products, now, warmup_sec, strict_fifo=ub.is_fifo_strict)
                 if it is None:
                     break
+                _on_arrive_at_buffer(target_buf_idx, it, now)
                 if _try_ship_backorder(target_buf_idx, it, now):
                     try_release_blocked(ub_idx, now)
                     continue
@@ -1617,15 +1991,7 @@ def _run_single_replication(
             b = buffers[ib]
             for _ in range(qty):
                 if not b.queue and ib in infinite_entry_set:
-                    b.push(
-                        _Item(
-                            product_idx=prod_idx,
-                            entered_at=now,
-                            measure_started_at=now if b.is_measure_start else None,
-                        ),
-                        now,
-                        warmup_sec,
-                    )
+                    b.push(_make_new_item(prod_idx, now, b.is_measure_start), now, warmup_sec)
                 it = b.pop_for_products({prod_idx}, now, warmup_sec, strict_fifo=b.is_fifo_strict)
                 if it is None:
                     break
@@ -1697,15 +2063,7 @@ def _run_single_replication(
                     continue
                 b = buffers[ib]
                 if not b.queue and ib in infinite_entry_set:
-                    b.push(
-                        _Item(
-                            product_idx=_pick_prod_for_buf(b),
-                            entered_at=now,
-                            measure_started_at=now if b.is_measure_start else None,
-                        ),
-                        now,
-                        warmup_sec,
-                    )
+                    b.push(_make_new_item(_pick_prod_for_buf(b), now, b.is_measure_start), now, warmup_sec)
                 popped = b.pop_for_products(p.accepted_products, now, warmup_sec, strict_fifo=b.is_fifo_strict)
                 if popped is not None:
                     item = popped
@@ -1718,11 +2076,7 @@ def _run_single_replication(
                         )
                     if ib in infinite_entry_set:
                         b.push(
-                            _Item(
-                                product_idx=_pick_prod_for_buf(b),
-                                entered_at=now,
-                                measure_started_at=now if b.is_measure_start else None,
-                            ),
+                            _make_new_item(_pick_prod_for_buf(b), now, b.is_measure_start),
                             now,
                             warmup_sec,
                         )
@@ -1734,6 +2088,11 @@ def _run_single_replication(
 
         if not item.is_foreign and p.is_measure_start and item.measure_started_at is None:
             item.measure_started_at = now
+        if not item.is_foreign:
+            if p.idx in mfg_entry_procs:
+                _mark_mfg_entry(item, now)
+            if p.is_measure_start:
+                _mark_custom_entry(item, now)
 
         m.current_item = item
         m.is_foreign_work = item.is_foreign
@@ -1811,6 +2170,10 @@ def _run_single_replication(
                             lt_d = (now - m.current_item.measure_started_at) / avail_sec
                             lead_times_days.append(lt_d)
                             prod_lt_samples.setdefault(item_prod, []).append(lt_d)
+                    if up_p.is_terminal:
+                        _record_mfg_exit(m.current_item, now)
+                    if up_p.is_measure_end or b.is_measure_end:
+                        _record_custom_exit(m.current_item, now)
                     _push_buf_and_forward(buf_idx, m.current_item, now)
                     m.current_item = None
                     if up_p.is_terminal:
@@ -1916,12 +2279,18 @@ def _run_single_replication(
                 break
             dispatched += 1
 
+    if warmup_sec <= 0:
+        # 窗口起点为 t=0：先取快照，再处理 t=0 的开工事件（它们属于窗口内）
+        _snapshot_wip_window_start()
     for p in processes:
         for m_idx in range(len(p.machines)):
             try_start_machine(p.idx, m_idx, 0.0)
+    if warmup_sec > 0:
+        push_ev(warmup_sec, "WARMUP_END", 0, 0, prio=0)
+    push_ev(total_sec, "WINDOW_END", 0, 0, prio=0)
 
     while pq:
-        now, _seq, kind, a1, a2 = heapq.heappop(pq)
+        now, _prio, _seq, kind, a1, a2 = heapq.heappop(pq)
         if now > total_sec + 1e-9:
             break
 
@@ -1955,11 +2324,7 @@ def _run_single_replication(
                     break
                 _push_buf_and_forward(
                     buf_idx,
-                    _Item(
-                        product_idx=_pick_prod_for_buf(b),
-                        entered_at=now,
-                        measure_started_at=now if b.is_measure_start else None,
-                    ),
+                    _make_new_item(_pick_prod_for_buf(b), now, b.is_measure_start),
                     now,
                 )
             try_feed_downstream(buf_idx, now)
@@ -1974,11 +2339,7 @@ def _run_single_replication(
                     break
                 _push_buf_and_forward(
                     buf_idx,
-                    _Item(
-                        product_idx=_pick_prod_for_buf(b),
-                        entered_at=now,
-                        measure_started_at=now if b.is_measure_start else None,
-                    ),
+                    _make_new_item(_pick_prod_for_buf(b), now, b.is_measure_start),
                     now,
                 )
             try_feed_downstream(buf_idx, now)
@@ -2091,6 +2452,7 @@ def _run_single_replication(
                 if roll < p.scrap_rate:
                     if now >= warmup_sec:
                         p.scrap_units += 1
+                    _record_scrap_out(m.current_item, p.idx, now)
                     m.current_item = None
                     m.remaining_proc_sec = 0.0
                     m.transition("starved", now, warmup_sec)
@@ -2128,6 +2490,7 @@ def _run_single_replication(
                 else:
                     if now >= warmup_sec:
                         p.scrap_units += 1
+                    _record_scrap_out(m.current_item, p.idx, now)
                     m.current_item = None
                     m.remaining_proc_sec = 0.0
                     m.transition("starved", now, warmup_sec)
@@ -2170,6 +2533,10 @@ def _run_single_replication(
                     lt_d = (now - m.current_item.measure_started_at) / avail_sec
                     lead_times_days.append(lt_d)
                     prod_lt_samples.setdefault(item_prod, []).append(lt_d)
+                if p.is_terminal:
+                    _record_mfg_exit(m.current_item, now)
+                if p.is_measure_end or ob.is_measure_end:
+                    _record_custom_exit(m.current_item, now)
                 _push_buf_and_forward(chosen_ob, m.current_item, now)
                 m.current_item = None
                 if p.is_terminal:
@@ -2197,6 +2564,10 @@ def _run_single_replication(
                     lt_d = (now - m.current_item.measure_started_at) / avail_sec
                     lead_times_days.append(lt_d)
                     prod_lt_samples.setdefault(m.current_item.product_idx, []).append(lt_d)
+                if p.is_terminal:
+                    _record_mfg_exit(m.current_item, now)
+                if p.is_measure_end:
+                    _record_custom_exit(m.current_item, now)
                 item_prod = m.current_item.product_idx if m.current_item is not None else 0
                 m.current_item = None
                 if p.is_terminal:
@@ -2250,6 +2621,7 @@ def _run_single_replication(
                     else:
                         on_time_events += 1
                         prod_on_time[req_prod] = prod_on_time.get(req_prod, 0) + 1
+                    _record_delivery_exit(popped_item, now)
                 try_release_blocked(popped_buf_idx, now)
             else:
                 daily_stockouts[day_index(now)] += 1.0
@@ -2288,6 +2660,14 @@ def _run_single_replication(
                 end_idx = min(n_days - 1, max(0, int(round(now / avail_sec)) - 1))
                 daily_backlog_end[end_idx] = float(backorder_book.total)
 
+        elif kind == "WARMUP_END":
+            # V1.1.1：统计窗口起点（预热结束时刻）的各边界 WIP 快照；同一时刻先取快照再处理该时刻事件
+            _snapshot_wip_window_start()
+
+        elif kind == "WINDOW_END":
+            # V1.1.1：统计窗口终点快照；半开区间下取结束时刻事件处理之前的状态
+            _snapshot_wip_window_end()
+
     # 仿真结束时收尾计时
     for p in processes:
         for m in p.machines:
@@ -2297,6 +2677,95 @@ def _run_single_replication(
     if backorder_book is not None:
         backorder_book.close(total_sec)
         daily_backlog_end[n_days - 1] = float(backorder_book.total)
+
+    # ---------- V1.1：同边界 WIP / 吞吐 / 周期时间 ----------
+    in_process_avg_all = sum(m.in_process_area_wip for p in processes for m in p.machines) / measure_sec
+    proc_in_process_avg = [
+        sum(m.in_process_area_wip for m in p.machines) / measure_sec for p in processes
+    ]
+
+    def _build_boundary_stats(
+        name: str,
+        buf_idxs: list[int],
+        proc_idxs: list[int],
+        entries: int,
+        exits: int,
+        scrap_out: int,
+        ct_samples_good: list[float],
+        ct_samples_all: list[float],
+        ct_samples_scrap: list[float],
+        buf_factors: list[float] | None = None,
+        proc_factors: list[float] | None = None,
+    ) -> _FlowBoundaryRepStats:
+        bf = buf_factors if buf_factors is not None else buf_unit_factor
+        pf_list = proc_factors if proc_factors is not None else proc_unit_factor
+        wip_buf = sum(buffers[bi].area_wip / bf[bi] for bi in buf_idxs) / measure_sec
+        wip_proc = sum(proc_in_process_avg[pi] / pf_list[pi] for pi in proc_idxs)
+        included = sorted(
+            [processes[pi].node_id for pi in proc_idxs] + [buffers[bi].node_id for bi in buf_idxs]
+        )
+        return _FlowBoundaryRepStats(
+            boundary=name,
+            wip_buffer_avg=wip_buf,
+            wip_in_process_avg=wip_proc,
+            wip_window_start=boundary_wip_start.get(name, 0.0),
+            wip_window_end=boundary_wip_end.get(
+                name, _boundary_wip_now(buf_idxs, proc_idxs, bf, pf_list)
+            ),
+            entries_count=float(entries),
+            exits_count=float(exits),
+            ct_samples_days=list(ct_samples_all),
+            ct_samples_good_days=list(ct_samples_good),
+            ct_samples_scrap_days=list(ct_samples_scrap),
+            scrap_out_count=float(scrap_out),
+            start_node_id=measure_start_id if name == "custom_range" else None,
+            end_node_id=measure_end_id if name == "custom_range" else None,
+            included_node_ids=included,
+        )
+
+    boundary_stats = {
+        "manufacturing": _build_boundary_stats(
+            "manufacturing",
+            mfg_buf_indices,
+            mfg_proc_indices,
+            mfg_entries,
+            mfg_exits,
+            mfg_scrap,
+            mfg_ct_samples,
+            mfg_ct_all_samples,
+            mfg_ct_scrap_samples,
+        ),
+        "delivery": _build_boundary_stats(
+            "delivery",
+            delivery_buf_indices,
+            delivery_proc_indices,
+            delivery_entries,
+            delivery_exits,
+            delivery_scrap,
+            delivery_ct_samples,
+            delivery_ct_all_samples,
+            delivery_ct_scrap_samples,
+        ),
+    }
+    if has_measure_range:
+        boundary_stats["custom_range"] = _build_boundary_stats(
+            "custom_range",
+            custom_buf_indices,
+            custom_proc_indices,
+            custom_entries,
+            custom_exits,
+            custom_scrap,
+            custom_ct_samples,
+            custom_ct_all_samples,
+            custom_ct_scrap_samples,
+            custom_buf_unit_factor,
+            custom_proc_unit_factor,
+        )
+    flow_stats = _FlowRepStats(
+        in_process_avg_units=in_process_avg_all,
+        proc_in_process_avg=proc_in_process_avg,
+        boundaries=boundary_stats,
+    )
 
     # 汇总工序五态占比（含外部工单加工占比）
     proc_metrics: list[ProcessSimMetricOut] = []
@@ -2327,6 +2796,7 @@ def _run_single_replication(
                 avg_cycle_sec=round(avg_ct, 2),
                 foreign_working_pct=round(min(w_pct, fw_pct), 2),
                 foreign_completed_units=float(p.foreign_completed_units),
+                avg_in_process_wip=round(proc_in_process_avg[p.idx], 3),
             )
         )
 
@@ -2429,6 +2899,7 @@ def _run_single_replication(
         on_time_events,
         prod_on_time,
         bo_stats,
+        flow_stats,
     )
 
 
@@ -2522,6 +2993,8 @@ def run_discrete_simulation(
     agg_bo_delays: list[float] = []
     agg_prod_bo_fulfilled: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
     agg_prod_bo_end: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
+    # V1.1 流动统计（各复制取均值；周期时间样本合并后求均值 / 分位数）
+    all_flow: list[_FlowRepStats] = []
 
     for r in range(config.replications):
         if cancel_check and cancel_check():
@@ -2545,6 +3018,7 @@ def run_discrete_simulation(
             rep_on_time,
             p_on_time,
             bo_stats,
+            flow_stats,
         ) = _run_single_replication(
             graph=graph,
             demand=demand,
@@ -2569,6 +3043,7 @@ def run_discrete_simulation(
         all_lt_samples.extend(lt_samples)
         all_daily.append(d_series)
         all_ship_daily.append(c_ship_daily)
+        all_flow.append(flow_stats)
         agg_total_demand += int(rep_demand_events)
         agg_on_time += int(rep_on_time)
         for pi in range(len(cum_weights)):
@@ -2610,6 +3085,9 @@ def run_discrete_simulation(
                     avg_cycle_sec=round(sum(x.avg_cycle_sec for x in rows) / n_rep, 2),
                     foreign_working_pct=round(sum(x.foreign_working_pct for x in rows) / n_rep, 2),
                     foreign_completed_units=round(sum(x.foreign_completed_units for x in rows) / n_rep, 1),
+                    avg_in_process_wip=round(
+                        sum((x.avg_in_process_wip or 0.0) for x in rows) / n_rep, 3
+                    ),
                 )
             )
 
@@ -2765,6 +3243,93 @@ def run_discrete_simulation(
 
     measure_days_outer = max(1e-6, config.sim_days - min(config.warmup_days, config.sim_days * 0.8))
     cust_daily_ship = sum(all_ship_daily) / n_rep if all_ship_daily else avg_tp
+
+    # ---------- V1.1.1：聚合在机件与各测量边界统计（计算层保留原始精度，展示层再格式化） ----------
+    in_process_avg_units = sum(f.in_process_avg_units for f in all_flow) / n_rep if all_flow else 0.0
+    agg_boundaries: dict[str, FlowBoundarySimStatsOut] = {}
+    if all_flow:
+        for name in all_flow[0].boundaries:
+            rows_b = [f.boundaries[name] for f in all_flow if name in f.boundaries]
+            if not rows_b:
+                continue
+            samples_all = [s for r in rows_b for s in r.ct_samples_days]
+            samples_good = [s for r in rows_b for s in r.ct_samples_good_days]
+            samples_scrap = [s for r in rows_b for s in r.ct_samples_scrap_days]
+            wip_buf = sum(r.wip_buffer_avg for r in rows_b) / n_rep
+            wip_proc = sum(r.wip_in_process_avg for r in rows_b) / n_rep
+            wip_total = wip_buf + wip_proc
+            entries_mean = sum(r.entries_count for r in rows_b) / n_rep
+            exits_mean = sum(r.exits_count for r in rows_b) / n_rep
+            scrap_mean = sum(r.scrap_out_count for r in rows_b) / n_rep
+            tp_day = exits_mean / measure_days_outer
+            scrap_day = scrap_mean / measure_days_outer
+            outflow_day = tp_day + scrap_day
+            leaving_total = exits_mean + scrap_mean
+            # 样本覆盖率：有进入时间戳的离界件占比（样本为各次复制合并，分母取合并后的离界件数）。
+            # 只要有样本就按实测流动时间统计（样本是独立观测，不是由在制品反推）；
+            # 无样本但有流出时平均 CT 可由利特尔反推并标注口径，分位数一律为空（V1.1.1 审核 T1.12）。
+            leaving_pooled = sum(r.exits_count + r.scrap_out_count for r in rows_b)
+            coverage = (len(samples_all) / leaving_pooled) if leaving_pooled > 0 else 0.0
+            if samples_all:
+                b_basis = "observed"
+                avg_ct: float | None = _mean(samples_all)
+                p50_ct: float | None = _percentile(samples_all, 50.0)
+                p95_ct: float | None = _percentile(samples_all, 95.0)
+            elif leaving_total > 0:
+                b_basis = "inferred_littles_law"
+                avg_ct = (wip_total / outflow_day) if outflow_day > 0 else None
+                p50_ct = None
+                p95_ct = None
+            else:
+                b_basis = "no_output"
+                avg_ct = None
+                p50_ct = None
+                p95_ct = None
+            # 合格 / 报废 / 全部离界件三类流动时间各自独立（V1.1.1 审核 T1.13）：
+            # 某一群体没有样本时保持为空，不得用其他群体兜底。
+            if samples_good:
+                avg_ct_good: float | None = _mean(samples_good)
+                p95_ct_good: float | None = _percentile(samples_good, 95.0)
+            else:
+                avg_ct_good = None
+                p95_ct_good = None
+            if samples_scrap:
+                avg_ct_scrap: float | None = _mean(samples_scrap)
+                p95_ct_scrap: float | None = _percentile(samples_scrap, 95.0)
+            else:
+                avg_ct_scrap = None
+                p95_ct_scrap = None
+            agg_boundaries[name] = FlowBoundarySimStatsOut(
+                boundary=name,
+                wip_buffer_avg=wip_buf,
+                wip_in_process_avg=wip_proc,
+                wip_total_avg=wip_total,
+                wip_window_start=sum(r.wip_window_start for r in rows_b) / n_rep,
+                wip_window_end=sum(r.wip_window_end for r in rows_b) / n_rep,
+                entries_count=entries_mean,
+                exits_count=exits_mean,
+                scrap_out_count=scrap_mean,
+                throughput_per_day=tp_day,
+                scrap_out_per_day=scrap_day,
+                outflow_per_day=outflow_day,
+                avg_ct_days=avg_ct,
+                p50_ct_days=p50_ct,
+                p95_ct_days=p95_ct,
+                avg_ct_good_days=avg_ct_good,
+                p95_ct_good_days=p95_ct_good,
+                avg_ct_scrap_days=avg_ct_scrap,
+                p95_ct_scrap_days=p95_ct_scrap,
+                ct_sample_count=len(samples_all),
+                ct_sample_good_count=len(samples_good),
+                ct_sample_scrap_count=len(samples_scrap),
+                ct_sample_coverage=coverage,
+                window_days=measure_days_outer,
+                lead_time_basis=b_basis,
+                start_node_id=rows_b[0].start_node_id,
+                end_node_id=rows_b[0].end_node_id,
+                included_node_ids=rows_b[0].included_node_ids,
+            )
+    lead_time_basis = "observed" if all_lt_samples else "inferred_littles_law"
     bn_static_proc = next(
         (p for p in agg_procs if p.node_id == static_kpis.bottleneck_node_id),
         bn,
@@ -2823,6 +3388,14 @@ def run_discrete_simulation(
         backorder_fulfilled_units=round(agg_bo_fulfilled / n_rep, 1),
         backorder_avg_delay_days=round(_mean(agg_bo_delays), 3),
         backorder_p95_delay_days=round(_percentile(agg_bo_delays, 95.0), 3),
+        # 口径字符串与 backend.factory_physics.FLOW_BASIS_CURRENT 保持一致：
+        # V1.1.1 审核整改后统计语义变化（缓冲到缓冲出界、无样本分位数置空、报废件独立 CT、
+        # BOM 独立子段零件单位），旧口径结果一律按 legacy 隔离。
+        flow_metrics_basis="v1.1.2_local_units_conservation",
+        lead_time_basis=lead_time_basis,
+        system_avg_wip_units=round(avg_wip + in_process_avg_units, 2),
+        in_process_avg_wip_units=round(in_process_avg_units, 2),
+        flow_boundaries=agg_boundaries,
     )
 
 

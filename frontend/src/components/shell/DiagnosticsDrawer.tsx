@@ -1,9 +1,14 @@
-import { X } from 'lucide-react';
+import { Gauge, X } from 'lucide-react';
 import { useUiStore } from '../../store/useUiStore';
 import { useVsmStore } from '../../store/useVsmStore';
 import { UNCONSTRAINED_HINT, capacityBasisHint, capacityBasisLabel } from '../../utils/capacityBasis';
 
-export function DiagnosticsDrawer() {
+interface DiagnosticsDrawerProps {
+  /** 打开「流动诊断」模块页 */
+  onOpenFlowDiagnostics?: () => void;
+}
+
+export function DiagnosticsDrawer({ onOpenFlowDiagnostics }: DiagnosticsDrawerProps) {
   const open = useUiStore((s) => s.diagnosticsOpen);
   const setOpen = useUiStore((s) => s.setDiagnosticsOpen);
   const kpis = useVsmStore((s) => s.kpis);
@@ -36,6 +41,30 @@ export function DiagnosticsDrawer() {
         </div>
 
         <div className="diag-body">
+          {/* 流动诊断入口 */}
+          {onOpenFlowDiagnostics && (
+            <section>
+              <div className="diag-sec-title">流动诊断</div>
+              <div className="diag-mini-card" style={{ display: 'block' }}>
+                <div className="diag-mini-label">
+                  在制品、流动时间与吞吐同口径对照
+                </div>
+                <p className="muted-note" style={{ maxWidth: 'none', margin: '4px 0 8px' }}>
+                  按「缓冲排队 + 在机件」统一口径查看实际流动表现，并与原始流程时间、瓶颈有效产能上限推导出的理想临界在制品对照。
+                </p>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5, padding: '5px 10px' }}
+                  onClick={onOpenFlowDiagnostics}
+                >
+                  <Gauge size={14} />
+                  打开流动诊断
+                </button>
+              </div>
+            </section>
+          )}
+
           {/* 次要指标 */}
           <section>
             <div className="diag-sec-title">次要指标</div>

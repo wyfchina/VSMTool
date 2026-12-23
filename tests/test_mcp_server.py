@@ -23,6 +23,7 @@ EXPECTED_TOOLS = {
     "run_discrete_simulation",
     "query_simulation_summary",
     "diagnose_simulation_timeseries",
+    "diagnose_flow_physics",
     "compare_alternatives",
     "run_resilience_analysis",
     "export_alternative_artifact",
@@ -347,6 +348,35 @@ def test_mcp_server_end_to_end(tmp_path: Path) -> None:
         assert len(inv1_alert["below_safety_stock_intervals"]) >= 1
         assert ts_diag["daily_anomalies"]["evaluated_days"] == 6
         assert len(ts_diag["daily_anomalies"]["worst_days"]) <= 3
+
+        # 5.4 工厂物理学流动诊断（统一计量边界 + 利特尔自检 + 适用性门禁）
+        is_err, flow = client.call_tool(
+            "diagnose_flow_physics",
+            {"alternative_id": tobe_id, "boundary": "manufacturing"},
+        )
+        assert not is_err, flow
+        assert flow["data_source_mode"] == "simulation"
+        assert flow["boundary"] == "manufacturing"
+        assert flow["simulation_run_id"]
+        assert flow["core"]["rb_per_day"] > 0
+        assert flow["core"]["w0_units"] > 0
+        assert flow["littles_law"]["status"] in {
+            "consistent",
+            "transient_drift",
+            "inconsistent",
+            "skipped_inferred_ct",
+            "skipped_legacy_sim",
+        }
+        assert flow["applicability"]["level"] in {"high", "reference", "restricted"}
+        assert flow["curves"] == []
+        assert isinstance(flow["findings"], list)
+
+        is_err, flow_dlv = client.call_tool(
+            "diagnose_flow_physics",
+            {"alternative_id": tobe_id, "boundary": "delivery"},
+        )
+        assert not is_err
+        assert flow_dlv["boundary"] == "delivery"
 
         # 6. 多方案静态 + 仿真对比
         is_err, cmp_out = client.call_tool(

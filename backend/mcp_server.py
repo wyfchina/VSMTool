@@ -26,6 +26,8 @@ from backend.comparison import compare_simulations as run_compare_simulations
 from backend.config import OUTPUT_DIR
 from backend.db import get_session_factory, init_db
 from backend.excel_io import export_alternative_to_xlsx
+from backend.flow_diagnostics_service import build_flow_diagnostics_for_alternative
+from backend.input_snapshot import ensure_input_snapshot, prune_orphan_snapshots
 from backend.kpi_engine import DATA_SOURCE_NODE_TYPES, MATERIAL_FLOW_KINDS, VALID_DATA_SOURCES
 from backend.kpi_engine import calculate_vsm_kpis as engine_calculate_vsm_kpis
 from backend.models import (
@@ -443,6 +445,29 @@ class DiagnoseSimulationTimeseriesIn(BaseModel):
     )
 
 
+class DiagnoseFlowPhysicsIn(BaseModel):
+    alternative_id: str = Field(min_length=1, description="目标方案 ID")
+    boundary: Literal["manufacturing", "delivery", "custom_range"] = Field(
+        default="manufacturing",
+        description="计量边界：manufacturing（首道工序入口→末端工序出口）/ delivery（供应商入库→客户发货）/ custom_range（度量起终点诱导子图；未配置度量点时回退制造边界）",
+    )
+    simulation_run_id: str | None = Field(
+        default=None,
+        description="可选：指定仿真运行 ID（须已完成且结果非空，否则报错）；不传则读取最新一次已完成且有结果的仿真；无仿真记录时按静态口径估算",
+    )
+    subrange_start_id: str | None = Field(
+        default=None, description="可选：显式子区间起点节点 ID（须与 subrange_end_id 成对给出）"
+    )
+    subrange_end_id: str | None = Field(default=None, description="可选：显式子区间终点节点 ID")
+    include_curves: bool = Field(
+        default=False, description="是否返回三条基准曲线采样点（V1.2 起提供，当前版本恒为空数组）"
+    )
+    include_all_processes: bool = Field(
+        default=False,
+        description="是否返回全部工序的排队贡献明细（V1.2 起提供）；默认仅返回排队贡献 Top 5",
+    )
+
+
 class CompareAlternativesIn(BaseModel):
     project_id: str = Field(min_length=1, description="项目 ID")
     alternative_ids: list[str] | None = Field(default=None, description="可选：参与对比的方案 ID 子集，默认对比全部方案")
@@ -826,6 +851,7 @@ def tool_run_discrete_simulation(args: RunDiscreteSimulationIn) -> dict[str, Any
         graph = VsmGraph.model_validate(json.loads(alt.graph_json))
         daily_sec_override = _resolve_daily_sec_override(db, proj.id, cfg.shift_calendar_id)
         products = [ProductOut.model_validate(p) for p in proj.products]
+        cal_map = _project_cal_map(proj)
         result = engine_run_discrete_simulation(
             graph=graph,
             customer_demand_per_day=alt.customer_demand_per_day,
@@ -833,19 +859,43 @@ def tool_run_discrete_simulation(args: RunDiscreteSimulationIn) -> dict[str, Any
             config=cfg,
             products=products,
             daily_working_sec_override=daily_sec_override,
-            shift_calendars=_project_cal_map(proj),
+            shift_calendars=cal_map,
         )
         run_id: str | None = None
         if args.save_run:
+            # 与 REST 仿真接口同口径：入库时一并保存输入快照与指纹，
+            # 否则后续流动诊断无法核验「这次仿真对应哪一版输入」（审核 T1.9）。
+            snapshot = ensure_input_snapshot(
+                db,
+                alt.id,
+                graph=graph,
+                customer_demand_per_day=alt.customer_demand_per_day,
+                available_time_sec_per_day=alt.available_time_sec_per_day,
+                config=cfg,
+                products=products,
+                shift_calendars=cal_map,
+                daily_working_sec_override=daily_sec_override,
+            )
             run = SimulationRun(
                 alternative_id=alt.id,
                 status="completed",
                 config_json=cfg.model_dump_json(),
                 result_json=result.model_dump_json(),
+                fingerprint=build_sim_fingerprint(
+                    graph=graph,
+                    customer_demand_per_day=alt.customer_demand_per_day,
+                    available_time_sec_per_day=alt.available_time_sec_per_day,
+                    config=cfg,
+                    products=products,
+                    shift_calendars=cal_map,
+                    daily_working_sec_override=daily_sec_override,
+                ),
+                snapshot_id=snapshot.id,
             )
             db.add(run)
             db.flush()
             _prune_old_simulation_runs(db, alt.id, keep=20)
+            prune_orphan_snapshots(db, alt.id)
             db.commit()
             run_id = run.id
 
@@ -1072,6 +1122,73 @@ def tool_diagnose_simulation_timeseries(args: DiagnoseSimulationTimeseriesIn) ->
             }
 
         return out
+
+
+def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
+    """工厂物理学流动诊断（V1.1.1）：统一计量边界下的吞吐 / 在制品 / 流动时间与静态理论基准。"""
+    init_db()
+    with get_session_factory()() as db:
+        alt = _get_alt_or_raise(db, args.alternative_id)
+        proj = _get_project_or_raise(db, alt.project_id)
+        try:
+            diag = build_flow_diagnostics_for_alternative(
+                db,
+                alt,
+                shift_calendars=_project_cal_map(proj),
+                boundary=args.boundary,
+                simulation_run_id=args.simulation_run_id,
+                subrange_start_id=args.subrange_start_id,
+                subrange_end_id=args.subrange_end_id,
+                force_curves=args.include_curves,
+            )
+        except LookupError as exc:
+            raise ValueError(
+                f"仿真记录不可用于流动诊断（方案 {alt.id}，simulation_run_id={args.simulation_run_id}）：{exc}"
+            ) from exc
+        payload = diag.model_dump(mode="json")
+        if not args.include_curves:
+            payload["curves"] = []
+        if not args.include_all_processes:
+            payload["process_variability"] = payload.get("process_variability", [])[:5]
+        return {
+            "alternative_id": alt.id,
+            **payload,
+            "metric_definitions": {
+                "th_per_day": "合格品吞吐量（件/天；静态口径下取需求与瓶颈有效产能上限中较小者）",
+                "wip_units": "平均在制品 = 缓冲排队 + 在机件（成品等价件；BOM 独立子段按该子段实际零件单位）",
+                "ct_days": "合格品平均流动时间（天）；无有效样本时为空，不得用全部离界件兜底",
+                "ct_p95_days": "合格品 P95 流动时间（天）；无有效样本时为空（平均值不可用于推断分位数）",
+                "rb_per_day": "瓶颈有效产能上限（单品种取边界内网络最大流，多品种取固定配比满载上限）",
+                "t0_eff_days": "原始流程时间（有效口径，含可用率、良率与换型摊销）",
+                "w0_units": "理想临界在制品 = 瓶颈有效产能上限 × 原始流程时间",
+                "flow_balance": "流量守恒：期末在制品 = 期初在制品 + 流入 − 合格流出 − 报废流出",
+                "outflow_per_day": "全部离界速率 = 合格吞吐 + 报废流出（利特尔检验采用）",
+                "avg_ct_good_days": "合格离界件平均流动时间（天），样本量见 ct_sample_good_count",
+                "avg_ct_scrap_days": "报废离界件平均流动时间（天），样本量见 ct_sample_scrap_count",
+                "avg_ct_all_days": "全部离界件平均流动时间（天），样本量见 ct_sample_all_count",
+                "evidence_quality": (
+                    "流动时间样本证据质量：sufficient（覆盖率≥90%）/ limited（覆盖率不足，仅供参考）/ none（无样本）"
+                ),
+                "conclusion_reliable": (
+                    "结论是否可信：覆盖率不足且无在制品漂移直接证据时为 false，状态为 insufficient_evidence，不给出稳态结论"
+                ),
+                "effective_available_time_sec_per_day": (
+                    "本次诊断实际使用的每日有效工作时间（秒）：该次仿真实际采用的有效工时（结果字段 daily_working_sec）"
+                    " > 输入快照记录的班次覆盖工时 > 画布可用工时；r_b、T0 与吞吐 / 流动时间换算统一使用该值"
+                ),
+                "legacy_result_scope": (
+                    "core.in_process_basis 为 legacy 时结果只作历史展示：benchmark_at_current_wip 为空，"
+                    "且不参与瓶颈、过量投料、阻塞与饥饿等动态诊断"
+                ),
+                "boundary_demand_per_day": (
+                    "折算到本边界计量单位后的需求；BOM 独立子段按零件单位计量时与客户成品需求不同"
+                ),
+                "static_basis": (
+                    "静态基准的输入来源：snapshot（该次仿真的输入快照）/ fingerprint_matched（指纹一致）/ "
+                    "current_unverified（无快照且无法核验，此时不使用历史仿真运行点，禁止跨版本混算）/ current"
+                ),
+            },
+        }
 
 
 def tool_compare_alternatives(args: CompareAlternativesIn) -> dict[str, Any]:
@@ -1350,6 +1467,11 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         "对比项目下多方案的静态 KPI（前置期/WIP/瓶颈/产能改善幅度），并可选对比离散仿真实际产出与服务水平。",
         CompareAlternativesIn,
         tool_compare_alternatives,
+    ),
+    "diagnose_flow_physics": (
+        "按统一计量边界（制造 / 交付 / 自定义区间）输出流动诊断：实际吞吐量、平均在制品（缓冲排队 + 在机件）、平均流动时间、瓶颈有效产能上限、原始流程时间、理想临界在制品、利特尔法则自检、适用性门禁与自动诊断卡片。默认读取最新一次已保存仿真；无仿真记录时按静态口径估算。",
+        DiagnoseFlowPhysicsIn,
+        tool_diagnose_flow_physics,
     ),
     "run_resilience_analysis": (
         "注入供应商断供、设备故障、需求激增或物流延误扰动，评估生存时间 TTS、恢复时间 TTR、韧性评分与四类缓解对策效果。",

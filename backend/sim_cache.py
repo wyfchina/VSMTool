@@ -17,8 +17,9 @@ from backend.models import SimulationRun
 from backend.schemas import ProductOut, SimulationConfigIn, VsmGraph
 
 # 仿真语义版本：引擎口径发生变更（如 P0-1/P0-2 修复、P1-4 交付达成率口径修正、P2 欠交生命周期、
-# 装配合流改为按品种齐料）时递增，使旧缓存自动失效。
-SIM_ENGINE_VERSION = "p2-backorder-asm-by-product"
+# 装配合流改为按品种齐料、V1.1.1 半开统计窗口与流量守恒口径、V1.1.1 审核整改的缓冲到缓冲出界计量 /
+# 分位数置空 / 报废件独立 CT / BOM 独立子段零件单位）时递增，使旧缓存自动失效。
+SIM_ENGINE_VERSION = "v1.1.1-flow-conservation-2"
 
 
 def build_sim_fingerprint(

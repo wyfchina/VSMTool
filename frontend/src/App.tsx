@@ -30,6 +30,11 @@ const SimulationPanel = lazy(() =>
 const ResiliencePanel = lazy(() =>
   import('./components/ResiliencePanel').then((m) => ({ default: m.ResiliencePanel })),
 );
+const FlowDiagnosticsPanel = lazy(() =>
+  import('./components/FlowDiagnosticsPanel').then((m) => ({
+    default: m.FlowDiagnosticsPanel,
+  })),
+);
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('canvas');
@@ -263,6 +268,13 @@ export function App() {
                     {activeTab === 'compare' && <ComparePanel />}
                     {activeTab === 'simulation' && <SimulationPanel />}
                     {activeTab === 'resilience' && <ResiliencePanel />}
+                    {activeTab === 'flow_diagnostics' && (
+                      <FlowDiagnosticsPanel
+                        onLocateNode={() => {
+                          setActiveTab('canvas');
+                        }}
+                      />
+                    )}
                   </Suspense>
                 )}
               </>
@@ -270,7 +282,12 @@ export function App() {
           </main>
         </div>
 
-        <DiagnosticsDrawer />
+        <DiagnosticsDrawer
+          onOpenFlowDiagnostics={() => {
+            setDiagnosticsOpen(false);
+            setActiveTab('flow_diagnostics');
+          }}
+        />
         <FieldChecklistDrawer />
         <Toaster />
         <AppDialogs />

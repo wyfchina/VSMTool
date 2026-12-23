@@ -1,0 +1,709 @@
+# VSMTool 工厂物理学（Factory Physics）集成方案与开发执行计划
+
+> 本文档面向开发 Agent 直接执行编写，覆盖核心计算契约、数据 Schema、向后兼容规则、后端/前端/MCP 落点、分阶段任务单（V1.1 → V1.2 → V1.3）以及数学黄金案例验收标准。
+
+---
+
+## 0. 执行基线与工程红线（开发前必读）
+
+### 0.1 运行环境与验收命令
+
+- **仓库根目录**：`c:\AI\VSMTool`
+- **Python 解释器**：`C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe`（严禁新增第三方 Python 依赖，仅使用 Python 3.12 标准库 + 现有已安装依赖 FastAPI / Pydantic v2 / SQLAlchemy / openpyxl）
+- **前端工具链**：`frontend/` 目录下 React + TypeScript + Vite + ECharts + Radix UI + Zustand
+- **基线验证命令**（Windows PowerShell 5.1，禁用 `&&` / `||`，改用 `;` 并检查 `$LASTEXITCODE`）：
+  ```powershell
+  # 后端全量测试（V1.1 完成时 152 项全过；V1.1.1 完成后 172 项全过）
+  & "C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe" -m pytest -q
+
+  # 前端类型检查与生产构建
+  Push-Location frontend; npm run build; Pop-Location
+  ```
+
+### 0.2 强制工程红线（禁止违反）
+
+1. **禁止破坏既有测试与历史仿真数值**（V1.1 完成时 152 项，V1.1.1 完成后 172 项）：
+   - `SimulationResultOut.avg_wip_units` **保持既有“缓冲排队平均 WIP”口径不变**；新增独立字段 `system_avg_wip_units`（排队 + 在机 + 边界内过站）与 `flow_boundaries` 供工厂物理学及新 UI 使用，避免既有回归断言与历史方案对比发生跳变。
+   - `SimulationResultOut` 与 `ProcessSimMetricOut` 的所有新增字段均必须提供默认值（`None` 或兼容默认值），且在 `backend/routes.py` 的 `_load_stored_sim_result` 中为缺失新字段的历史记录显式标记 `flow_metrics_basis="legacy_buffer_only"`。
+   - **V1.1.1 追加**：仿真语义变更必须递增 `SIM_ENGINE_VERSION`（本轮为 `v1.1.1-flow-conservation`），并同步更新版本号断言（用户已批准）；新口径字符串为 `flow_metrics_basis="v1.1.1_half_open_conservation"`，**旧口径（`v1.1_boundary_aligned` / `legacy_buffer_only`）的历史结果一律按 legacy 处理，不得作为新口径结果复用**（`in_process_basis="legacy"`，不参与守恒与利特尔检验）。
+   - **V1.1.1 追加**：报废纳入守恒与利特尔检验，但必须分别保留合格品吞吐、报废流出量、全部离界速率及其对应 CT；主界面「实际吞吐量」仍采用合格品口径。
+2. **禁止污染 VSM 主画布与节点主数据**：
+   - 画布上的默认工序/库存节点卡片**不新增任何工厂物理学参数展示或公式符号**。
+   - 节点 `data` 中最多仅允许在工序“高级参数”折叠区内新增一个可选字段 `processCtCv`（留空则自动推导），不得强迫用户手工录入变异系数。
+3. **禁止对不适用拓扑强行套用经典单品种串联公式**：
+   - 存在 BOM 装配合流、多路分支返工环、跨线共享工人池强争用时，经典三曲线必须触发 `applicability_level="restricted"` 门禁，前端默认收起三曲线并引导用户选纯串联子区间或运行 DES/WIP 扫描。
+4. **前台文案去程序化**：
+   - 面向业务用户的主界面严禁直出英文变量名、内部枚举值、API 路由或布尔判定式；统一使用现场中文业务名词（必要时仅在括号内轻注标准缩写如 `W₀`、`T₀`、`PWC`），原始参数、计算公式与模型假设统一收进「查看技术细节」折叠块。
+   - 所有诊断建议必须按三段式呈现：**触发现象 → 诊断判断 → 现场排查建议**，禁止输出无依据的“综合健康分数”或直接指令“砍掉 X% 库存”。
+5. **所有注释、文档、提示文案默认使用中文**；不得删除或覆盖 `data/` 目录原始文件。
+
+---
+
+## 1. 现状代码落点索引（已逐行核验）
+
+以下为当前 `master` 分支已核实的精确改造位点，开发前请先读取对应段落：
+
+| 模块 | 文件路径 | 关键行段 / 符号 | 现状说明 |
+|---|---|---|---|
+| 静态 KPI 引擎 | `backend/kpi_engine.py` | L1285–L1395 (`calculate_vsm_kpis`) | `net_process_sec = ct / machines`，`effective_cycle_sec` 已除以 `machines`；`va_sec = ct` 未含故障/换型折算 |
+| 静态产能口径 | `backend/kpi_engine.py` | L1580–L1646 | 已有 `unconstrained_daily_capacity`（自由组合上限）与 `theoretical_daily_capacity`（`demand_constrained` 需求截断可交付量），缺少多品种固定配比满载上限 $r_b(\text{mix})$ |
+| 静态偏差告警 | `backend/kpi_engine.py` | L1791–L1938 (`_detect_static_formula_deviations`) | 当前写死 `"20%–60%"` 等固定百分比偏差文本，可接入 VUT 排队估算增强 |
+| 离散仿真数据结构 | `backend/sim_engine.py` | L66–L74 (`_Item`), L268–L468 (`_BufferSim`, `_MachineSim`, `_ProcessSim`) | `_MachineSim` 已有 `current_item` 与五态切换 `transition`，但未对在机件数做时间积分 |
+| 离散仿真事件循环 | `backend/sim_engine.py` | L1200–L2372 (`_run_single_replication`) | L2273 `SAMPLE_WIP` 与 L2354 `avg_wip_all` 均只累加 `buffers` 队列；L2353 吞吐按末端工序完工，L2238 前置期默认按客户发货；L2360–L2362 缺样本时用 `avg_wip_all / daily_tp` 反推且无标记 |
+| 仿真缓存版本 | `backend/sim_cache.py` | L21 (`SIM_ENGINE_VERSION`) | 当前值为 `"p2-backorder-asm-by-product"`；新增统计字段后须递增版本 |
+| 现场采集秒表样本 | `backend/field_capture.py` | L291–L331 | 已将秒表原始样本数组保存到节点 `data["fieldCtSamplesSec"]`，可直接自动计算 $CV_0$ |
+| 路由与历史兼容 | `backend/routes.py` | L247–L266 (`_load_stored_sim_result`), L1796–L1940 (`_SIM_EXECUTOR` / `_SIM_JOBS`) | 已有历史结果 `legacy` 标记范式与线程池异步作业范式（供 V1.3 WIP 扫描直接复用） |
+| 数据 Schema | `backend/schemas.py` | L420–L548 (`SimulationConfigIn`, `SimulationResultOut`) | Pydantic v2 模型集中定义处 |
+| MCP Server | `backend/mcp_server.py` | 全文（当前 14 工具） | 遵循零依赖 stdio JSON-RPC 2.0 + 渐进窄范围查询原则 |
+| 前端导航与壳层 | `frontend/src/components/shell/NavRail.tsx`, `frontend/src/App.tsx`, `frontend/src/components/shell/DiagnosticsDrawer.tsx` | `ActiveTab`, `MODULES`, `React.lazy` | 现有 6 模块懒加载架构，新增第 7 模块 `flow_diagnostics` |
+| 前端 API 与类型 | `frontend/src/api/client.ts`, `frontend/src/types/vsm.ts` | `api` 对象与 DTO 定义 | 集中封装 `/api/*` 请求 |
+
+---
+
+## 2. 核心计算契约（数学定义与边界规则）
+
+核心纯计算引擎新建在 **`backend/factory_physics.py`**，与 `kpi_engine.py`、`sim_engine.py` 解耦协作。
+
+### 2.1 统一测量边界（`FlowBoundaryKind`）
+
+支持三种边界，**默认 `manufacturing`**：
+
+1. **`manufacturing`（制造流动边界，默认）**：
+   - **范围**：首个加工类节点（`process` / `assembly_process` / `lead_process`）入口 → 末端加工类节点出口。**不含**原料仓（无上游工序的入口缓冲）与成品仓（无下游工序的末端缓冲 `fg_buf_indices`）。
+   - **流入事件**：工件从入口原料缓冲被首道工序取走进入加工/换型的时刻（含 `infinite_entry_set` 生成时刻）。
+   - **流出事件**：末端加工节点（`p.is_terminal == True`）完工输出一件成品的时刻（不含报废件）。
+   - **边界内 WIP**：所有**中间缓冲**（既非纯原料入口缓冲、也非成品交付缓冲）排队件 + 所有边界内工序**在机件**（`m.current_item is not None` 且 `not m.is_foreign_work`）+ 边界内过站/厂内搬运在途件。
+2. **`delivery`（订单交付边界）**：
+   - **范围**：入口原料仓入口 → 客户需求取走成品（或欠交补交发运）。
+   - **流入事件**：供应商补货/入库进入入口缓冲（或无供应商时首工序生成）的时刻。
+   - **流出事件**：客户需求实际发货（`fulfilled_demand` + `backorder_fulfilled`）的时刻。
+   - **边界内 WIP**：全部缓冲（原料仓 + 中间缓冲 + 成品仓）排队件 + 全部在机件 + 全部边界内搬运/过站件。
+3. **`custom_range`（自定义度量区间）**：
+   - **范围**：复用节点已有 `data.isMeasureStart` 与 `data.isMeasureEnd` 标记；若图谱未配置起止点，自动回退为 `manufacturing` 并在返回中设置 `boundary_fallback_reason`。
+   - **流入/流出/WIP**：限定在从起点沿物料有向边可达终点（且能反向回溯到起点）的诱导子图节点集合内统计。
+
+> **单位一致性**：若图谱存在装配合流（如 2 件壳体 + 1 件阀芯 = 1 件总成），单件 WIP 按该缓冲/工序对应的 `bom_multiplier` 折算为**成品等价件**（`raw_units / max(bom_multiplier, 1e-6)`），同时在技术细节里保留原始物理件数与折算说明。
+
+### 2.2 四项基础流动参数
+
+统一时间基准：**天（以有效工作日 `available_time_sec_per_day` 折算）**，前端同时提供“件/天 ↔ 件/小时”与“天 ↔ 小时”显示换算。
+
+#### （1）单工序单件有效处理时间 $t_{e,i}$ 与单工序有效速率 $r_{e,i}$
+
+对于工序节点 $i$（参数与 `kpi_engine.py` 保持一致：$t_{0,i}=\text{cycle\_time\_sec}$，$A_i=\text{uptime\_pct}/100$，$Y_i=\text{yield\_pct}/100$，$CO_i=\text{changeover\_time\_sec}$，$B_i=\max(1, \text{batch\_size})$，$m_i=\max(1, \text{machines})$）：
+
+- **单件有效处理时间（秒，不除以并发机台数 $m_i$）**：
+  $$t_{e,i} = \frac{t_{0,i}}{A_i \cdot Y_i} + \frac{CO_i}{B_i}$$
+- **单件净加工时间（秒）**：$t_{\text{net},i} = t_{0,i}$
+- **固定过站工序 `lead_process`**：$t_{e,i} = t_{\text{net},i} = \text{lead\_sec}$（不限并发速率或按无限容量处理）
+- **单工序有效产出速率（成品等价件/天）**：
+  $$r_{e,i} = \frac{m_i \cdot \max(0, \text{avail}_i - \text{foreign\_sec}_i)}{t_{e,i} \cdot \text{bom\_mult}_i}$$
+  （说明：与 `kpi_engine.py` 中 `ProcessMetricOut.daily_capacity` 保持数值等价，因为 `effective_cycle_sec = t_{e,i} / m_i`。）
+
+#### （2）原始流程时间 $T_0$（天）
+
+沿当前边界内的物料有向无环子图（若存在返工环则先剔除回边仅保留主工艺前向路径，并在提示中注明）求各条从边界起点到边界终点的路径耗时：
+- 单条路径净加工耗时：$T_{0,\text{net}}(P) = \sum_{i \in P} t_{\text{net},i} / \text{avail\_sec}$
+- 单条路径有效处理耗时：$T_{0,\text{eff}}(P) = \sum_{i \in P} t_{e,i} / \text{avail\_sec}$
+- **单链 / 并行同构路径**：取主路径值；
+- **装配合流（多前道支线汇入装配点）**：取耗时最长的关键路径 $\max_P T_{0,\text{eff}}(P)$，并标记 `t0_basis="critical_path"`；
+- **多品种混流**：按各品种需求权重加权平均各品种路径的 $T_0$，并标记 `t0_basis="demand_weighted_mix"`；
+- **工厂物理学公式中的标准 $T_0$ 默认取 $T_{0,\text{eff}}$**（含设备故障与换型分摊，符合 Hopp & Spearman 有效流程时间定义），同时输出 `t0_net_days` 供用户对比 VSM 的 `total_va_sec`。
+
+#### （3）瓶颈有效速率 $r_b$（件/天）
+
+严禁使用被客户需求截断的 `demand_constrained` 值作为 $r_b$。按场景分两种计算：
+
+- **单品种（`len(product_capacity) <= 1`）**：
+  取当前边界内各工艺节点构成的网络有效最大流（若边界覆盖全部工序，直接复用 `kpi_engine.py` 的 `unconstrained_daily_capacity`；若为自定义子区间，在子图上调用同一最大流/最小瓶颈容量算法）。
+- **多品种固定配比（`len(product_capacity) >= 2`）**：
+  设总日需求 $D = \sum_k D_k$，各品种占比 $p_k = D_k / D$。对边界内每个工序节点 $i$，按当前路由权重计算它在“总需求为 $D$”时承担的负荷率 $L_i(D)$（扣除固定外部工单占用后的净需求负荷率：
+  $$u_i^{\text{vsm}}(D) = \frac{\text{vsm\_load\_pct}_i}{100}, \quad \text{rem\_ratio}_i = \max\left(0,\ 1 - \frac{\text{foreign\_load\_pct}_i}{100}\right)$$
+  ）。则允许将当前产品组合整体按比例缩放的最大倍数为：
+  $$\lambda_{\max} = \min_{i:\ u_i^{\text{vsm}}(D) > 0} \frac{\text{rem\_ratio}_i}{u_i^{\text{vsm}}(D)}$$
+  由此得到**固定配比瓶颈有效速率**：
+  $$r_b(\text{mix}) = \lambda_{\max} \cdot D$$
+  （若存在某品种无可行路径导致其 `routed_daily_demand == 0`，需在诊断中提示该品种路由断裂，并对可达品种集合计算 $r_b(\text{mix})$。）
+  - 结果中同时返回四个明确分开的速率字段，避免歧义：
+    1. `bottleneck_rate_rb`（$r_b$，工厂物理学核心上限）
+    2. `unconstrained_capacity`（自由组合设备理论上限，仅参考）
+    3. `demand_constrained_deliverable`（按需求截断可交付量）
+    4. `customer_demand`（客户日需求 $D$）
+
+#### （4）临界在制品 $W_0$（件）
+
+$$W_0 = r_b \times T_0$$
+
+并计算衍生诊断倍比：
+- `wip_to_w0_ratio = current_wip / W_0`（$W_0 > 0$ 时）
+- `ct_to_t0_ratio = current_ct / T_0`（$T_0 > 0$ 时）
+- `th_to_rb_ratio = current_th / r_b`（$r_b > 0$ 时）
+- `demand_to_rb_ratio = customer_demand / r_b`（$r_b > 0$ 时）
+
+### 2.3 流量守恒与利特尔法则一致性检验（V1.1.1 修正）
+
+#### （0）流量守恒（先于利特尔检验）
+
+$$\text{WIP}_{\text{期末}} = \text{WIP}_{\text{期初}} + \text{流入} - \text{合格流出} - \text{报废流出}$$
+
+- 残差容差：$\max(0.05,\ 0.001 \times \text{流入件数})$；成立记 `balanced`，否则 `imbalanced`。
+- 状态：`balanced` / `imbalanced` / `skipped_static` / `skipped_legacy_sim` / `skipped_incompatible_units` / `skipped_no_data`。
+- **守恒不成立时不再给出利特尔结论**（`inconsistent` + 守恒残差说明），避免在错误口径上继续推理。
+
+#### （1）利特尔法则检验（`LittlesLawCheckOut`）
+
+仅在 `data_source_mode == "simulation"` 且 `lead_time_basis == "observed"`（离界件有进入时间戳，属独立观测）时执行，检验使用**全部离界件（合格 + 报废）**：
+
+$$\text{expected\_wip} = \text{outflow\_per\_day} \times CT_{\text{all}}$$
+$$\text{relative\_error\_pct} = \frac{|\text{WIP}_{\text{boundary}} - \text{expected\_wip}|}{\max(\text{WIP}_{\text{boundary}}, 10^{-6})} \times 100$$
+
+判定状态 `status`（检验顺序：静态 → 历史口径 → 单位不可比 → 守恒 → 流动时间样本 → 证据质量 → 误差与漂移）：
+- `skipped_static`：当前无仿真数据，基于静态估算（静态库存等待本就用 `WIP / demand` 算出，检验无意义）。
+- `skipped_legacy_sim`：绑定的历史仿真记录不是当前口径（`flow_metrics_basis != FLOW_BASIS_CURRENT`），不参与守恒与利特尔检验。
+- `skipped_incompatible_units`：边界内含装配合流或 BOM 配比 ≠ 1，投入与产出单位不同。
+- `skipped_inferred_ct`：统计期内没有离界件（`no_output`），或离界件完全没有进入时间戳（多为期初预装件），流动时间只能由在制品反推——反推值代入利特尔法则会自证成立，故不做独立自检。
+- `insufficient_evidence`（V1.1.1 审核 T1.14 新增）：流动时间样本覆盖率低于阈值、且**没有**在制品明显漂移的直接证据 → 只展示实测参考误差，不给出一致 / 稳态 / 不一致结论。
+- `consistent`：`relative_error_pct <= 5.0` 且窗口首尾 WIP 变化率 `abs(wip_end - wip_start) / max(wip_avg, 1.0) <= 0.15`，且证据质量为 `sufficient`。
+- `transient_drift`：`relative_error_pct > 5.0` 且窗口首尾 WIP 变化率 `> 0.15` → 明确归因为**非稳态（期初库存消耗中 / 在制品持续积累）**，提示延长预热期或检查投料超负荷；该判定依据的是库存变化的直接证据，不受 CT 覆盖率不足影响。
+- `inconsistent`：其余 `relative_error_pct > 5.0` 情况 → 提示检查计量单位、报废/返工损失或边界截断效应。
+
+**证据质量与结论可信度分离**（T1.14）：输出 `ct_sample_coverage = 有进入时间戳的离界件 / 全部离界件`、`evidence_quality ∈ {sufficient, limited, none}` 与 `conclusion_reliable: bool`。
+- 阈值常量：`CT_COVERAGE_SUFFICIENT_THRESHOLD = 0.9`（产品可信度控制阈值，可配置，并非利特尔法则的数学常数）、`WIP_DRIFT_EVIDENCE_THRESHOLD = 0.15`。
+- 覆盖率 `< 0.9` 且无 WIP 漂移直接证据 → `insufficient_evidence` + `conclusion_reliable = false`；覆盖率 `>= 0.9` → 按现有误差与漂移规则判定。
+- 旧版「覆盖率 < 0.9 即整体反推并跳过检验」的做法已废止（它会让期初库存消耗这类典型非稳态失去漂移信号）；本轮改为**允许计算、限制结论可信度**。
+
+### 2.4 三类性能基准曲线与适用性门禁（V1.2）
+
+#### 适用性门禁判定算法（`evaluate_curve_applicability`）
+
+输入边界内子图，输出 `applicability_level`（`"high"` / `"reference"` / `"restricted"`）与 `reasons: list[str]`、`suggested_subrange: tuple[str, str] | None`：
+
+1. 检查以下任一**受限条件**，命中即标 `"restricted"`：
+   - 边界内存在 `assembly_process` 或 `bom_multiplier != 1.0` 的合流节点；
+   - 边界内物料图存在有向环（返工回路）；
+   - 边界内存在节点绑定到跨边界共享工人池，或同一共享工人池负荷 $> 100\%$；
+   - 边界内存在多条并行分支且各分支工序结构不对称（非纯并行设备）；
+   - 自动扫描最长无合流/无分支串联工艺子段，若长度 $\ge 2$，将其首尾节点 ID 写入 `suggested_subrange` 供前端一键切换。
+2. 未命中受限条件，但命中以下任一条件，标 `"reference"`：
+   - 多品种混流（`product_count >= 2`）；
+   - 存在明显跨工序班次工时差异（极差比 $\ge 1.3$）；
+   - 客户需求明显低于瓶颈能力（`customer_demand < 0.85 * r_b`），需在图上叠加水平需求线避免误读。
+3. 否则标 `"high"`。
+
+#### 曲线生成公式与横轴范围
+
+- 横轴采样范围 $w \in [1, w_{\max}]$，其中 $w_{\max} = \max\left(4 \cdot W_0,\ 1.4 \cdot \text{current\_wip},\ 10\right)$，生成 40–60 个平滑采样点（在 $W_0$ 附近和 `current_wip` 处强制插点以保证折点精确）。
+- 对每个 $w \ge 1$：
+  - **Best Case**：$CT_{\text{best}}(w) = \max(T_0,\ w / r_b)$，$TH_{\text{best}}(w) = \min(w / T_0,\ r_b)$
+  - **PWC**：$CT_{\text{pwc}}(w) = T_0 + (w - 1) / r_b$，$TH_{\text{pwc}}(w) = \dfrac{w}{T_0 + (w - 1) / r_b}$
+  - **Worst Case**：$CT_{\text{worst}}(w) = w \cdot T_0$，$TH_{\text{worst}}(w) = 1 / T_0$
+- 当 `applicability_level == "restricted"` 时，后端仍可在请求参数 `force_curves=True` 时计算，默认 `force_curves=False` 返回空数组 `curves=[]` 并附带 `reasons` 与 `suggested_subrange`。
+
+### 2.5 波动性（Variability）与多机台 VUT 排队估算（V1.2）
+
+#### （1）单工序纯加工变异系数 $CV_0$ 推导优先级
+
+对边界内每个加工工序 $i$：
+1. 若 `data.get("fieldCtSamplesSec")` 为长度 $\ge 3$ 的正数列表：
+   $$\mu = \frac{1}{n}\sum x_k,\quad s = \sqrt{\frac{1}{n - 1}\sum (x_k - \mu)^2},\quad CV_{0,i} = \frac{s}{\mu}$$
+   标记 `cv0_source = "stopwatch_samples"`，`cv0_sample_count = n`。
+2. 否则若 `data.get("processCtCv")` 显式设置且 $\ge 0$：取该值，标记 `cv0_source = "node_config"`。
+3. 否则取仿真配置 `ct_cv`（无仿真时默认 `0.10`），标记 `cv0_source = "global_default"`。
+
+#### （2）有效加工时间变异系数 $CV_e$ 合成与拆解
+
+- **故障贡献项**（当 $A_i < 1.0$ 且启用故障时；默认修复时间变异系数 $c_r = 1.0$，MTTR 取工序 `mttrMin` 或仿真配置 `mttr_min`）：
+  $$\Delta CV_{\text{bd},i}^2 = (1 + c_r^2) \cdot A_i(1 - A_i) \cdot \frac{\text{MTTR}_i}{t_{0,i}}$$
+- **换型贡献项**（当 $CO_i > 0$ 且批量 $B_i \ge 1$，按离散换型冲击近似，设换型自身变异 $c_{co} = 0.25$）：
+  设每件均摊换型占比 $p_{co} = \frac{1}{B_i}$，基于期望 $t_{e,\text{base}} = t_{0,i} / A_i + CO_i / B_i$：
+  $$\Delta CV_{\text{co},i}^2 = \frac{p_{co}(1 - p_{co}) CO_i^2 + p_{co} (c_{co} \cdot CO_i)^2}{t_{e,\text{base}}^2}$$
+- **解析合成有效变异系数**：
+  $$CV_{e,i} = \sqrt{CV_{0,i}^2 + \Delta CV_{\text{bd},i}^2 + \Delta CV_{\text{co},i}^2}$$
+- 若存在带 V1.2 统计的仿真结果，同时输出实测值 `sim_cv_e`（工序实际在机总耗时标准差/均值）与 `sim_cv_a`（工件到达工序间隔标准差/均值）。
+
+#### （3）到达变异系数 $CV_a$ 估计（静态回退与仿真传播）
+
+- **有 DES 实测值时**：直接采用仿真事件流在线 Welford 算法记录的工序实测 `sim_cv_a`。
+- **纯静态模式时**：采用串联传播近似（Linking Equation）：
+  - 首工序默认 $CV_{a,1} = 0.5$（若供应商准交率 $< 95\%$ 按 $0.5 + (1 - \text{reliability}) \times 2.0$ 上调，上限 $1.5$），显式标注为假设值；
+  - 下游工序由上游离去变异传递：$CV_{d,i-1}^2 \approx (1 - u_{i-1}^2) CV_{a,i-1}^2 + u_{i-1}^2 \left(CV_{e,i-1}^2 / \sqrt{m_{i-1}} + 1 - 1 / \sqrt{m_{i-1}}\right)$，并取 $CV_{a,i} = CV_{d,i-1}$。
+
+#### （4）多服务台 Sakasegawa / Kingman 排队时长估算
+
+当工序利用率 $u_i \in (0, 0.99)$、机台数 $m_i \ge 1$：
+$$CT_{q,i} \approx \left(\frac{CV_{a,i}^2 + CV_{e,i}^2}{2}\right) \cdot \left(\frac{u_i^{\sqrt{2(m_i + 1)} - 1}}{m_i (1 - u_i)}\right) \cdot t_{e,i}$$
+- $m_i = 1$ 时精确退化为经典 VUT 公式 $\frac{CV_a^2 + CV_e^2}{2} \cdot \frac{u}{1 - u} \cdot t_e$。
+- 若 $u_i \ge 0.99$，标 `queue_unstable = True`、`estimated_queue_sec = None`（提示排队发散，不可用稳态公式）。
+- 为瓶颈或排队最重工序生成 **利用率-排队敏感度曲线**（$u \in [0.50, 0.60, 0.70, 0.75, 0.80, 0.85, 0.90, 0.93, 0.95, 0.97]$）。
+
+### 2.6 自动诊断规则表（9 条确定性规则）
+
+在 `backend/factory_physics.py` 中实现 `generate_flow_diagnostics(...) -> list[FlowDiagnosticFindingOut]`，每条规则返回：`code`、`severity`（`"high" | "warning" | "info"`）、`title`、`trigger_phenomenon`（触发现象）、`diagnosis_summary`（诊断判断）、`action_checklist`（现场排查建议列表）、`related_node_ids`、`evidence`（键值对供展开查看）。
+
+| `code` | 严重度 | 精确触发条件 |
+|---|---|---|
+| `over_release_high_wip` | `high` / `warning` | `wip_to_w0_ratio >= 2.5` 且 `th_to_rb_ratio >= 0.90`（或 `th >= 0.95 * demand`），且瓶颈 `starved_pct < 10%` |
+| `unbalanced_wip_starvation` | `high` | `wip_to_w0_ratio >= 1.5` 且 `th < 0.85 * min(rb, demand)`，且瓶颈 `starved_pct >= 10%` |
+| `downstream_blocking` | `warning` / `high` | 存在工序 `blocked_pct >= 10%` 且（`wip_to_w0_ratio >= 1.5` 或 `th < 0.90 * min(rb, demand)`） |
+| `under_wip_starvation` | `warning` | `wip_to_w0_ratio < 1.1` 且 `th < 0.85 * min(rb, demand)`，且入口/瓶颈 `starved_pct >= 12%` |
+| `variability_queue_amplification` | `high` / `warning` | 存在工序 `utilization_pct >= 85%` 且（`cv_e >= 0.5` 或 `estimated_queue_sec >= 2.0 * t_e`） |
+| `non_steady_diverging` | `high` | 利特尔检验为 `transient_drift` 且期末 WIP 较期初增长 $> 20\%$，或存在静态工序负荷 $> 100\%$ |
+| `lead_time_tail_risk` | `warning` | 存在仿真观测前置期且 `avg_ct > 0`、`p95_ct / avg_ct >= 1.8` |
+| `demand_constrained_excess_wip` | `info` | `demand < 0.80 * rb` 且 `th >= 0.95 * demand` 且 `wip_to_w0_ratio >= 2.0` |
+| `product_mix_bottleneck` | `high` | `unconstrained_capacity >= demand` 但存在分品种缺口（`any(p.gap > 0 for p in product_capacity)`） |
+
+### 2.7 CONWIP 受控投料与 WIP 扫描实验（V1.3）
+
+#### （1）DES 引擎真 CONWIP 门控（`backend/sim_engine.py`）
+
+在 `SimulationConfigIn` 新增两个可选字段（默认值保证既有行为零改变）：
+- `wip_cap_mode: Literal["none", "conwip"] = "none"`
+- `wip_cap_units: int | None = Field(default=None, ge=1, le=100000)`
+
+当 `wip_cap_mode == "conwip"` 且 `wip_cap_units` 有效时：
+- **受控边界**：默认与 `manufacturing` 边界一致（若图谱配置了 `isMeasureStart` / `isMeasureEnd` 则作用于自定义区间）。
+- **在制品计数器 `conwip_active`**：
+  - 初始值 = 边界内所有受控中间缓冲初始队列件数总和（若初始值已超过 `wip_cap_units`，在 t=0 按比例裁剪边界内初始在制品至 `wip_cap_units` 并记录 `conwip_trimmed_initial_units`，避免出现“明明设了上限 10 却自带 100 件初始库存”的假实验）。
+  - **入口放行判定**：边界入口工序在 `try_start_machine` 取料前检查 `conwip_active < wip_cap_units`；若满额则进入等待队列（机台计入 `starved` 或 `waiting_kanban`），不得取料开工。放行取料成功时 `conwip_active += 1`。
+  - **出口释放与唤醒**：边界出口工序每完工产出 1 件（或报废离场 1 件）时，`conwip_active = max(0, conwip_active - 1)`，并立即调用入口工序的 `try_start_machine` 唤醒等待通行卡的机台。
+  - **严格不变量**：整个仿真运行期间，`0 <= conwip_active <= wip_cap_units` 恒成立（在单测中强制断言）。
+
+#### （2）WIP 扫描实验算法
+
+- **输入（`WipSweepRequest`）**：
+  - `target_service_level_pct: float = 95.0`（目标交付达成率）
+  - `target_otd_pct: float | None = None`（可选按期交付率目标）
+  - `wip_points: list[int] | None = None`（留空则基于 $W_0$ 自动生成 7–9 个去重递增整数点：`[0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0] * W_0`，保底最小为 `1`）
+  - `sim_config: SimulationConfigIn`（默认 `replications=5`, `sim_days=20`, `warmup_days=3`）
+- **统计输出（每个 `wip_cap` 点）**：
+  - 多次复制的均值与 95% 置信区间半宽（使用 $t_{0.975, n-1}$ 或大样本 $1.96 \cdot s / \sqrt{n}$，Python 标准库实现内置小样本 $t$ 临界表 `df=1..30`）：`th_mean`, `th_ci95`, `ct_mean_days`, `ct_ci95_days`, `ct_p95_days`, `avg_wip_observed`, `service_level_pct`, `on_time_delivery_pct`, `final_delivery_rate_pct`, `bottleneck_label`, `bottleneck_util_pct`。
+- **推荐区间算法**：
+  - 找出满足 `service_level_pct >= target_service_level_pct`（若设了 OTD 目标则同时满足）的最小 `wip_cap_low`；
+  - 取下一个缓冲裕度点（约 `ceil(wip_cap_low * 1.2)` 或扫描表中下一档）作为 `wip_cap_high`；
+  - 若最高扫描点仍无法达标，明确返回 `target_achievable=False` 与原因（如需求超过瓶颈能力 $D > r_b$，限 WIP 无法解决产能不足），严禁胡乱推荐数字。
+- **异步作业复用**：复用 `backend/routes.py` 中 `_SIM_EXECUTOR` + `_SIM_JOBS_LOCK` 模式新增 `_WIP_SWEEP_JOBS`，支持 `POST` 启动、`GET` 轮询进度（按“已完成扫描点数 × 复制数 / 总次数”更新 `progress_pct`）、`POST .../cancel` 取消。
+
+---
+
+## 3. 精确 Schema 与接口契约
+
+### 3.1 `backend/schemas.py` 新增模型清单
+
+```python
+FlowBoundaryKind = Literal["manufacturing", "delivery", "custom_range"]
+CurveApplicabilityLevel = Literal["high", "reference", "restricted"]
+
+class FlowBoundarySimStatsOut(BaseModel):
+    """单个测量边界内的同口径 DES 统计（V1.1 新增，V1.1.1 两轮审核修正）。"""
+    boundary: FlowBoundaryKind
+    wip_buffer_avg: float = 0.0        # 边界内缓冲排队时间平均件数
+    wip_in_process_avg: float = 0.0    # 边界内在机时间平均件数（不含外部工单）
+    wip_total_avg: float = 0.0         # wip_buffer_avg + wip_in_process_avg（成品等价件）
+    wip_window_start: float = 0.0      # 预热结束瞬间边界总 WIP
+    wip_window_end: float = 0.0        # 仿真结束瞬间边界总 WIP
+    window_days: float = 0.0           # 半开窗口 [warmup, total) 长度
+    entries_count: float = 0.0         # 统计期内进入边界件数
+    exits_count: float = 0.0           # 统计期内合格离开边界件数
+    scrap_out_count: float = 0.0       # 统计期内报废流出件数
+    throughput_per_day: float = 0.0    # 合格吞吐 = exits_count / window_days
+    scrap_out_per_day: float = 0.0     # 报废流出速率
+    outflow_per_day: float = 0.0       # 全部离界速率 = 合格 + 报废
+    # 三类流动时间（合格 / 报废 / 全部离界），无样本时为 None，分位数一律为 None
+    avg_ct_days: float | None = None
+    p50_ct_days: float | None = None
+    p95_ct_days: float | None = None
+    avg_ct_good_days: float | None = None
+    p95_ct_good_days: float | None = None
+    avg_ct_scrap_days: float | None = None
+    p95_ct_scrap_days: float | None = None
+    ct_sample_count: int = 0           # 全部离界件样本量
+    ct_sample_good_count: int = 0      # 合格件样本量
+    ct_sample_scrap_count: int = 0     # 报废件样本量
+    ct_sample_coverage: float = 0.0
+    lead_time_basis: Literal["observed", "inferred_littles_law", "no_output"] = "observed"
+```
+
+在现有模型上的**向后兼容增量字段**：
+- `ProcessSimMetricOut` 新增（均有默认值 `None`）：
+  - `avg_in_process_wip: float | None = None`（该工序平均在机件数，不含外部工单）
+  - `sim_cv_a: float | None = None`（V1.2：工件到达间隔实测 CV）
+  - `sim_cv_e: float | None = None`（V1.2：单件在机有效耗时实测 CV）
+  - `sim_cv_d: float | None = None`（V1.2：完工离去间隔实测 CV）
+- `SimulationResultOut` 新增（均有默认值）：
+  - `flow_metrics_basis: str = "legacy_buffer_only"`（V1.1 新仿真写入 `"v1.1_boundary_aligned"`，V1.2 写入 `"v1.2_with_cv"`）
+  - `lead_time_basis: str = "observed"`（无样本反推时写 `"inferred_littles_law"`，历史记录缺失时默认 `"legacy"`）
+  - `system_avg_wip_units: float | None = None`（全图缓冲 + 全图在机）
+  - `in_process_avg_wip_units: float | None = None`（全图在机平均件数）
+  - `flow_boundaries: dict[str, FlowBoundarySimStatsOut] = Field(default_factory=dict)`（键为 `"manufacturing"`、`"delivery"`、可选 `"custom_range"`）
+- `SimulationConfigIn` 新增（V1.3，默认值保持向后兼容）：
+  - `wip_cap_mode: Literal["none", "conwip"] = "none"`
+  - `wip_cap_units: int | None = Field(default=None, ge=1, le=100000)`
+
+新增工厂物理学诊断响应模型（`FlowDiagnosticsOut`）：
+- `boundary: FlowBoundaryKind`
+- `boundary_label: str`
+- `boundary_fallback_reason: str | None = None`
+- `data_source_mode: Literal["simulation", "static_estimate"]`
+- `simulation_run_id: str | None = None`
+- `simulation_graph_changed: bool = False`（若关联仿真基于旧图谱，前端醒目提示）
+- `static_basis: Literal["current", "snapshot", "fingerprint_matched", "current_unverified"]`（静态基准的输入来源；`current_unverified` 时**不使用**历史仿真运行点）
+- `input_changed_reasons: list[str]`、`data_source_note: str | None`
+- `unit_basis_note: str`（如 `"单一成品件"` / `"按 BOM 折算成品等价件"` / `"多品种混合件"` / `"该子段实际零件单位（子段内部无单位转换，未折算成品）"`）
+- `effective_available_time_sec_per_day: float = 28800.0`（本次诊断实际使用的每日有效工作时间：仿真覆盖工时 > 快照覆盖工时 > 画布可用工时；r_b / T0 / 吞吐与流动时间换算统一使用该值）
+- `core: FlowCoreMetricsOut`（含 `th_per_day`, `wip_units`, `wip_buffer_units`, `wip_in_process_units`, `ct_days`, `ct_p95_days`, `rb_per_day`, `t0_eff_days`, `t0_net_days`, `w0_units`, `wip_to_w0_ratio`, `ct_to_t0_ratio`, `th_to_rb_ratio`, `customer_demand_per_day`, `boundary_demand_per_day`, `unconstrained_capacity_per_day`, `demand_constrained_deliverable_per_day`, `bottleneck_node_id`, `bottleneck_label`, `t0_basis`, `rb_basis`）
+- `flow_balance: FlowBalanceOut`（含 `status`, `window_days`, `wip_start_units`, `entries_count`, `exits_good_count`, `scrap_out_count`, `wip_end_units`, `residual_units`, `residual_pct`, `good_throughput_per_day`, `scrap_out_per_day`, `outflow_per_day`, `avg_ct_good_days`, `avg_ct_scrap_days`, `avg_ct_all_days`, `ct_sample_good_count`, `ct_sample_scrap_count`, `ct_sample_all_count`, `explanation`）
+- `littles_law: LittlesLawCheckOut`（含 `status`, `expected_wip`, `observed_wip`, `relative_error_pct`, `wip_window_start`, `wip_window_end`, `entries_count`, `exits_count`, `scrap_out_count`, `outflow_per_day`, `ct_sample_coverage`, `evidence_quality`, `conclusion_reliable`, `explanation`）
+- `applicability: CurveApplicabilityOut`（含 `level`, `reasons`, `suggested_subrange`）
+- `benchmark_at_current_wip: BenchmarkAtWipOut | None`（当前 WIP 下 Best / PWC / Worst 对应的 TH 与 CT，以及当前点相对 PWC 的位置标签）
+- `curves: list[BenchmarkCurvePointOut]`（V1.2：`wip`, `th_best`, `th_pwc`, `th_worst`, `ct_best_days`, `ct_pwc_days`, `ct_worst_days`）
+- `process_variability: list[ProcessVariabilityOut]`（V1.2：每道工序的 `t0_sec`, `te_sec`, `machines`, `utilization_pct`, `cv0`, `cv0_source`, `cv0_sample_count`, `cv_e_breakdown`, `cv_e`, `cv_a`, `cv_a_source`, `estimated_queue_sec`, `queue_unstable`, `queue_share_pct`）
+- `utilization_sensitivity: list[UtilSensitivityPointOut]`（V1.2：主排队放大工序在 50%–97% 利用率下的预期排队时长曲线）
+- `findings: list[FlowDiagnosticFindingOut]`（自动诊断列表，按 `high > warning > info` 排序）
+
+### 3.2 REST API 清单
+
+| 阶段 | 方法与路径 | 请求体 / 查询参数 | 响应模型 |
+|---|---|---|---|
+| V1.1 | `POST /api/alternatives/{alt_id}/flow-diagnostics` | `{ boundary?: "manufacturing"\|"delivery"\|"custom_range", simulation_run_id?: str\|null, subrange_start_id?: str\|null, subrange_end_id?: str\|null, force_curves?: bool }` | `FlowDiagnosticsOut` |
+| V1.3 | `POST /api/alternatives/{alt_id}/wip-sweep/jobs` | `WipSweepRequest` | `WipSweepJobOut` (202) |
+| V1.3 | `GET /api/wip-sweep-jobs/{job_id}` | — | `WipSweepJobOut` |
+| V1.3 | `POST /api/wip-sweep-jobs/{job_id}/cancel` | — | `WipSweepJobOut` |
+| V1.3 | `POST /api/alternatives/{alt_id}/wip-sweep/apply-candidate` | `{ name: str, recommended_wip_cap: int, description?: str }` | `AlternativeOut` (201，克隆方案并写入推荐 CONWIP 配置/备注) |
+
+### 3.3 MCP Server 工具清单（`backend/mcp_server.py`）
+
+- **V1.1/V1.2 新增 `diagnose_flow_physics`**：
+  - 参数：`alternative_id`（必填）、`boundary`（默认 `"manufacturing"`）、`simulation_run_id`（可选，默认自动取最新未过期仿真）、`include_curves`（默认 `False`，避免冗余点列撑爆上下文）、`include_all_processes`（默认 `False`，仅返回排队贡献 Top 5 工序）。
+- **V1.3 新增 `run_wip_sweep_experiment`**：
+  - 参数：`alternative_id`、`target_service_level_pct`（默认 `95.0`）、`wip_points`（可选）、`sim_days`（默认 `20.0`）、`warmup_days`（默认 `3.0`）、`replications`（默认 `5`）。
+  - 返回紧凑汇总表 + 达标推荐区间 + 瓶颈迁移摘要。
+
+---
+
+## 4. 前端 UI 架构与业务文案规范
+
+### 4.1 模块集成位置
+
+1. **`NavRail.tsx` & `App.tsx`**：
+   - `ActiveTab` 扩展为 `'canvas' | 'yamazumi' | 'infoflow' | 'compare' | 'simulation' | 'flow_diagnostics' | 'resilience'`。
+   - 新增图标与菜单项：`{ id: 'flow_diagnostics', label: '流动诊断', icon: Gauge }`（来自 `lucide-react`）。
+   - `App.tsx` 中用 `React.lazy` 懒加载 `FlowDiagnosticsPanel`。
+2. **`DiagnosticsDrawer.tsx`**：
+   - 在顶部增加精简中文入口卡（若已加载诊断摘要，显示一行通俗结论如“当前在制品为理想最小值的 X 倍”，并提供「打开流动诊断」按钮切换 `activeTab`）。
+3. **`ProcessInspector.tsx`（仅 V1.2）**：
+   - 在现有「高级参数」折叠区中增加可选输入「加工时间波动系数（CV，留空自动估算）」；若节点已有现场秒表样本 `fieldCtSamplesSec`（$\ge 3$ 条），在其下方展示只读徽章「已由现场 N 次秒表样本自动计算：CV = 0.xx」。
+
+### 4.2 界面业务术语对照（前台文案必须遵守）
+
+| 技术概念 | 前台主展示中文（强制） | 允许在括号/悬浮提示中的轻注 |
+|---|---|---|
+| Throughput (`TH`) | 实际吞吐量 / 有效产出 | `TH` |
+| Work In Process (`WIP`) | 平均在制品（含排队与在机） | `WIP` |
+| Cycle Time (`CT`) | 平均流动时间 | `CT` |
+| Bottleneck Rate (`r_b`) | 瓶颈有效产能上限 | `r_b` |
+| Raw Process Time (`T_0`) | 原始流程时间（无等待纯过站） | `T_0` |
+| Critical WIP (`W_0`) | 理想临界在制品 | `W_0` |
+| Best Case / PWC / Worst Case | 理想基准 / 一般随机参考 / 最差基准 | `Best Case` / `PWC` / `Worst Case` |
+| Variability (`CV_e`, `CV_a`) | 工序加工波动 / 来料到达波动 | `CV` |
+| CONWIP | 受控在制品拉动（封顶投料） | `CONWIP` |
+
+---
+
+## 5. 分阶段可执行开发计划（Task 清单）
+
+请按 **V1.1 → V1.2 → V1.3** 严格顺序执行。每个阶段完成后必须跑完该阶段的 DoD 检查项并通过全部测试，再进入下一阶段或提交 Git commit。
+
+### 阶段 V1.1：统一计量边界 + 基础流动诊断（P0）
+
+#### `T1.1` 离散仿真引擎补齐在机 WIP 与同边界统计
+- **改动文件**：`backend/sim_engine.py`, `backend/schemas.py`, `backend/sim_cache.py`, `backend/routes.py`
+- **实现要点**：
+  1. 在 `_MachineSim` 增加 `in_process_area_wip: float = 0.0`，每次 `transition()` 时若 `self.current_item is not None and not self.is_foreign_work`，累加 `dt` 到 `in_process_area_wip`（仅计 `max(self.state_since, warmup_sec)` 之后时段）。
+  2. 在 `_Item` 新增 `mfg_entered_at: float | None = None`、`custom_entered_at: float | None = None`；在首道工序开工取料、末道工序完工、客户发货三个节点精确记录各自边界的进入/离开时间戳与计数。
+  3. 在事件循环注册 `WARMUP_END` 事件（时刻 `warmup_sec`），精确快照各边界的 `wip_window_start`；在仿真收尾（`total_sec`）精确记录各边界的 `wip_window_end`。
+  4. 为 `SimulationResultOut` 填充 `flow_metrics_basis="v1.1_boundary_aligned"`、`lead_time_basis`（`observed` vs `inferred_littles_law`）、`in_process_avg_wip_units`、`system_avg_wip_units`（全图缓冲 + 全图在机）及 `flow_boundaries` 字典（`manufacturing`、`delivery`，若配置了度量区间则加 `custom_range`）。
+  5. **保持 `avg_wip_units` 仍为缓冲排队平均 WIP**，确保原有 134 项测试零破坏。
+  6. 将 `backend/sim_cache.py` 中 `SIM_ENGINE_VERSION` 递增为 `"v1.1-flow-boundary-wip"`；在 `backend/routes.py` 的 `_load_stored_sim_result` 中对缺失 `flow_metrics_basis` 的历史数据标记 `"legacy_buffer_only"`，对缺失 `lead_time_basis` 标记 `"legacy"`。
+- **自检命令**：
+  ```powershell
+  & "C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe" -m pytest -q
+  ```
+
+#### `T1.2` 新建工厂物理学核心引擎（基础版）与 REST 接口
+- **改动文件**：新建 `backend/factory_physics.py`，修改 `backend/schemas.py`, `backend/routes.py`
+- **实现要点**：
+  1. 实现子图边界提取器（`manufacturing` / `delivery` / `custom_range` / 可选 `subrange_start_id`..`subrange_end_id`）。
+  2. 实现单工序 $t_{e,i}$、路径 $T_{0,\text{eff}}$ & $T_{0,\text{net}}$、瓶颈速率 $r_b$（区分单品种最大流与多品种固定配比 $\lambda_{\max} \cdot D$）、临界在制品 $W_0 = r_b \times T_0$。
+  3. 实现利特尔法则一致性检验（含 `skipped_static` / `skipped_inferred_ct` / `skipped_legacy_sim` / `consistent` / `transient_drift` / `inconsistent` 完整分支）。
+  4. 实现适用性门禁判定（`high` / `reference` / `restricted` + `suggested_subrange`）以及基础 6 条流动诊断规则（过量投料、失衡饥饿、下游阻塞、低 WIP 断料、非稳态发散、需求受限/品种卡点）。
+  5. 在 `backend/routes.py` 注册 `POST /api/alternatives/{alt_id}/flow-diagnostics`（自动关联最新已完成且可选校验 `graph_changed` 的仿真记录，也可显式传 `simulation_run_id`）。
+
+#### `T1.3` 数学黄金案例测试（V1.1 集合）
+- **改动文件**：新建 `tests/test_factory_physics_golden.py`
+- **必须覆盖的黄金案例**：
+  1. **案例 G1（无排队 5 机串联线）**：5 道工序，每道 `ct=360s`（6 分钟），`machines=1`，`uptime=100%`，`yield=100%`，`co=0`，`ct_cv=0`，`avail_sec=28800`（8h），中间缓冲初始库存全为 0，日需求 80 件/天。断言：
+     - $T_0 = 30\text{ min} = 0.0625\text{ 天}$，$r_b = 80\text{ 件/天}$，$W_0 = 5.0\text{ 件}$；
+     - DES `manufacturing` 边界：`wip_buffer_avg ≈ 0`，`wip_in_process_avg ≈ 5.0`（允许误差 $\pm 0.2$），`wip_total_avg ≈ 5.0`，`littles_law.status == "consistent"`，`relative_error_pct < 3.0`。
+  2. **案例 G2（并行机台 $m=2$）**：某瓶颈工序 `ct=600s`, `machines=2`。断言：单件 $t_e = 600\text{s}$（不除以 2），工序速率翻倍，$T_0$ 包含完整的 `600s`。
+  3. **案例 G3（多品种需求受限 vs 瓶颈速率 $r_b$）**：复用既有 3 品种（900/50/50，A 专用产能 480）案例。断言：`customer_demand=1000`，`demand_constrained_deliverable=580`，`unconstrained_capacity=1080`，`rb_per_day` 等于固定配比满载上限（约为 `480 / 0.9 = 533.3` 件/天，绝不等于 580 或 1080）。
+  4. **案例 G4（期初库存消耗 / 非稳态发散）**：高期初库存 + 断供或超负荷投料。断言：`littles_law.status == "transient_drift"` 且触发 `non_steady_diverging` 诊断。
+  5. **案例 G5（BOM 装配合流降级）**：2:1 装配合流图。断言：`applicability.level == "restricted"`，给出 `suggested_subrange` 且不强行输出串联曲线。
+  6. **案例 G6（历史仿真记录向后兼容）**：构造缺新字段的旧 JSON 经过 `_load_stored_sim_result`，断言反序列化成功且 `flow_metrics_basis == "legacy_buffer_only"`，`littles_law.status == "skipped_legacy_sim"`。
+
+#### `T1.4` 前端基础「流动诊断」页与 MCP 工具
+- **改动文件**：
+  - `frontend/src/types/vsm.ts`, `frontend/src/api/client.ts`
+  - 新建 `frontend/src/components/FlowDiagnosticsPanel.tsx`
+  - 修改 `frontend/src/components/shell/NavRail.tsx`, `frontend/src/App.tsx`, `frontend/src/components/shell/DiagnosticsDrawer.tsx`
+  - 修改 `backend/mcp_server.py`, `.agents/skills/vsmtool-modeling/SKILL.md`, 新增 MCP 测试于 `tests/test_mcp_server.py`
+- **实现要点**：
+  - 页面包含：顶部边界切换栏 + 口径徽章、核心 6 指标卡片（含单位切换“件/天 ↔ 件/小时”）、利特尔法则一致性自检条、当前 WIP 对标三基准摘要表、自动诊断卡片（支持点击高亮定位画布节点 & 折叠「查看技术细节」）。
+  - MCP 注册 `diagnose_flow_physics` 工具，并在 `tests/test_mcp_server.py` 增加调用回归测试。
+- **V1.1 DoD**：`pytest -q` 全绿（新增 $\ge 12$ 项测试）、`npm run build` 零报错、通过真实启动或测试客户端验证 `/api/alternatives/{alt_id}/flow-diagnostics` 响应。
+
+---
+
+### 阶段 V1.1.1：流动计量正确性修复（T1.5–T1.8，独立审核后插入）
+
+> **背景**：V1.1 完成后经独立审核，复现出 5 项计量正确性问题（子区间复用全线统计、提前舍入、装配合流单位不一致、静态估算物理矛盾、统计窗口两端重复计数）与 5 项工程问题（历史仿真与当前模型隔离不足、前端时间单位只做速率、请求失败残留旧数据、REST/MCP 重复逻辑、模块拆包）。审核结论：**暂缓 V1.2，先修计量正确性**。模块拆包推迟到 V1.2。
+
+#### `T1.5` 测量边界身份与输入版本隔离
+- **改动文件**：`backend/sim_engine.py`, `backend/sim_cache.py`, `backend/schemas.py`, `backend/factory_physics.py`, 新建 `backend/flow_diagnostics_service.py`, `backend/routes.py`, `backend/mcp_server.py`
+- **实现要点**：
+  1. 每个边界统计记录 `start_node_id` / `end_node_id` / `included_node_ids`；`_match_sim_boundary` 先比对起止节点、再比对包含节点集合（忽略引擎隐含缓冲 `__in_` / `__out_` / `__mid_` 前缀），不一致时回退静态并写明「仿真时的区间为 A → B，与当前请求的区间不一致」。
+  2. 输入版本隔离：输出 `static_basis ∈ {current, snapshot, fingerprint_matched, current_unverified}`、`input_changed_reasons`（图谱结构 / 客户需求 / 每日可用工时 / 产品与品种需求 / 班次日历）与 `data_source_note`。
+  3. 旧口径历史结果按 legacy 处理（`in_process_basis="legacy"`，守恒与利特尔均 `skipped_legacy_sim`），**不得作为新口径结果复用**。
+  4. `SIM_ENGINE_VERSION` 递增为 `v1.1.1-flow-conservation`（指纹含引擎版本，旧缓存自动失效）；`flow_metrics_basis` 改为 `v1.1.1_half_open_conservation`。
+  5. REST 与 MCP 共用 `flow_diagnostics_service.build_flow_diagnostics_for_alternative`；显式 `simulation_run_id` 不存在或不属于该方案 → REST 404 / MCP `ValueError`。
+
+#### `T1.6` 数值精度与半开统计窗口
+- 聚合段去掉全部提前舍入（1 秒节拍的流动时间不再被舍成 0），核心指标保留 6–9 位小数，格式化交给展示层。
+- 统计窗口改为半开区间 `[warmup, total)`：同一时间戳下快照事件（优先级 0）先于普通事件，结束时刻的事件不计入统计，窗口两端不再重复计数。
+
+#### `T1.7` 计量单位、流量守恒与利特尔检验
+- `_units_compatible`：边界含 `assembly_process` 或 BOM 配比 ≠ 1 → 守恒与利特尔均 `skipped_incompatible_units`（保留窗口与速率字段，不再误判非稳态）。
+- 报废纳入守恒与利特尔检验；分别保留合格品吞吐、报废流出量、全部离界速率及其对应 CT，主界面「实际吞吐量」仍采用合格品口径。
+- **守恒优先**：守恒不成立时利特尔直接 `inconsistent` 并说明残差，同时新增 `flow_balance_broken` 诊断项。
+- 流动时间样本：只要有样本即按实测检验并披露 `ct_sample_coverage`；完全没有样本（`no_output` 或离界件全为预装件）才反推并 `skipped_inferred_ct`。
+
+#### `T1.8` 静态估算、前端展示、文档与 E2E
+- 静态估算给出物理一致的在机件与流动时间（`wip_in_process = TH × T0`、`ct = T0 + 缓冲 WIP / TH`、`ct_p95 = None` + `static_estimate_note`），复杂网络给 `unavailable` + 说明；基准位置改为中性文案「静态估算或历史不完整数据，不作运行优劣判断」。
+- 前端：流动时间按量级自动显示秒 / 分钟 / 小时 / 天；P95 空值显示「暂无数据」；新增流量守恒卡片、输入已变更 / 未核验 / 静态估算说明与旧口径提示；「查看技术细节」内新增守恒明细与样本覆盖率；请求绑定「方案 + 边界 + 子段」键，切换或失败时不残留旧结果。
+- 文档：`docs/user-manual.md` 新增第 10 章「流动诊断（工厂物理学）」、本节、以及 `.agents/skills/vsmtool-modeling/SKILL.md` 同步新状态与「守恒优先」读法。
+- E2E：新增 `frontend/e2e/flow-diagnostics.spec.ts`（静态口径冒烟 + 仿真后仿真实测口径 + 切换边界不残留旧结果）。
+
+#### V1.1.1 黄金案例验收（G7–G16）
+
+| 案例 | 场景 | 关键断言 |
+|---|---|---|
+| G7 | 五工序全线仿真后改查 P2–P3 子段 | 回退静态并写明仿真时的区间；重设度量点重跑后动态 WIP ≈ 2 件、CT ≈ 12 min |
+| G8 | 单工序 1 / 5 / 10 / 30 / 60 秒节拍 | 流动时间不被舍入为 0（相对误差 < 1%），利特尔一致、守恒成立 |
+| G9 | 2+1 BOM 稳定装配 | 守恒与利特尔均 `skipped_incompatible_units`、不误判非稳态，`r_b = 240`、`t0_basis = critical_path` |
+| G10 | 无排队静态串联线 | 在机 5 件、CT = 30 min、P95 为空、`in_process_basis = static_estimate`、基准位置中性 |
+| G11 | 统计窗口 1 / 2 / 4 天 | 进入 = 离开 = 80 / 160 / 320 件，期初 = 期末 = 5 件，两端无重复计数 |
+| G12 | 输入版本隔离 | 有快照 → `snapshot` + 变更项列表；无快照且指纹一致 → `fingerprint_matched`；改图谱后 → `current_unverified` |
+| G13 | 高报废但稳定运行 | 守恒成立（残差 0）；合格吞吐 / 报废流出 / 全部离界速率及各自 CT 分别保留；主界面吞吐为合格品口径；利特尔按全部离界件一致 |
+| G14 | 交付边界欠交 + 补交 | 离界件数与客户实发量一致（每次发货只统计一次），守恒成立 |
+| G15 | 无出界件 / 只有预装件出界 | `no_output` 与 `inferred_littles_law` 均 `skipped_inferred_ct`，不给出误差 |
+| G16 | 非零库存的不同测量区间 | 边界身份正确（终点缓冲队列不入界），进入终点缓冲即出界，守恒成立 |
+
+补充回归：样本部分覆盖（如期初预装件占多数）时仍按实测样本检验并披露覆盖率；旧口径记录被改写后不得作为新口径结果复用；REST 与 MCP 结果逐字段一致。
+
+- **V1.1.1 DoD**：`pytest -q` 全绿（172 项）、`ruff check backend tests` 全绿、`npm run build` 零错误、`npm run e2e:fast` 全过；**完成后停在 V1.1.1 等待独立审核，不进入 V1.2，不自行提交 Git**。
+
+---
+
+### 阶段 V1.1.1 收尾整改（T1.9–T1.16，第二轮独立审核后插入）
+
+> **背景**：第一轮 V1.1.1 自动化验证全绿，但独立审核用额外业务反例复现出 3 个 P0（无快照仍跨版本混算、班次覆盖导致 TH 与 r_b 用不同工时、连续缓冲区漏记流出）、4 个 P1（无样本仍出虚假 P95、报废三口径 CT 未分离、低覆盖率处理有条件批准、BOM 子段单位混用）与 2 项 P2（统计窗口差异说明、前端两处文案）。审核结论：**暂不通过最终验收、暂缓提交，再做一轮范围明确的收尾整改**。范围锁定 V1.1.1，不进入 V1.2，不自行提交 Git。
+>
+> **执行约束**：先写反例测试确认能复现问题，再修实现；保留既有测试，不修改既有业务断言迁就新实现（审核批准版本号 / 口径字符串断言可更新）；不引入新的 Python 依赖；不扩展完整装配网络守恒；同步更新本计划、用户手册与技能说明。
+
+#### `T1.9` 无快照且未核验时禁止跨版本混算（G12b）
+- `flow_diagnostics_service`：`static_basis == "current_unverified"`（无输入快照且指纹失配 / 无法核验）时**不再把历史仿真传入** `compute_flow_diagnostics`，`simulation_graph_changed` 置 `False`，提示改为「无法确认它与当前画布的输入一致：本次不使用该次仿真的运行点」。
+- `compute_flow_diagnostics` 入口加同样护栏（`static_basis == "current_unverified"` 且带 simulation → 丢弃 simulation，保留 `simulation_run_id` 供单独展示）。
+- 效果：禁止跨版本 TH/r_b、WIP/W₀、基准优劣评级与依赖两套输入的诊断；可单独展示历史仿真原始指标与当前画布静态基准。
+- MCP `run_discrete_simulation` 入库时补齐输入快照与指纹（与 REST 同口径），避免 MCP 侧仿真记录一律落入「未核验」。
+
+#### `T1.10` 统一仿真覆盖工时、快照工时与前端换算（G20、G21）
+- 新增入参 / 响应字段 `effective_available_time_sec_per_day`；**唯一取值规则**（收尾复审意见 A 已统一）= 该次仿真实际采用的 `daily_working_sec` → 输入快照记录的班次覆盖工时 → 画布可用工时；r_b、T₀、吞吐与流动时间换算统一使用该值。
+- 前端 `FlowDiagnosticsPanel` 的「件/天 ↔ 件/小时」与流动时间换算改用该字段，不再自行取画布可用工时；顶部显示本次有效工时，与画布设置不一致时标注。
+
+#### `T1.11` 修复连续缓冲区跨界流出漏记（G16b）
+- 出界计量集中到「工件实际到达某个缓冲」事件（`_on_arrive_at_buffer`），`_Item` 增加三类「已记录出界」标记，`_record_mfg_exit` / `_record_delivery_exit` / `_record_custom_exit` 改为幂等，保证每个离界件只记录一次。
+- 覆盖：工序直入终点缓冲、缓冲直转下一缓冲、终点缓冲容量受限（已满不转移、已转移必计数且不重复）。
+- **已知缺口（不在本轮范围，登记为后续 P1）**：缓冲 → 缓冲转移落地后**不触发下游工序投料**（`try_feed_downstream` 只在供应商到货、`PROC_DONE` 与阻塞机台释放时调用），连续缓冲区场景下下游工序可能不会自动取料，影响仿真的实际生产流动。本轮 G16b 第三个用例改为验证「终点缓冲容量受限」，只能证明到达件数被完整记录、不重复计数、守恒成立，**不代表跨缓冲自动投料语义已完整支持**；修复前不得把连续缓冲区 / 跨缓冲自动投料模型作为完整生产能力案例对外展示。详见下文「收尾复审整改」D 项与阶段 V1.2 前置修复项。
+
+#### `T1.12` 无 CT 样本时 P50 / P95 返回 null（G15b）
+- 有实测样本：平均 / P50 / P95 均取实测；无样本有流出：平均 CT 可由利特尔反推并标 `inferred_littles_law`，P50 / P95 为 `null`；无样本无流出：全部为 `null`（`no_output`）。
+- 禁止把全部离界件 CT 填入缺少样本的合格品 CT。
+
+#### `T1.13` 补齐合格 / 报废 / 全部离界件的独立 CT 与样本量（G13b）
+- 引擎新增报废件 CT 样本列表与 `avg_ct_scrap_days` / `p95_ct_scrap_days` / `ct_sample_scrap_count`；三类各自独立，允许某一群体没有有效样本；样本完整时 `CT_all` 为按样本量加权，`TH_all = TH_good + TH_scrap`。
+- `FlowBalanceOut` 补 `avg_ct_scrap_days` 与三类样本量，前端技术细节同步展示。
+
+#### `T1.14` 低覆盖率与检验结论可信度分离（G22）
+- 新增 `evidence_quality ∈ {sufficient, limited, none}`、`conclusion_reliable: bool` 与阈值常量 `CT_COVERAGE_SUFFICIENT_THRESHOLD = 0.9`、`WIP_DRIFT_EVIDENCE_THRESHOLD = 0.15`；覆盖率不足且无 WIP 漂移直接证据时返回新状态 `insufficient_evidence`（只给参考误差，不给稳态结论）。详见 §2.3（1）。
+
+#### `T1.15` BOM 独立子段单位统一（G23）
+- 采用审核推荐方案一：自定义子段内部无装配、且内部 BOM 配比均为 1 时，统一使用**该子段实际零件单位**（需求 × 出口节点单位系数、节点产能乘回单位系数、静态 WIP 用零件口径），`unit_basis_note` 写明「该子段实际零件单位（子段内部无单位转换，未折算成品）」，并新增 `core.boundary_demand_per_day`。
+- 修复 `_compute_unit_factors` 对「工序 → 工序」直连边的传播缺陷（工序前驱系数 = 下游工序系数 × 该边 BOM），与引擎 `_compute_bom_unit_factors` 对齐。
+
+#### `T1.16` 统计窗口差异说明与前端文案调整
+- 已有仿真但测量区间不匹配时，徽标文案由「尚无仿真记录」改为「当前区间暂无匹配的仿真结果」；未核验时改为「历史仿真输入未核验，未参与本次计算」。
+- 静态估算说明中的具体计算公式移入「查看技术细节」折叠区，主界面只留业务说明。
+- 新增统计窗口口径说明：本页按半开窗口［预热结束，仿真结束）计数，仿真结果页历史字段仍按旧窗口统计，同一次仿真出现小幅差异属正常；新结果逐步统一，历史结果保留原始口径。
+
+#### 第二轮整改的版本与口径常量
+- `SIM_ENGINE_VERSION = "v1.1.1-flow-conservation-2"`（指纹含引擎版本，旧缓存自动失效）。
+- `FLOW_BASIS_CURRENT = "v1.1.2_local_units_conservation"`（引擎输出与诊断层共用同一常量；旧口径结果继续按 legacy 降级，不参与守恒与利特尔检验）。
+- 收尾复审已批准这两个版本号；**遗留建议（不阻塞）**：后续把引擎版本号与流动统计口径号的命名统一（例如同用 `v1.1.2` 语义前缀），避免两套编号出现不同步。
+
+#### 第二轮黄金案例验收（G12b / G13b / G15b / G16b / G20 / G21 / G22 / G23）
+
+| 案例 | 场景 | 关键断言 |
+|---|---|---|
+| G12b | 无快照且指纹失配后查询诊断 | 不出现跨版本 TH/r_b、WIP/W₀、基准优劣评级与依赖两套输入的诊断；按当前画布静态估算 |
+| G13b | 高报废稳定线 / 合格群体无样本 | 三类 CT 与样本量各自独立；`CT_all` 按样本量加权；合格无样本时其 CT 保持为空 |
+| G15b | 只有预装件出界 / 无出界件 | `inferred_littles_law` 时 P50 / P95 为空；`no_output` 时全部为空 |
+| G16b | 工序直入终点缓冲 / 缓冲直转 / 终点缓冲容量受限 | 流出被完整记录、每个离界件只记一次、守恒成立 |
+| G20 | 默认 8h、仿真覆盖 4h | 诊断统一使用 4h 工时换算，r_b / T₀ / TH 同口径 |
+| G21 | 仿真后改画布工时再看历史 | 仍按该次仿真的有效工时，不与当前画布混用 |
+| G22 | 覆盖率极低且无漂移 / 覆盖率极低但 WIP 明显漂移 | 前者 `insufficient_evidence` + `conclusion_reliable=false`；后者仍可报 `transient_drift` |
+| G23 | 壳体上游独立子段（每成品耗 2 个壳体） | 子段按零件单位计量，WIP / TH / CT 可比，`r_b` 与出口系数正确 |
+
+- **本轮 DoD**：`pytest -q` 全绿（187 项 = 既有 172 + 新增 15 项反例）、`ruff check backend tests` 全绿、`npm run build` 零错误、`npm run e2e:fast` 全过；**完成后停下等待独立复审，不进入 V1.2，不自行提交 Git**。
+
+#### 收尾复审整改（A / B / C / D，提交前处理）
+
+> **背景**：第二轮整改经独立复审，结论为「**建议通过 V1.1.1 收尾验收、可以提交**」；四项决定均已批准（golden 状态集合补 `insufficient_evidence`、引擎版本号更新、MCP 入库补快照与指纹、缓冲→缓冲不触发下游投料不阻塞本轮但登记后续 P1）。复审另提出三项不阻塞、但应在提交前处理或记录的小问题，与第 4 项一起构成 A / B / C / D。
+>
+> **范围约束**：仍锁定 V1.1.1，不进入 V1.2 实现；不新增 Python 依赖；改动保持最小范围。
+
+- **A 有效工时优先级实现与注释不一致** → 统一为唯一规则：**该次仿真实际采用的有效工时优先**（`sim_result.daily_working_sec` → 输入快照记录的班次覆盖工时 → 画布可用工时），并同步 `flow_diagnostics_service` 模块 docstring、T1.10 条目与本条说明。快照与结果字段不一致时（例如事后修改了班次日历）以结果字段为准，保证「诊断所用工时 = 该次仿真实际工时」。
+- **B legacy 仿真仍可能参与部分动态诊断** → 旧口径结果限定为**只读历史展示**：
+  - 不参与当前基准比较：`benchmark_at_current_wip` 返回 `null`（前端基准卡改为「只作历史展示，不参与当前基准比较」提示）；
+  - 不参与瓶颈、过量投料、阻塞与饥饿等动态诊断：`sim_proc_by_id` 置空并新增 `dynamic_allowed` 门禁，停用 `over_release_high_wip` / `unbalanced_wip_starvation` / `downstream_blocking` / `under_wip_starvation` / `demand_constrained_excess_wip`；仅保留基于当前画布静态指标的项目（`non_steady_diverging` 的静态负荷分支、`product_mix_bottleneck`、`product_routing_broken`）；
+  - 前端诊断卡同步提示「旧口径历史结果不参与动态诊断」。
+- **C 显式指定的仿真运行 ID 应检查状态** → `_resolve_run` 显式分支要求 `status == completed` 且结果非空；`running` / `failed` / 结果为空时抛 `LookupError` 并给出明确原因（REST 404 detail、MCP `ValueError`），不再继续解析结果 JSON。默认口径同步改为「最新一条已完成**且有结果**的记录」，避免解析空结果。
+- **D 登记「缓冲 → 缓冲转移后不触发下游工序自动投料」为后续 P1** → 见 T1.11「已知缺口」与阶段 V1.2 前置修复项；**修复前不得宣称连续缓冲区 / 跨缓冲自动投料场景已完整支持**，也不得把该类模型作为完整生产能力案例对外展示。
+
+##### 收尾复审回归用例（`tests/test_factory_physics_v111_audit.py` 新增 5 项）
+
+| 用例 | 场景 | 关键断言 |
+|---|---|---|
+| `test_review_a_simulation_hours_win_over_snapshot_hours` | 仿真后把同一班次日历由 4h 改成 6h | `effective_available_time_sec_per_day` 仍为该次仿真实际采用的 14400s |
+| `test_review_b_legacy_sim_is_read_only` | 同一份仿真结果分别按新口径 / 旧口径计算 | 新口径有动态诊断与基准；旧口径 `benchmark_at_current_wip is None` 且无动态诊断码，主指标仍可只读展示 |
+| `test_review_b_legacy_record_via_rest` | REST 路径把记录口径改为旧口径 | 基准为 `null`、无动态诊断码 |
+| `test_review_c_explicit_run_id_requires_completed` | 显式传 `running` / `failed` / 结果为空的记录 | 404 且 detail 说明原因；默认口径在唯一记录结果为空时按静态估算 |
+| `test_review_c_mcp_reports_reason_for_unfinished_run` | MCP 显式传未完成记录 | 抛 `ValueError` 且原因包含当前状态 |
+
+- **本轮 DoD（复审整改后）**：`pytest -q` 全绿（192 项 = 既有 172 + 第二轮 15 项反例 + 复审整改 5 项）、`ruff check backend tests` 全绿、`npm run build` 零错误、`npm run typecheck:e2e` 通过、`npm run e2e:fast` 全过；**完成后停下等待用户确认是否提交，不自行提交 Git，不进入 V1.2 实现**。
+
+---
+
+### 阶段 V1.2：三类基准曲线 + 波动性拆解 + 多机台 VUT 排队分析（P1）
+
+#### `T2.0` 前置修复项（P1）：缓冲 → 缓冲转移后触发下游工序自动投料
+- **来源**：V1.1.1 收尾复审第 4 项决定 —— 不阻塞 V1.1.1 验收，但**必须记录为后续 P1，并在进入 V1.2 前修复**。
+- **现状缺口**：`try_feed_downstream` 只在供应商到货、`PROC_DONE`（`chosen_ob`）与 `try_release_blocked` 释放阻塞机台时调用；`_push_buf_and_forward` 与 `_try_forward_to_buf` 落地后不调用。连续缓冲区（缓冲 → 缓冲）转移后，下游工序可能不会自动取料，影响仿真的实际生产流动。
+- **修复要求**：
+  - 缓冲 → 缓冲转移落地后触发下游工序投料（保持「每个离界件只记一次」与流量守恒不变）；
+  - 补充**真实下游工序继续加工**的回归案例（不只是「到达终点缓冲被记录」）；
+  - 修复前不得宣称连续缓冲区 / 跨缓冲自动投料场景已完整支持，也不得把该类模型作为完整生产能力案例对外展示。
+- **对 V1.2 的约束**：三条基准曲线与波动性分析可以开始设计，但在连续缓冲区投料语义明确前，不得把该类模型作为完整生产能力案例对外展示。
+
+#### `T2.1` 基准曲线引擎与子区间分析
+- **改动文件**：`backend/factory_physics.py`, `backend/schemas.py`
+- **实现要点**：
+  - 实现 `build_benchmark_curves(rb, t0, current_wip)` 与 `evaluate_at_wip(rb, t0, w)`。
+  - 当 `applicability.level == "restricted"` 时，默认 `curves=[]`；前端点击 `suggested_subrange` 后传入 `subrange_start_id` / `subrange_end_id` 重新请求，对该纯串联子区间生成三曲线。
+
+#### `T2.2` 变异系数计算、DES 在线 CV 统计与多机台 VUT 排队引擎
+- **改动文件**：`backend/sim_engine.py`, `backend/sim_cache.py`, `backend/factory_physics.py`, `backend/kpi_engine.py`, `backend/schemas.py`
+- **实现要点**：
+  1. 在 `_ProcessSim` 新增在线 Welford 统计器（`WelfordStats`：`_n`, `_mean`, `_m2`），统计：
+     - 工件到达本工序入缓冲（或直接开工）的时间间隔 → `sim_cv_a`；
+     - 本工序单件在机有效耗时（开工到完工，含故障中断与换型分摊）→ `sim_cv_e`；
+     - 本工序完工离去时间间隔 → `sim_cv_d`；
+     - 仅在 `now >= warmup_sec` 后采样，且 `n >= 5` 才输出有效 CV（否则 `None`）。
+  2. `SIM_ENGINE_VERSION` 递增为 `"v1.2-flow-variability-cv"`。
+  3. 在 `backend/factory_physics.py` 实现：
+     - 自动读取 `node.data.get("fieldCtSamplesSec")` 计算 $CV_0$；支持读取可选 `node.data.get("processCtCv")`；
+     - 解析合成 $CV_e$ 及三项分解（纯加工 / 故障 / 换型）；
+     - 多服务台 Sakasegawa / Kingman 排队时长 $CT_q$ 与利用率敏感度曲线；
+     - 补全剩余诊断规则（`variability_queue_amplification`、`lead_time_tail_risk`）。
+  4. 在 `backend/kpi_engine.py` 的 `_detect_static_formula_deviations` 中，对高负荷工序追加定量排队倍数参考（保留原告警 code 兼容既有测试）。
+
+#### `T2.3` V1.2 数学黄金案例测试
+- **改动文件**：`tests/test_factory_physics_golden.py`
+- **编号说明**：V1.1.1 已占用 G7–G16，本节案例编号顺延为 **G17–G19**，避免与 `tests/test_factory_physics_v111_golden.py` 冲突。
+- **必须覆盖的黄金案例**：
+  1. **案例 G17（经典三曲线数值精确核验）**：$r_b=10\text{ 件/h}$，$T_0=0.5\text{ h}$，$W_0=5$，$\text{WIP}=20$。断言：
+     - Best Case：$TH=10.00$，$CT=2.00$；
+     - PWC：$TH=8.33 \pm 0.01$，$CT=2.40 \pm 0.01$；
+     - Worst Case：$TH=2.00$，$CT=10.00$。
+  2. **案例 G18（单机与多机 VUT 精确核验）**：
+     - $m=1, t_e=10\text{ min}, CV_a=CV_e=0.5$：$u=0.6 \Rightarrow 3.75$、$u=0.8 \Rightarrow 10.0$、$u=0.9 \Rightarrow 22.5$、$u=0.95 \Rightarrow 47.5$（误差 $< 0.01$）。
+     - 同条件下 $m=2$：排队时间显著小于单机且单调随 $u$ 增长。
+  3. **案例 G19（现场秒表样本自动算 $CV_0$）**：通过 `field_capture.py` 导入含 `ctSamplesSec=[10, 12, 8, 14, 6]` 的工序节点，断言 `cv0_source == "stopwatch_samples"` 且 $CV_0$ 等于样本标准差除以均值（$\approx 0.316$）。
+
+#### `T2.4` 前端三曲线与波动可视化 + 工序高级参数
+- **改动文件**：
+  - 新建 `frontend/src/components/FlowBenchmarkChart.tsx`（ECharts：支持切换 TH–WIP / CT–WIP，叠画 Best / PWC / Worst、当前静态点、当前仿真点、客户需求水平线、$W_0$ 竖向标记线）
+  - 新建 `frontend/src/components/VariabilityQueueChart.tsx`（ECharts：工序排队耗时与波动构成拆解图 + 主放大工序「利用率–排队时长」非线性曲线）
+  - 更新 `frontend/src/components/FlowDiagnosticsPanel.tsx` 与 `frontend/src/components/inspector/ProcessInspector.tsx`（高级折叠区增加可选 `processCtCv` 与秒表自动 CV 徽章）
+  - 更新 `backend/mcp_server.py`（`diagnose_flow_physics` 增加 `include_curves` 与 `process_variability` 输出）
+- **V1.2 DoD**：`pytest -q` 全绿、`npm run build` 零报错、使用内置示例项目核验三曲线、子区间降级提示与波动图表正常渲染。
+
+---
+
+### 阶段 V1.3：CONWIP 受控投料与 WIP 扫描实验（P2）
+
+#### `T3.1` DES 引擎真 CONWIP 门控
+- **改动文件**：`backend/sim_engine.py`, `backend/schemas.py`, `backend/sim_cache.py`
+- **实现要点**：
+  - 实现 `wip_cap_mode == "conwip"` 下的通行卡计数、入口放行拦截、出口完工/报废释放并唤醒入口、以及 $t=0$ 初始边界在制品超限裁剪逻辑。
+  - `SIM_ENGINE_VERSION` 递增为 `"v1.3-conwip-control"`（仅在开启 CONWIP 时改变调度，默认 `"none"` 下与 V1.2 逐位一致）。
+  - 单测严格断言：任意采样点 `conwip_active <= wip_cap_units`；`wip_cap_units = 10000` 时收敛至无上限仿真结果；`wip_cap_units = W_0` 与 `2 * W_0` 呈单调递增 TH、单调递增 CT 规律。
+
+#### `T3.2` 异步 WIP 扫描实验引擎与 API
+- **改动文件**：`backend/factory_physics.py`, `backend/schemas.py`, `backend/routes.py`
+- **实现要点**：
+  - 实现 `run_wip_sweep_experiment(...)`：对每个 `wip_cap` 点运行多复制 DES，计算均值与 95% 置信区间（内置 $t$ 分布临界值表，零新增依赖），追踪每档的瓶颈节点变化（识别瓶颈转移），给出满足目标交付率的推荐 `[wip_cap_low, wip_cap_high]` 区间。
+  - 在 `backend/routes.py` 新增 `_WIP_SWEEP_JOBS` 异步接口（启动、轮询、取消）以及 `POST /api/alternatives/{alt_id}/wip-sweep/apply-candidate`（一键克隆未来状态方案，将推荐 WIP 上限与改善说明写入方案描述与对应看板/缓冲建议属性）。
+
+#### `T3.3` 前端「WIP 控投实验」同图对比与一键建方案
+- **改动文件**：
+  - 新建 `frontend/src/components/WipSweepPanel.tsx`（含目标交付率输入、WIP 扫描点数配置、异步进度条与取消按钮、结果明细表、ECharts「理论三曲线 + 仿真扫描实测曲线（含 95% 置信带）+ 现状点 + 推荐达标阴影区」同图可视化、以及「基于建议上限创建未来状态方案」按钮）
+  - 更新 `frontend/src/components/FlowDiagnosticsPanel.tsx`, `frontend/src/api/client.ts`, `frontend/src/types/vsm.ts`
+
+#### `T3.4` MCP 扩展、端到端测试与用户手册更新
+- **改动文件**：
+  - `backend/mcp_server.py`（新增 `run_wip_sweep_experiment` 工具，工具总数升至 16）
+  - `.agents/skills/vsmtool-modeling/SKILL.md`
+  - `docs/user-manual.md`（补充「流动诊断（工厂物理学）」「WIP 控投实验」与新增 MCP 工具章节）
+  - `tests/test_factory_physics_golden.py`（补齐 CONWIP 不变量、WIP 扫描推荐区间、无解产能不足拦截、应用候选方案克隆全链路测试）
+  - `tests/test_mcp_server.py`
+- **V1.3 DoD**：
+  - 后端 `pytest -q` 全部通过（无跳过/无失败）；
+  - 前端 `npm run build` 零错误零警告阻断；
+  - 确认 `data/` 未被改动、历史项目导入导出正常、文档与技能说明同步完成。
+
+---
+
+## 6. 每次提交前的统一自检清单（开发 Agent DoD）
+
+在每个阶段（V1.1 / V1.1.1 / V1.2 / V1.3）结束准备 `git commit` 前，开发 Agent 必须逐项核对：
+
+- [ ] 既有测试全部通过（V1.1 完成时 152 项、V1.1.1 完成后 172 项），除用户明确批准的版本号与口径字符串断言外，无修改旧测试断言以迁就新逻辑的情况；
+- [ ] 本阶段对应的数学黄金案例全部通过且误差在约定容差内；
+- [ ] `SimulationResultOut` 新增字段均兼容历史 SQLite 记录与旧导出 JSON（`load_stored_sim_result` 已测试）；
+- [ ] 旧统计口径的历史结果未被当作新口径结果复用（legacy 分支有测试覆盖）；
+- [ ] 报废口径分别保留合格品吞吐、报废流出量、全部离界速率及其对应 CT，主界面吞吐仍为合格品口径；
+- [ ] `SIM_ENGINE_VERSION` 已在仿真语义变更时递增；
+- [ ] 前端主视图文案全部为中文业务语言，无裸露字段名/代码式/内部状态码，技术公式位于折叠区；
+- [ ] `frontend` 目录 `npm run build` 通过；
+- [ ] 完整回归已执行：`pytest -q`、`ruff check backend tests`、`npm run build`、`npm run e2e:fast`；
+- [ ] 未引入新的第三方 Python 包（`pyproject.toml` 依赖零新增）；
+- [ ] MCP 工具与 `SKILL.md` 同步更新并通过单测。

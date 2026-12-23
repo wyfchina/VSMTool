@@ -3,6 +3,8 @@ import type {
   CompareResponse,
   FieldEvidenceDTO,
   FieldImportResponseDTO,
+  FlowDiagnosticsDTO,
+  FlowDiagnosticsRequest,
   InputSnapshotDetail,
   ProductDTO,
   ProjectDTO,
@@ -332,4 +334,11 @@ export const api = {
 
   exportVerificationXlsxUrl: (altId: string) =>
     `${BASE}/alternatives/${altId}/verification-checklist/xlsx`,
+
+  // 工厂物理学 V1.1：流动诊断（静态 T0/rb/W0 + 同边界仿真 WIP/CT + 适用性门禁）
+  fetchFlowDiagnostics: (altId: string, payload: FlowDiagnosticsRequest = {}) =>
+    request<FlowDiagnosticsDTO>(`/alternatives/${altId}/flow-diagnostics`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

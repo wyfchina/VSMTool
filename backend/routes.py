@@ -32,6 +32,10 @@ from backend.field_capture import (
     export_verification_xlsx,
     parse_field_capture_bytes,
 )
+from backend.flow_diagnostics_service import (
+    build_flow_diagnostics_for_alternative,
+    load_stored_sim_result,
+)
 from backend.input_snapshot import (
     build_input_payload,
     canonical_json,
@@ -71,6 +75,8 @@ from backend.schemas import (
     DisruptionSpec,
     FieldEvidenceOut,
     FieldImportResponse,
+    FlowDiagnosticsOut,
+    FlowDiagnosticsRequest,
     InputSnapshotBrief,
     InputSnapshotOut,
     KpiCalculateRequest,
@@ -244,25 +250,8 @@ def _to_project_out(proj: Project) -> ProjectOut:
     )
 
 
-def _load_stored_sim_result(raw: Any) -> SimulationResultOut:
-    """读取历史/导入的仿真结果。
-
-    P1-4 口径修复之前生成的结果没有 ``on_time_delivery_basis`` 字段，模型校验会默认填成
-    ``fill_rate``；这里显式标记为 ``legacy``，避免前端把旧口径结果标注成新口径。
-    P0-5 之前的结果没有 ``static_capacity_basis`` 字段（校验默认填 ``network_max_flow``），
-    同样标记为 ``legacy``，避免与「可交付量」口径的结果并列比较。
-    P2 之前的结果没有 ``backorder_mode`` 字段（校验默认填 ``legacy``），这里显式再标记一次，
-    与上面两项保持同一写法。
-    """
-    res = SimulationResultOut.model_validate(raw)
-    if isinstance(raw, dict):
-        if "on_time_delivery_basis" not in raw:
-            res = res.model_copy(update={"on_time_delivery_basis": "legacy"})
-        if "static_capacity_basis" not in raw:
-            res = res.model_copy(update={"static_capacity_basis": "legacy"})
-        if "backorder_mode" not in raw:
-            res = res.model_copy(update={"backorder_mode": "legacy"})
-    return res
+# 仿真结果读取与流动诊断已抽到共享服务（REST 与 MCP 共用），这里保留同名别名兼容既有引用
+_load_stored_sim_result = load_stored_sim_result
 
 
 def _load_stored_resilience_result(raw: Any) -> ResilienceResultOut:
@@ -1619,6 +1608,40 @@ def calculate_kpis_preview(payload: KpiCalculateRequest) -> VsmKpiOut:
         shift_calendars=payload.shift_calendars,
         products=payload.products,
     )
+
+
+@router.post("/alternatives/{alt_id}/flow-diagnostics", response_model=FlowDiagnosticsOut)
+def diagnose_alternative_flow(
+    alt_id: str,
+    payload: FlowDiagnosticsRequest | None = Body(default=None),
+    db: Session = Depends(get_db),
+) -> FlowDiagnosticsOut:
+    """工厂物理学流动诊断（V1.1.1）：统一计量边界下的吞吐 / 在制品 / 流动时间与静态理论基准。
+
+    默认自动关联最新一条已完成且有结果的仿真记录；显式传 ``simulation_run_id`` 时只读该记录，
+    且要求该记录已完成、结果非空，否则返回 404 并说明原因。
+    没有任何仿真记录时按静态口径估算（``data_source_mode = static_estimate``）。
+    输入版本判定（快照 / 指纹匹配 / 未核验）与计算流程见 ``flow_diagnostics_service``。
+    """
+    alt = _get_alt_or_404(db, alt_id)
+    proj = _get_project_or_404(db, alt.project_id)
+    req = payload or FlowDiagnosticsRequest()
+
+    try:
+        return build_flow_diagnostics_for_alternative(
+            db,
+            alt,
+            shift_calendars=_project_cal_map(proj),
+            boundary=req.boundary,
+            simulation_run_id=req.simulation_run_id,
+            subrange_start_id=req.subrange_start_id,
+            subrange_end_id=req.subrange_end_id,
+            force_curves=req.force_curves,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/projects/{project_id}/compare", response_model=CompareResponse)
