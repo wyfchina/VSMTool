@@ -399,6 +399,45 @@ def test_mcp_server_end_to_end(tmp_path: Path) -> None:
         assert isinstance(sweep["notes"], list) and sweep["notes"]
         assert "avg_wip_observed" in sweep["metric_definitions"]
 
+        # 补交口径目标：宽限期队列口径 + 欠交完成率门槛，与即时满足率联合判定
+        is_err, sweep_bo = client.call_tool(
+            "run_wip_sweep_experiment",
+            {
+                "alternative_id": tobe_id,
+                "sim_config": {"sim_days": 6, "warmup_days": 1, "replications": 2, "base_seed": 42},
+                "wip_points": [2, 8],
+                "target_service_level_pct": 90.0,
+                "target_final_delivery_rate_pct": 90.0,
+                "backorder_grace_days": 1.0,
+            },
+        )
+        assert not is_err, sweep_bo
+        assert sweep_bo["recommendation"]["target_final_delivery_rate_pct"] == 90.0
+        assert sweep_bo["recommendation"]["backorder_grace_days"] == 1.0
+        assert sweep_bo["recommendation"]["min_backorder_clear_rate_pct"] == 80.0
+        assert "final_delivery_rate_cohort_pct" in sweep_bo["metric_definitions"]
+        assert "backorder_incomplete" in sweep_bo["metric_definitions"]
+        for point in sweep_bo["points"]:
+            assert point["final_delivery_rate_cohort_pct"] is not None
+            assert point["backorder_clear_rate_pct"] is not None
+
+        # 关闭欠交模型时启用补交口径目标：直接报错（与 REST / 引擎同一条校验）
+        is_err, no_backorder = client.call_tool(
+            "run_wip_sweep_experiment",
+            {
+                "alternative_id": tobe_id,
+                "sim_config": {
+                    "sim_days": 6,
+                    "warmup_days": 1,
+                    "replications": 1,
+                    "enable_backorder": False,
+                },
+                "wip_points": [2],
+                "target_final_delivery_rate_pct": 90.0,
+            },
+        )
+        assert is_err and "enable_backorder" in no_backorder
+
         # 扫描点由与 REST 同一套 Schema 拦截（非整数直接报参数校验失败）
         is_err, bad_points = client.call_tool(
             "run_wip_sweep_experiment",

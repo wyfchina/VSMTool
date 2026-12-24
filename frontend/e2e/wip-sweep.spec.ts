@@ -13,6 +13,9 @@ interface SweepPoint {
   wip_cap: number;
   avg_wip_observed: number;
   stalled: boolean;
+  final_delivery_rate_cohort_pct?: number | null;
+  backorder_clear_rate_pct?: number | null;
+  backorder_incomplete?: boolean;
 }
 
 interface SweepResult {
@@ -22,6 +25,9 @@ interface SweepResult {
     target_achievable: boolean;
     wip_cap_low: number | null;
     wip_cap_high: number | null;
+    target_final_delivery_rate_pct?: number | null;
+    backorder_grace_days?: number | null;
+    min_backorder_clear_rate_pct?: number | null;
   };
 }
 
@@ -284,4 +290,52 @@ test('非制造边界时提示按制造边界扫描且不叠加现状点', async
   await page.getByRole('button', { name: '交付边界' }).click();
   await expect(card.getByText(/当前诊断边界不是制造边界/)).toBeVisible();
   await expect(card.getByText(/也不叠加当前边界的现状点/)).toBeVisible();
+});
+
+test('补交口径目标：展开口径参数 → 结果表新增两列与欠交未清徽标', async ({ page }) => {
+  const { card } = await openSweepPanel(page);
+  await fillLightConfig(card);
+
+  // 默认不启用：口径参数隐藏
+  await expect(card.getByLabel('补交宽限期（天）')).toHaveCount(0);
+  await expect(card.getByLabel('最低欠交完成率（%）')).toHaveCount(0);
+
+  // 填写目标后展开口径参数与口径说明
+  await card.getByLabel('目标补交口径达成率（%，可空）').fill('90');
+  await expect(card.getByLabel('补交宽限期（天）')).toBeVisible();
+  await expect(card.getByLabel('最低欠交完成率（%）')).toBeVisible();
+  await expect(card.locator('p.muted-note', { hasText: '宽限期队列' })).toBeVisible();
+
+  // 宽限期不小于统计窗口（6 − 1 = 5 天）时前端拦截
+  await card.getByLabel('补交宽限期（天）').fill('5');
+  await expect(card.getByText(/补交宽限期必须小于统计窗口/)).toBeVisible();
+  await expect(card.getByRole('button', { name: '开始 WIP 扫描' })).toBeDisabled();
+  await card.getByLabel('补交宽限期（天）').fill('1');
+
+  // 门槛放到 100%：只要有欠交未全部补完就会被打上「欠交未清」
+  await card.getByLabel('最低欠交完成率（%）').fill('100');
+
+  const jobId = await startSweep(page, card);
+  await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+  const result = resultOf(await waitJobDone(page, jobId));
+
+  expect(result.recommendation.target_final_delivery_rate_pct).toBe(90);
+  expect(result.recommendation.backorder_grace_days).toBe(1);
+  expect(result.recommendation.min_backorder_clear_rate_pct).toBe(100);
+  for (const p of result.points) {
+    expect(typeof p.final_delivery_rate_cohort_pct).toBe('number');
+    expect(typeof p.backorder_clear_rate_pct).toBe('number');
+  }
+
+  await expect(card.getByRole('columnheader', { name: '补交口径达成率' })).toBeVisible();
+  await expect(card.getByRole('columnheader', { name: '欠交完成率' })).toBeVisible();
+  await expect(card.getByText(/补交口径达成率 ≥ 90\.0%/)).toBeVisible();
+
+  // 徽标数量与后端标记一致；低上限点欠交未清时不进推荐区间
+  const incomplete = result.points.filter((p) => p.backorder_incomplete).length;
+  expect(incomplete).toBeGreaterThan(0);
+  await expect(card.getByText('欠交未清', { exact: true })).toHaveCount(incomplete);
+  const low = result.recommendation.wip_cap_low;
+  const incompleteCaps = result.points.filter((p) => p.backorder_incomplete).map((p) => p.wip_cap);
+  if (low !== null) expect(incompleteCaps).not.toContain(low);
 });

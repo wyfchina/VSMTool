@@ -1201,6 +1201,12 @@ export interface WipSweepRequest {
   target_service_level_pct: number;
   /** 可选按期交付率目标；给出时与交付达成率同时满足才算达标 */
   target_otd_pct?: number | null;
+  /** 可选补交口径目标（宽限期队列口径的最终交付率）；给出时与交付达成率、OTD 目标同时满足才算达标 */
+  target_final_delivery_rate_pct?: number | null;
+  /** 补交宽限期（天）：只统计发生时刻 ≤ 统计期末 − 宽限期的需求事件；仅在给出补交口径目标时生效 */
+  backorder_grace_days?: number;
+  /** 最低欠交完成率（%）：期内补交完成 ÷ 期内欠交发生；仅在给出补交口径目标时生效 */
+  min_backorder_clear_rate_pct?: number;
   /** 扫描点（1 ~ 1_000_000 的整数，最多 30 个）；留空则按 W₀ 倍数自动生成 */
   wip_points?: number[] | null;
   sim_config?: WipSweepSimConfig;
@@ -1220,6 +1226,16 @@ export interface WipSweepPointDTO {
   service_level_pct: number;
   on_time_delivery_pct: number;
   final_delivery_rate_pct: number | null;
+  /** 补交口径达成率（宽限期队列）：只统计发生时刻 ≤ 统计期末 − 宽限期的需求，队列内期末未清欠交计入未达成 */
+  final_delivery_rate_cohort_pct?: number | null;
+  /** 期内欠交发生 / 补交完成 / 期末未清（各复制均值） */
+  backorder_created_units?: number | null;
+  backorder_fulfilled_units?: number | null;
+  backorder_end_units?: number | null;
+  /** 欠交完成率 = 补交完成 ÷ 欠交发生（无欠交记 100%） */
+  backorder_clear_rate_pct?: number | null;
+  /** 欠交未清：启用补交口径目标且欠交完成率低于门槛；不进推荐区间 */
+  backorder_incomplete?: boolean;
   bottleneck_label: string | null;
   bottleneck_util_pct: number;
   conwip_active_max_units: number | null;
@@ -1234,6 +1250,10 @@ export interface WipSweepRecommendationDTO {
   reason: string | null;
   target_service_level_pct: number;
   target_otd_pct: number | null;
+  /** 补交口径目标及其口径参数（未启用时为 null） */
+  target_final_delivery_rate_pct?: number | null;
+  backorder_grace_days?: number | null;
+  min_backorder_clear_rate_pct?: number | null;
 }
 
 export interface WipSweepResultDTO {

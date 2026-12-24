@@ -431,6 +431,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | 按期满足率 | `service_level_pct` | 需求事件发生时有现货可发的比例；补交不计入 |
 | 最终交付率 | `final_delivery_rate_pct` | （按期 + 补交）÷ 全部需求事件；与静态可交付量对拍的口径 |
+| 补交口径达成率（宽限期队列） | `final_delivery_rate_cohort_pct` | 只统计发生时刻 ≤ 统计期末 − 补交宽限期（`backorder_grace_days`）的需求事件；队列内到期末仍未补交的欠交计入未达成；宽限期为 0 时与 `final_delivery_rate_pct` 相同 |
+| 欠交发生 | `backorder_created_units` | 统计期内进入欠交队列的件数（各复制均值）；恒等于累计补交 + 期末欠交 |
 | 期末欠交 | `backorder_end_units` | 统计期末仍未交付的欠交件数 |
 | 峰值欠交 | `backorder_peak_units` | 各次复制内每日末欠交峰值的均值 |
 | 平均欠交 | `backorder_avg_units` | 每日末欠交按时间积分的均值 |
@@ -439,6 +441,8 @@ flowchart TD
 | 欠交口径 | `backorder_mode` | `backorder`（欠交补交）/ `lost_sales`（缺货丢单）/ `legacy`（欠交模型上线之前的历史结果，无欠交与最终交付率指标） |
 
 仿真面板的「欠交与补交」卡片展示上述指标，并附「每日末欠交与当日缺货」曲线（均值聚合自各次复制）；旧结果标注「旧口径（无欠交模型）」，建议重新运行后再与其他结果比较。欠交模型上线后仿真缓存版本同步递增，旧缓存全部失效，首次仿真需重算一次。
+
+**为什么需要宽限期队列口径**：现有最终交付率里的期末欠交完全由统计窗口末端截断决定——离期末越近的缺货越没有补交机会，即使产能充足也会被算成未达成。宽限期队列口径只把「发生时刻 ≤ 统计期末 − 宽限期」的需求纳入考核，给它们留出与宽限期等长的补交窗口，数值不再受窗口末端影响：窗口末端停机造成的欠交不计入，宽限期结束仍未补完的旧欠交照常计入未达成。补交口径达成率、欠交发生与宽限期这三项由 WIP 控投实验（见 10.9）与 MCP 工具返回；仿真面板的「欠交与补交」卡片暂不展示。
 
 ### 7.4 历史记录与输入快照（结果可追溯性）
 
@@ -654,7 +658,8 @@ flowchart TD
 
 「三基准曲线」卡下方新增「WIP 控投实验（CONWIP 扫描）」卡：对一组 WIP 上限逐点运行多复制离散事件仿真，回答「把制造边界内的在制品压到多少，既能达标又不至于断料」。通行卡口径与已知限制见 7.5、7.5.1。
 
-- **表单**：目标交付达成率（默认 95%）、目标按期交付率（可空；给出时须与交付达成率同时满足）、WIP 上限扫描点（留空按 W₀ 的 0.5 ~ 4 倍自动生成；也可手填，逗号 / 空格 / 中文标点分隔，1 ~ 1000000 的整数，最多 30 个）、仿真天数、预热天数、蒙特卡洛次数；「高级」里还有 CT 波动系数、MTTR、随机种子与故障 / 返工 / 欠交补交开关。校验不通过时按钮禁用并逐条给出原因。
+- **表单**：目标交付达成率（默认 95%）、目标按期交付率（可空；给出时须与交付达成率同时满足）、目标补交口径达成率（可空；见下）、WIP 上限扫描点（留空按 W₀ 的 0.5 ~ 4 倍自动生成；也可手填，逗号 / 空格 / 中文标点分隔，1 ~ 1000000 的整数，最多 30 个）、仿真天数、预热天数、蒙特卡洛次数；「高级」里还有 CT 波动系数、MTTR、随机种子与故障 / 返工 / 欠交补交开关。校验不通过时按钮禁用并逐条给出原因。
+- **补交口径目标（可选）**：填入「目标补交口径达成率」后展开两个口径参数——**补交宽限期**（天，默认 3，须小于统计窗口 = 仿真天数 − 预热天数）与**最低欠交完成率**（%，默认 80）。判定口径：只统计发生时刻 ≤ 统计期末 − 宽限期的需求事件，队列内到期末仍未补交的欠交计入未达成（宽限期队列口径，见 7.3）；欠交完成率 = 期内补交完成 ÷ 期内欠交发生（无欠交记 100%），低于门槛的扫描点打上「欠交未清」，不进推荐区间，也不作为推荐上界的下一档。该目标与交付达成率、按期交付率**同时满足**才算达标；须开启「欠交补交」，否则前端直接拦截；全部扫描点都欠交未清时只说明原因、不给推荐数字。留空时行为与原来完全一致。
 - **画布有未保存改动时不能开始**：扫描基于**已保存**的图谱与参数，页面会提示先保存。
 - **非制造边界时**（顶部切到交付边界 / 自定义区间）：扫描仍固定按**制造边界**计量，不叠加当前边界的三基准曲线，也**不叠加当前边界的现状点**（避免跨边界误读）。
 - **运行中**可看进度并随时取消；取消后提示「扫描已取消，可调整配置后重新开始」。
@@ -662,7 +667,7 @@ flowchart TD
   - 顶部给出 W₀、r_b、扫描点数与目标；
   - 达标时给出**推荐 WIP 上限区间**：下限为满足目标的最小上限，上限是裕度值（扫描表下一档与 20% 裕度取较紧者），**不一定是已实际仿真的扫描点**；当前扫描范围内无法达标时只说明原因，不给推荐数字；
   - **同图对照**：扫描实测曲线（含 95% 置信带）与理论三基准曲线、当前实际点画在同一张图上，可切换「吞吐 – 在制品 / 流动时间 – 在制品」与「扫描范围 / 全量程」。横轴为在制品：理论曲线按在制品；扫描点按该上限下的**实测平均在制品**绘制；绿色阴影区按 WIP 上限刻度绘制（实测在制品 ≤ 上限）。悬停扫描点可看该点上限与 95% 置信区间。现状点超出「扫描范围」横轴时不入图，图下给出文字提示，需要同图对照时切到「全量程」；
-  - **结果表**逐点列出：WIP 上限、实测平均 WIP、吞吐（均值 ± CI95）、流动时间（均值 ± CI95）、CT P95、交付达成率、按期交付率、最终交付率、瓶颈（利用率）、通行卡峰值占用、入口被拦次数与状态。**停滞点**单独标灰，不进入推荐区间，也不能当作有效产能（见 7.5.1）；
+  - **结果表**逐点列出：WIP 上限、实测平均 WIP、吞吐（均值 ± CI95）、流动时间（均值 ± CI95）、CT P95、交付达成率、按期交付率、最终交付率、瓶颈（利用率）、通行卡峰值占用、入口被拦次数与状态。**停滞点**单独标灰，不进入推荐区间，也不能当作有效产能（见 7.5.1）。启用补交口径目标时多出「补交口径达成率」「欠交完成率」两列（悬停欠交完成率可看该点欠交发生 / 补交完成 / 期末未清），欠交完成率不足的点带「欠交未清」徽标；
   - 口径提示与瓶颈迁移摘要在表下方列出。
 - **一键建方案**：达标时可用推荐**下限**克隆当前方案，并把推荐上限写入方案描述与制造边界内看板 / 缓冲的建议属性（`wipCapSuggestion`）；填写的改善说明优先于自动生成的说明；源方案不会被修改，新方案不会自动切换。
 - **扫描不写入仿真历史与输入快照**；作业状态只存在服务进程内存中。
@@ -749,7 +754,7 @@ python -m pytest tests/test_mcp_server.py -v
 | `query_simulation_summary` | 免重算查询已保存仿真结果并按维度排行工序 | `alternative_id`、`run_id`、`sort_processes_by`、`top_n` | 核心口径词典、按利用率/阻塞/饥饿/故障/换型/返工/报废排序的工序 Top-N 与缓冲汇总 |
 | `diagnose_simulation_timeseries` | 对仿真 `wip_series` 与 `daily_series` 做确定性 Python 聚合诊断 | `alternative_id`、`run_id`、`scope`、`node_ids`、`output_threshold_pct`、`top_worst_days`、`exclude_warmup` | 缓冲归零断货区间、跌破 `safetyStock` 区间、触及 `maxCapacity` 区间及低产/缺货最差天数 |
 | `diagnose_flow_physics` | 工厂物理学流动诊断（同一计量边界内的在制品 / 流动时间 / 吞吐自检；V1.2 起含三基准曲线与波动性排队估算） | `alternative_id`、`boundary`（默认 `manufacturing`）、`simulation_run_id`（须已完成且结果非空，否则报错并说明原因）、`include_curves`（默认 `false`；为 `true` 时返回 `curves` 三基准曲线采样点，受限拓扑下需配合子区间参数）、`include_all_processes`（默认 `false`，`process_variability` 只给前 5 道工序） | 核心指标、`flow_balance` 流量守恒结论、`littles_law` 状态、适用性门禁、输入版本提示、三段式诊断建议，以及可选的 `curves` / `process_variability` / `utilization_sensitivity`（口径见 `metric_definitions`） |
-| `run_wip_sweep_experiment` | WIP 控投扫描实验：按一组 WIP 上限逐点跑多复制 DES（每个点按 CONWIP 通行卡门控），给出吞吐 / 流动时间 / 交付达成率的实测值与 95% 置信区间、瓶颈迁移、停滞点与达标推荐区间（V1.3） | `alternative_id`、`wip_points`（1 ~ 1000000 的整数，最多 30 个；留空按 W₀ 倍数自动生成）、`target_service_level_pct`（默认 95）、`target_otd_pct`（可空）、`sim_config`（各扫描点共用，`wip_cap_mode` 须保持 `none`） | `boundary`（固定 `manufacturing`）、`w0_units`、`rb_per_day`、逐点 `points`、`recommendation`（`wip_cap_low` 为最小达标上限、`wip_cap_high` 为裕度值不一定是已仿真点、不可达标只给 `reason`）、`bottleneck_shifts`、`notes` 与口径词典 `metric_definitions`；**同步执行、结果不落库**（`saved=false`） |
+| `run_wip_sweep_experiment` | WIP 控投扫描实验：按一组 WIP 上限逐点跑多复制 DES（每个点按 CONWIP 通行卡门控），给出吞吐 / 流动时间 / 交付达成率的实测值与 95% 置信区间、瓶颈迁移、停滞点与达标推荐区间（V1.3） | `alternative_id`、`wip_points`（1 ~ 1000000 的整数，最多 30 个；留空按 W₀ 倍数自动生成）、`target_service_level_pct`（默认 95）、`target_otd_pct`（可空）、`target_final_delivery_rate_pct`（可空，补交口径达成率目标，须开启欠交补交）、`backorder_grace_days`（默认 3，须小于统计窗口）、`min_backorder_clear_rate_pct`（默认 80）、`sim_config`（各扫描点共用，`wip_cap_mode` 须保持 `none`） | `boundary`（固定 `manufacturing`）、`w0_units`、`rb_per_day`、逐点 `points`（启用补交口径目标时含 `final_delivery_rate_cohort_pct` / `backorder_clear_rate_pct` / `backorder_incomplete`）、`recommendation`（`wip_cap_low` 为最小达标上限、`wip_cap_high` 为裕度值不一定是已仿真点、不可达标只给 `reason`；启用时回显补交口径目标与两个口径参数）、`bottleneck_shifts`、`notes` 与口径词典 `metric_definitions`；**同步执行、结果不落库**（`saved=false`） |
 | `compare_alternatives` | 同项目多方案并排对比 | `project_id`、`alternative_ids`、`baseline_id`、`include_simulation`、`use_latest_saved_sim`、`sim_config` | `static_compare` 与可选 `simulation_compare` 差值明细 |
 | `run_resilience_analysis` | 注入扰动事件评估韧性与缓解对策 | `alternative_id`、`name`、`disruption`、`sim_days`、`warmup_days`、`replications`、`compare_strategies`、`save_scenario` | TTS、TTR、损失件数、韧性评分与可选 4 策略对比结果 |
 | `export_alternative_artifact` | 将方案导出为文件供用户交付 | `alternative_id`、`format` (`json` / `excel`)、`filename` | 写入 `output/` 后的安全绝对路径 `file_path` 与字节数 |
@@ -811,6 +816,8 @@ flowchart LR
 | 准交率 OTD | $\text{按期交付事件数} \div \text{全部客户需求事件（含缺货）} \times 100\%$；阈值口径下需「满足且前置期 ≤ 阈值」；开启欠交补交后补交默认不计按期（阈值口径下客户等待不超过阈值时计入） |
 | 按期满足率（仿真） | $\text{有现货可发的需求事件数} \div \text{全部客户需求事件} \times 100\%$；补交不计入 |
 | 最终交付率（仿真） | $(\text{按期事件数} + \text{补交件数}) \div \text{全部客户需求事件} \times 100\%$；与静态可交付量对拍的口径 |
+| 补交口径达成率（宽限期队列） | $\text{队列内已交付需求事件数} \div \text{队列需求事件数} \times 100\%$，队列 = 发生时刻 ≤ 统计期末 − 补交宽限期的需求事件，队列内到期末仍未补交的欠交计为未交付；宽限期为 0 时等于最终交付率 |
+| 欠交完成率 | $\text{期内补交完成件数} \div \text{期内欠交发生件数} \times 100\%$（无欠交记 100%） |
 | 欠交指标（仿真） | 期末欠交＝统计期末未交付件数；峰值欠交＝各次复制每日末欠交峰值的均值；平均欠交＝每日末欠交的时间积分均值；补交延迟＝原需求时刻 → 补交发运时刻（均值 / P95） |
 | 综合韧性评分 | $0.50 \times \text{交付达成率保持子分} + 0.35 \times \text{产出保持子分} + 0.15 \times \text{恢复速度子分}$ |
 | 净加工波动 $CV_0$（V1.2） | 现场秒表样本 ≥3 个正样本时取「样本标准差 ÷ 均值」；否则节点手工 `processCtCv`；再否则仿真配置 `ct_cv` 或默认 0.10 |

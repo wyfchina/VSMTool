@@ -832,8 +832,26 @@ class FlowBoundarySimStatsOut(BaseModel):
 - **用户决定（2026-12-24；依据本轮整改摘要与对代码 / 计划口径的核对，未独立重跑回归，回归证据以上一条 DoD 核验为准）**：
   - **排队估算口径**：暂不替换，保留按件 $CV_a$；按批次 $CV_a$ 继续作为对照指标。理由：按批 $CV_a$ 只描述批与批之间的间隔，会丢掉批内集中到达造成的突发性（例如固定间隔、每批 8 件时按批 $CV_a$ 可为 0，但仍有整批件同时进入队列），直接替代可能低估排队。后续如需更准确，应评估包含批大小与批内到达特征的批量排队模型，或经过验证的折算公式，另行立项评审。
   - **两个版本标识**：认可不统一编号，只统一定义来源并标明职责。理由：引擎版本控制仿真缓存失效，统计口径控制历史诊断结果能否按当前口径解释；共用编号会让其中一类变化被误读，并可能造成不必要的缓存失效或历史结果降级。
-  - **补交口径推荐目标**：本轮继续不做，列为**后续独立需求**。前置条件：先定义明确的推荐口径（需求批次归属、期末欠交处理、最低补交完成条件），再决定是否与即时满足率、OTD 联合判定；否则 `final_delivery_rate_pct` 受仿真时长、期初欠交与期末未清欠交影响，会把「补交清旧欠单」与「当前需求服务水平」混在一起。
+  - **补交口径推荐目标**：本轮继续不做，列为**后续独立需求**。前置条件：先定义明确的推荐口径（需求批次归属、期末欠交处理、最低补交完成条件），再决定是否与即时满足率、OTD 联合判定；否则 `final_delivery_rate_pct` 受仿真时长、期初欠交与期末未清欠交影响，会把「补交清旧欠单」与「当前需求服务水平」混在一起。**后续：用户当日要求立项开发，口径与实现见下节。**
   - **认可范围**：N1 共享校验、P2-1 关闭方式、P2-3 增加按批对照值、P2-4 对数采样与横轴切换均认可；本轮边界（消除重复规则、改善解释性与可读性，不更改排队近似的计算语义）认可。
+
+#### `补交口径推荐目标` 宽限期队列口径 + 欠交完成率门槛 + 联合判定（2026-12-24；已提交并 push）
+- **用户决定（2026-12-24）**：上一节列为后续独立需求的「补交口径推荐目标」现在开发；三项口径由用户逐项拍板：
+  1. **期末欠交处理 = 宽限期口径**：只统计发生时刻早于「统计期末 − 补交宽限期」的需求，其期末未清计入未达成；数值不受窗口末端截断影响；
+  2. **最低补交完成条件 = 欠交完成率 ≥ 阈值**：期内补交完成 ÷ 期内欠交发生 ≥ 阈值（默认 80%，可配）；不达标的扫描点不进推荐区间；
+  3. **与即时满足率 / OTD 的关系 = 联合判定 AND**：三者同时满足才算达标；新目标为可选字段，不填时行为与现在完全一致。
+  - 我方按默认处理（未再询问）：关闭欠交模型（`enable_backorder=false`）时启用该目标直接报错，不静默换口径；宽限期默认值 3.0 天由程序设定，**用户于复审通过后确认认可该默认值**（2026-12-24）。
+- **需求批次归属（开发前核对引擎现状）**：`_BackorderBook` 按品种 FIFO 记需求发生时刻，到货先冲抵最早一笔；预热期缺货不入队，**统计期初欠交恒为 0**，不存在「补交清旧欠」混入当前需求的问题。现有 `final_delivery_rate_pct = (按期 + 补交) ÷ 全部需求` 恒等于「1 − 期末未清欠交 ÷ 全部需求」，完全由窗口末端截断决定，这正是引入宽限期队列口径的原因。
+- **引擎（`backend/sim_engine.py`）**：`_run_single_replication` / `run_discrete_simulation` 新增关键字参数 `backorder_grace_days: float = 0.0`；队列截止 `cohort_cutoff_sec = total_sec − max(0, grace) × avail_sec`，主循环在越过截止时刻时取一次队列快照（需求事件数、即时满足数、各品种未清欠交数、各品种已补交数），队列内期末未清 = Σ品种 max(0, 快照未清 − 截止后补交数)（品种内 FIFO 保证截止后被冲抵的必然是队列里最早的欠交）。新增输出 `final_delivery_rate_cohort_pct`、`backorder_grace_days`（回显钳制后的值）、`backorder_created_units`（欠交发生数，各复制均值）；`_BackorderRepStats` 增 `cohort_demand_events` / `cohort_delivered_events`。**宽限期为 0 时不在循环内取快照、循环结束后取最终状态，与现有口径逐位一致**（临时脚本核对：产能充足 / 长期不足 / 丢单模型 / 末端停机四类场景下 grace=0 的两个口径相等；末端停机场景 grace=2 时队列口径 100%、原口径 85%）。
+- **缓存与版本**：扫描不走仿真缓存；常规仿真入口不传该参数（默认 0，行为逐位一致），因此 **`SIM_ENGINE_VERSION` 不递增**，历史缓存继续有效；`SimulationResultOut` 新增字段对历史记录默认 `None`（`load_stored_sim_result` 无需改动）。
+- **共享校验（`backend/schemas.py`）**：新增纯函数 `validate_wip_sweep_backorder_target(config, target_final_delivery_rate_pct, backorder_grace_days)`——未启用目标一律放行；启用时要求 `enable_backorder` 为真且 `0 ≤ 宽限期 < sim_days − warmup_days`。`WipSweepRequest` 增 `target_final_delivery_rate_pct`（可选 0–100）/ `backorder_grace_days`（默认 3.0，0–90）/ `min_backorder_clear_rate_pct`（默认 80.0，0–100）；`WipSweepPointOut` 增 `final_delivery_rate_cohort_pct`、`backorder_created_units`、`backorder_fulfilled_units`、`backorder_end_units`、`backorder_clear_rate_pct`、`backorder_incomplete`；`WipSweepRecommendationOut` 增目标与两个口径参数回显（未启用时为 `None`）。
+- **扫描判定（`backend/factory_physics.py`）**：`run_wip_sweep_experiment` 在 `target_otd_pct` 之后新增三个参数；调用共享校验；`grace_days = 宽限期 if 目标启用 else 0.0` 传给引擎；逐点计算欠交完成率（欠交发生为 0 记 100%）与 `backorder_incomplete`；`_meets` 增队列目标判定并排除 `backorder_incomplete`；停滞点与欠交未清点都不进推荐区间、也不作上界「下一档」；不可达标原因分支顺序为「全部停滞 → 需求超过 r_b → 全部欠交完成率不足 → 最高点仍未达标（附『另有 N 个扫描点因欠交完成率不足被排除』）」；启用目标时追加两条口径 `notes`。
+- **REST / MCP**：`routes.py` 的 worker 签名与 `_WIP_SWEEP_EXECUTOR.submit` 位置参数同序透传，`start_wip_sweep_job` 在既有 400 分支前调用共享校验；`mcp_server.py` 工具入参自动继承（`RunWipSweepExperimentIn(WipSweepRequest)`），入口调用共享校验，`metric_definitions` 增补交口径词条。
+- **前端**：表单新增「目标补交口径达成率（%，可空）」，填写后条件展开「补交宽限期（天）」「最低欠交完成率（%）」与口径说明（未启用时按默认值提交，隐藏字段不会拦住扫描）；前端镜像校验（须开启欠交补交、宽限期须小于统计窗口）；结果表在启用时多出「补交口径达成率」「欠交完成率」两列，欠交完成率不足的点带「欠交未清」徽标；`statusOf` 客户端达标判定镜像联合判定；顶部目标回执显示目标与两个口径参数。
+- **测试**：新增 `tests/test_backorder_sweep_target.py`（14 项：grace=0 逐位一致、欠交件数恒等式、队列内未清计入未达成、末端停机不计入、丢单模型、默认行为不变、门槛单独排除、联合判定性质、全部欠交未清、共享校验文案、Schema 边界、REST 两条 400 与作业回执）；`tests/test_mcp_server.py` 扫描段扩展（回执、词条、关闭欠交模型报错）；`frontend/e2e/wip-sweep.spec.ts` 新增 1 条（表单展开 → 宽限期校验 → 两列与徽标）。
+- **文档同步**：手册 7.3（口径表 + 宽限期队列口径说明）、10.9（表单 / 判定 / 结果表）、12.3（MCP 工具入参与返回）、13.1（公式速查）；`.agents/skills/vsmtool-modeling/SKILL.md` 扫描实验读法。
+- **本轮改动文件**：`backend/sim_engine.py`、`backend/schemas.py`、`backend/factory_physics.py`、`backend/routes.py`、`backend/mcp_server.py`、`frontend/src/components/WipSweepPanel.tsx`、`frontend/src/types/vsm.ts`、`frontend/e2e/wip-sweep.spec.ts`、`tests/test_backorder_sweep_target.py`、`tests/test_mcp_server.py`、`docs/user-manual.md`、`frontend/e2e/README.md`、`.agents/skills/vsmtool-modeling/SKILL.md`、本计划。
+- **本轮 DoD 核验（2026-12-24）**：`ruff check backend tests` 全绿；全量 `pytest` **236 项全绿**（222 + 本轮新增 14 项，无失败无跳过）；`npm run build` exit 0（仅既有 ECharts / ELK 大包体积提示）；`npm run typecheck:e2e` exit 0；`npm run e2e:fast` **27 条全绿**（2.5 分钟，含本轮新增 1 条）；`git status -- data` 为空；`pyproject.toml` 零改动；`docs/factory_phy.md` 仍为用户自有未跟踪文件，未触碰。**完成后停下等待用户确认或独立复审；独立复审通过后，经用户要求提交并 push。**
 
 ---
 

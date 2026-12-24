@@ -76,6 +76,7 @@ from backend.schemas import (
     WipSweepRecommendationOut,
     WipSweepResultOut,
     normalize_wip_sweep_points,
+    validate_wip_sweep_backorder_target,
     validate_wip_sweep_sim_config,
 )
 from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
@@ -2293,6 +2294,9 @@ def run_wip_sweep_experiment(
     daily_working_sec_override: float | None = None,
     target_service_level_pct: float = 95.0,
     target_otd_pct: float | None = None,
+    target_final_delivery_rate_pct: float | None = None,
+    backorder_grace_days: float = 3.0,
+    min_backorder_clear_rate_pct: float = 80.0,
     wip_points: list[int] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
@@ -2303,9 +2307,16 @@ def run_wip_sweep_experiment(
     - 停滞点（统计期内制造边界既无进入也无合格离界）显式标记，不计入推荐区间、不当作有效产能。
     - 最高扫描点仍不达标时返回 ``target_achievable=False`` 与原因，不给出任何推荐数字。
     - 扫描点在入口严格校验（与 REST / MCP 共用 ``backend.schemas.normalize_wip_sweep_points``）：空数组 / 超过 30 个 / 非整数 / 越界一律抛 ``ValueError``，不截断、不强制转换。
+    - 给出 ``target_final_delivery_rate_pct`` 时启用补交口径目标（与交付达成率、OTD 目标同时满足才算达标）：
+      达成率按宽限期队列统计（只计发生时刻 ≤ 统计期末 − ``backorder_grace_days`` 的需求事件，队列内期末未清
+      欠交计入未达成）；欠交完成率低于 ``min_backorder_clear_rate_pct`` 的扫描点标记 ``backorder_incomplete``，
+      不计入推荐区间。跨字段前置校验与 REST / MCP 共用 ``backend.schemas.validate_wip_sweep_backorder_target``。
     """
     base_cfg = config or SimulationConfigIn()
     validate_wip_sweep_sim_config(base_cfg)
+    validate_wip_sweep_backorder_target(base_cfg, target_final_delivery_rate_pct, backorder_grace_days)
+    # 未启用补交口径目标时不传宽限期，引擎行为与现有口径完全一致
+    grace_days = float(backorder_grace_days) if target_final_delivery_rate_pct is not None else 0.0
 
     # 扫描点严格校验（先于诊断与任何仿真计算）：与 REST / MCP 共用同一套纯校验函数，
     # 不截断、不强制转换，避免绕过接口的内部调用得到与请求不同的扫描实验
@@ -2354,6 +2365,7 @@ def run_wip_sweep_experiment(
             shift_calendars=shift_calendars,
             progress_cb=_on_progress,
             cancel_check=cancel_check,
+            backorder_grace_days=grace_days,
         )
         if progress_cb is not None:
             progress_cb(min(total_runs, (idx + 1) * reps), total_runs)
@@ -2365,6 +2377,9 @@ def run_wip_sweep_experiment(
         mfg = (res.flow_boundaries or {}).get("manufacturing")
         # 停滞点：统计期内制造边界既无进入也无合格离界（装配网络某支路独占通行卡的固有现象）
         stalled = bool(mfg is not None and mfg.entries_count <= 1e-9 and mfg.exits_count <= 1e-9)
+        bo_created = float(res.backorder_created_units or 0.0)
+        bo_fulfilled = float(res.backorder_fulfilled_units or 0.0)
+        clear_rate = (bo_fulfilled / bo_created * 100.0) if bo_created > 0 else 100.0
         out_points.append(
             WipSweepPointOut(
                 wip_cap=cap,
@@ -2380,6 +2395,15 @@ def run_wip_sweep_experiment(
                 service_level_pct=float(res.service_level_pct),
                 on_time_delivery_pct=float(res.on_time_delivery_pct),
                 final_delivery_rate_pct=res.final_delivery_rate_pct,
+                final_delivery_rate_cohort_pct=res.final_delivery_rate_cohort_pct,
+                backorder_created_units=res.backorder_created_units,
+                backorder_fulfilled_units=res.backorder_fulfilled_units,
+                backorder_end_units=res.backorder_end_units,
+                backorder_clear_rate_pct=round(clear_rate, 2),
+                backorder_incomplete=bool(
+                    target_final_delivery_rate_pct is not None
+                    and clear_rate < min_backorder_clear_rate_pct - 1e-9
+                ),
                 bottleneck_label=res.sim_bottleneck_label,
                 bottleneck_util_pct=float(res.sim_bottleneck_util_pct),
                 conwip_active_max_units=res.conwip_active_max_units,
@@ -2388,19 +2412,28 @@ def run_wip_sweep_experiment(
         )
 
     def _meets(point: WipSweepPointOut) -> bool:
-        if point.stalled:
+        if point.stalled or point.backorder_incomplete:
             return False
         if point.service_level_pct < target_service_level_pct - 1e-9:
             return False
         if target_otd_pct is not None and point.on_time_delivery_pct < target_otd_pct - 1e-9:
             return False
+        if target_final_delivery_rate_pct is not None:
+            cohort_rate = point.final_delivery_rate_cohort_pct
+            if cohort_rate is None or cohort_rate < target_final_delivery_rate_pct - 1e-9:
+                return False
         return True
 
-    valid = [p for p in out_points if not p.stalled]
-    hit = next((p for p in out_points if _meets(p)), None)
+    # 停滞点与欠交未清点都不计入推荐区间，也不作为推荐上界的「下一档」
+    not_stalled = [p for p in out_points if not p.stalled]
+    eligible = [p for p in not_stalled if not p.backorder_incomplete]
+    hit = next((p for p in eligible if _meets(p)), None)
     if hit is not None:
         hit_idx = out_points.index(hit)
-        nxt = next((q for q in out_points[hit_idx + 1 :] if not q.stalled), None)
+        nxt = next(
+            (q for q in out_points[hit_idx + 1 :] if not q.stalled and not q.backorder_incomplete),
+            None,
+        )
         low = hit.wip_cap
         # 上界取「扫描表下一档」与「20% 缓冲裕度」中较紧的一个：下一档在裕度内直接用实测档，
         # 否则用 ceil(low × 1.2)，避免扫描点稀疏时给出过宽的推荐区间
@@ -2413,10 +2446,16 @@ def run_wip_sweep_experiment(
             reason=None,
             target_service_level_pct=target_service_level_pct,
             target_otd_pct=target_otd_pct,
+            target_final_delivery_rate_pct=target_final_delivery_rate_pct,
+            backorder_grace_days=grace_days if target_final_delivery_rate_pct is not None else None,
+            min_backorder_clear_rate_pct=(
+                min_backorder_clear_rate_pct if target_final_delivery_rate_pct is not None else None
+            ),
         )
     else:
         demand = max(float(customer_demand_per_day), 0.0)
-        if not valid:
+        excluded = sum(1 for p in out_points if p.backorder_incomplete)
+        if not not_stalled:
             reason = (
                 "所有扫描点均停滞（统计期内制造边界无进入与产出），"
                 "请提高扫描上限或检查装配合流支路平衡"
@@ -2426,8 +2465,15 @@ def run_wip_sweep_experiment(
                 f"需求 {demand:g} 件/天 超过瓶颈有效产能上限 r_b = {rb:.2f} 件/天，"
                 "限 WIP 无法解决产能不足"
             )
+        elif not eligible:
+            reason = (
+                f"所有扫描点的欠交完成率都低于 {min_backorder_clear_rate_pct:g}%：统计期内欠交未能基本清完，"
+                "请延长仿真天数或先解决产能与波动问题"
+            )
         else:
             reason = "最高扫描点仍未达到目标交付率，请提高扫描上限或先解决产能与波动问题"
+            if excluded:
+                reason += f"（另有 {excluded} 个扫描点因欠交完成率不足被排除）"
         recommendation = WipSweepRecommendationOut(
             target_achievable=False,
             wip_cap_low=None,
@@ -2435,6 +2481,11 @@ def run_wip_sweep_experiment(
             reason=reason,
             target_service_level_pct=target_service_level_pct,
             target_otd_pct=target_otd_pct,
+            target_final_delivery_rate_pct=target_final_delivery_rate_pct,
+            backorder_grace_days=grace_days if target_final_delivery_rate_pct is not None else None,
+            min_backorder_clear_rate_pct=(
+                min_backorder_clear_rate_pct if target_final_delivery_rate_pct is not None else None
+            ),
         )
 
     shifts: list[str] = []
@@ -2460,6 +2511,15 @@ def run_wip_sweep_experiment(
         )
     if any(point.stalled for point in out_points):
         notes.append("存在停滞点（统计期内无进入与产出）：不计入推荐区间，也不得当作有效产能")
+    if target_final_delivery_rate_pct is not None:
+        notes.append(
+            f"补交口径达成率按宽限期队列统计：只计发生时刻 ≤ 统计期末 − 宽限期 {grace_days:g} 天的需求事件，"
+            "队列内期末未清欠交计入未达成"
+        )
+        notes.append(
+            f"欠交完成率 = 期内补交完成 ÷ 期内欠交发生，需 ≥ {min_backorder_clear_rate_pct:g}%；"
+            "不达标的扫描点标记「欠交未清」，不计入推荐区间"
+        )
 
     return WipSweepResultOut(
         boundary="manufacturing",

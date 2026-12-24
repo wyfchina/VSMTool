@@ -637,6 +637,12 @@ class SimulationResultOut(BaseModel):
     backorder_mode: str = "legacy"
     # 最终交付率 =（按期满足 + 补交）/ 全部需求事件；与「期末欠交率」互补
     final_delivery_rate_pct: float | None = None
+    # 补交口径达成率（宽限期队列）：只统计发生时刻 ≤ 统计期末 − backorder_grace_days 的需求事件，
+    # 队列内期末未清欠交计入未达成；宽限期为 0 时与 final_delivery_rate_pct 同值
+    final_delivery_rate_cohort_pct: float | None = None
+    backorder_grace_days: float | None = None
+    # 期内欠交发生数（各复制均值）；欠交完成率 = backorder_fulfilled_units ÷ backorder_created_units
+    backorder_created_units: float | None = None
     backorder_end_units: float | None = None
     backorder_peak_units: float | None = None
     backorder_avg_units: float | None = None
@@ -784,6 +790,21 @@ def validate_wip_sweep_sim_config(config: SimulationConfigIn) -> None:
         raise ValueError("预热天数必须小于总仿真天数")
 
 
+def validate_wip_sweep_backorder_target(
+    config: SimulationConfigIn,
+    target_final_delivery_rate_pct: float | None,
+    backorder_grace_days: float,
+) -> None:
+    """补交口径目标的跨字段前置校验（REST / MCP / 引擎共用）；未启用该目标时一律放行。"""
+    if target_final_delivery_rate_pct is None:
+        return
+    if not config.enable_backorder:
+        raise ValueError("启用补交口径目标时 sim_config.enable_backorder 必须为 true（否则不存在补交）")
+    window_days = float(config.sim_days) - float(config.warmup_days)
+    if backorder_grace_days < 0 or backorder_grace_days >= window_days:
+        raise ValueError(f"补交宽限期必须 ≥ 0 且小于统计窗口 {window_days:g} 天（sim_days − warmup_days）")
+
+
 class WipSweepRequest(BaseModel):
     """WIP 扫描实验请求：按一组 WIP 上限逐点运行多复制 DES 并给出达标推荐区间。"""
 
@@ -800,6 +821,35 @@ class WipSweepRequest(BaseModel):
         ge=0.0,
         le=100.0,
         description="可选：目标按期交付率（%）；给出时须与交付达成率同时满足才算达标",
+    )
+    # 可选补交口径目标（宽限期队列口径的最终交付率）；给出时与交付达成率、OTD 目标同时满足才算达标
+    target_final_delivery_rate_pct: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=100.0,
+        description=(
+            "可选：目标补交口径达成率（%），按宽限期队列口径判定（只统计发生时刻 ≤ 统计期末 − "
+            "补交宽限期的需求事件，队列内期末未清欠交计入未达成）；给出时须与交付达成率、OTD 目标"
+            "同时满足，且 sim_config.enable_backorder 必须为 true"
+        ),
+    )
+    backorder_grace_days: float = Field(
+        default=3.0,
+        ge=0.0,
+        le=90.0,
+        description=(
+            "补交宽限期（天）：只统计发生时刻 ≤ 统计期末 − 宽限期的需求事件；"
+            "仅在给出 target_final_delivery_rate_pct 时生效，须小于统计窗口（sim_days − warmup_days）"
+        ),
+    )
+    min_backorder_clear_rate_pct: float = Field(
+        default=80.0,
+        ge=0.0,
+        le=100.0,
+        description=(
+            "最低欠交完成率（%）：期内补交完成 ÷ 期内欠交发生；仅在给出 "
+            "target_final_delivery_rate_pct 时生效，不达标的扫描点不计入推荐区间"
+        ),
     )
     # 留空则按 [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0] × W_0 自动生成去重递增整数点
     wip_points: list[int] | None = Field(
@@ -840,6 +890,14 @@ class WipSweepPointOut(BaseModel):
     service_level_pct: float
     on_time_delivery_pct: float
     final_delivery_rate_pct: float | None = None
+    # 补交口径（宽限期队列）：达成率、欠交发生 / 补交完成 / 期末未清（各复制均值）与欠交完成率
+    final_delivery_rate_cohort_pct: float | None = None
+    backorder_created_units: float | None = None
+    backorder_fulfilled_units: float | None = None
+    backorder_end_units: float | None = None
+    backorder_clear_rate_pct: float | None = None
+    # 欠交未清：启用补交口径目标且欠交完成率低于门槛；不计入推荐区间
+    backorder_incomplete: bool = False
     bottleneck_label: str | None = None
     bottleneck_util_pct: float = 0.0
     # CONWIP 回执：通行卡占用峰值 / 入口被拦截次数（用于判断上限是否吃紧）
@@ -855,6 +913,10 @@ class WipSweepRecommendationOut(BaseModel):
     reason: str | None = None
     target_service_level_pct: float
     target_otd_pct: float | None = None
+    # 补交口径目标及其口径参数（未启用时均为 None）
+    target_final_delivery_rate_pct: float | None = None
+    backorder_grace_days: float | None = None
+    min_backorder_clear_rate_pct: float | None = None
 
 
 class WipSweepResultOut(BaseModel):

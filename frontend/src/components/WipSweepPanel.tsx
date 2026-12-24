@@ -450,6 +450,9 @@ export function WipSweepPanel({
 
   const [targetSl, setTargetSl] = useState('95');
   const [targetOtd, setTargetOtd] = useState('');
+  const [targetCohort, setTargetCohort] = useState('');
+  const [graceDays, setGraceDays] = useState('3');
+  const [minClearRate, setMinClearRate] = useState('80');
   const [pointsText, setPointsText] = useState('');
   const [simDays, setSimDays] = useState('20');
   const [warmupDays, setWarmupDays] = useState('3');
@@ -526,6 +529,34 @@ export function WipSweepPanel({
       }
     }
 
+    // 补交口径目标（可选）：宽限期队列口径的最终交付率 + 欠交完成率门槛
+    let cohortTarget: number | null = null;
+    if (targetCohort.trim() !== '') {
+      const v = num(targetCohort);
+      if (!Number.isFinite(v) || v < 0 || v > 100) {
+        problems.push('目标补交口径达成率需在 0 ~ 100 之间，或留空');
+      } else {
+        cohortTarget = v;
+      }
+    }
+    // 口径参数只在启用目标时生效；未启用时按默认值提交，隐藏字段不会拦住扫描
+    let grace = 3.0;
+    let minClear = 80.0;
+    if (cohortTarget !== null) {
+      const g = num(graceDays);
+      if (!Number.isFinite(g) || g < 0 || g > 90) {
+        problems.push('补交宽限期需在 0 ~ 90 天之间');
+      } else {
+        grace = g;
+      }
+      const m = num(minClearRate);
+      if (!Number.isFinite(m) || m < 0 || m > 100) {
+        problems.push('最低欠交完成率需在 0 ~ 100 之间');
+      } else {
+        minClear = m;
+      }
+    }
+
     let points: number[] | null = null;
     if (pointsText.trim() !== '') {
       const tokens = pointsText
@@ -559,6 +590,15 @@ export function WipSweepPanel({
     } else if (Number.isFinite(days) && warm >= days) {
       problems.push('预热天数必须小于仿真天数');
     }
+    if (cohortTarget !== null) {
+      if (!enableBackorder) {
+        problems.push('启用补交口径目标时必须开启「欠交补交」（否则不存在补交）');
+      } else if (Number.isFinite(days) && Number.isFinite(warm) && grace >= days - warm) {
+        problems.push(
+          `补交宽限期必须小于统计窗口（仿真天数 − 预热天数 = ${(days - warm).toFixed(1)} 天）`,
+        );
+      }
+    }
     const reps = num(replications);
     if (!Number.isInteger(reps) || reps < 1 || reps > 30) {
       problems.push('蒙特卡洛次数需为 1 ~ 30 的整数');
@@ -581,6 +621,9 @@ export function WipSweepPanel({
     const payload: WipSweepRequest = {
       target_service_level_pct: sl,
       target_otd_pct: otd,
+      target_final_delivery_rate_pct: cohortTarget,
+      backorder_grace_days: grace,
+      min_backorder_clear_rate_pct: minClear,
       wip_points: points,
       sim_config: {
         sim_days: days,
@@ -598,6 +641,9 @@ export function WipSweepPanel({
   }, [
     targetSl,
     targetOtd,
+    targetCohort,
+    graceDays,
+    minClearRate,
     pointsText,
     simDays,
     warmupDays,
@@ -613,6 +659,9 @@ export function WipSweepPanel({
   const isRunning = starting || job?.status === 'pending' || job?.status === 'running';
   const result = job?.status === 'completed' ? job.result : null;
   const rec = result?.recommendation ?? null;
+  // 本次扫描是否启用补交口径目标（宽限期队列口径 + 欠交完成率门槛）
+  const cohortTargetValue = rec?.target_final_delivery_rate_pct ?? null;
+  const cohortBasis = cohortTargetValue !== null;
 
   useEffect(() => {
     const low = rec?.wip_cap_low;
@@ -732,7 +781,13 @@ export function WipSweepPanel({
     const meets =
       !!rec &&
       p.service_level_pct >= rec.target_service_level_pct - 1e-9 &&
-      (rec.target_otd_pct === null || p.on_time_delivery_pct >= rec.target_otd_pct - 1e-9);
+      (rec.target_otd_pct === null || p.on_time_delivery_pct >= rec.target_otd_pct - 1e-9) &&
+      (rec.target_final_delivery_rate_pct === null ||
+        rec.target_final_delivery_rate_pct === undefined ||
+        (p.backorder_incomplete !== true &&
+          p.final_delivery_rate_cohort_pct !== null &&
+          p.final_delivery_rate_cohort_pct !== undefined &&
+          p.final_delivery_rate_cohort_pct >= rec.target_final_delivery_rate_pct - 1e-9));
     return meets
       ? { text: '达标', cls: 'vsm-badge badge-muted' }
       : { text: '未达标', cls: 'vsm-badge badge-warn' };
@@ -787,6 +842,48 @@ export function WipSweepPanel({
             onChange={(e) => setTargetOtd(e.target.value)}
           />
         </label>
+        <label className="sim-field">
+          <span>目标补交口径达成率（%，可空）</span>
+          <input
+            type="number"
+            className="text-input"
+            min={0}
+            max={100}
+            step={1}
+            placeholder="留空则不设"
+            title="宽限期队列口径的最终交付率目标：只统计发生时刻 ≤ 统计期末 − 补交宽限期的需求事件，队列内到期末仍未清的欠交计入未达成；与交付达成率、按期交付率同时满足才算达标"
+            value={targetCohort}
+            onChange={(e) => setTargetCohort(e.target.value)}
+          />
+        </label>
+        {targetCohort.trim() !== '' && (
+          <>
+            <label className="sim-field">
+              <span>补交宽限期（天）</span>
+              <input
+                type="number"
+                className="text-input"
+                min={0}
+                max={90}
+                step={0.5}
+                value={graceDays}
+                onChange={(e) => setGraceDays(e.target.value)}
+              />
+            </label>
+            <label className="sim-field">
+              <span>最低欠交完成率（%）</span>
+              <input
+                type="number"
+                className="text-input"
+                min={0}
+                max={100}
+                step={1}
+                value={minClearRate}
+                onChange={(e) => setMinClearRate(e.target.value)}
+              />
+            </label>
+          </>
+        )}
         <label className="sim-field" style={{ gridColumn: 'span 2' }}>
           <span>WIP 上限扫描点（留空按 W₀ 倍数自动生成）</span>
           <input
@@ -856,6 +953,14 @@ export function WipSweepPanel({
           </label>
         </div>
       </div>
+
+      {targetCohort.trim() !== '' && (
+        <p className="muted-note" style={{ maxWidth: 'none', marginTop: 4 }}>
+          补交口径目标按<strong>宽限期队列</strong>判定：只统计发生时刻 ≤ 统计期末 − 补交宽限期的需求事件，
+          队列内到期末仍未补交的欠交计入未达成；欠交完成率（期内补交完成 ÷ 期内欠交发生）低于门槛的扫描点不进推荐区间。
+          需开启「欠交补交」。
+        </p>
+      )}
 
       <button
         type="button"
@@ -984,6 +1089,12 @@ export function WipSweepPanel({
             <span className="snapshot-bar-meta">
               目标：交付达成率 ≥ {fmt(rec.target_service_level_pct, 1)}%
               {rec.target_otd_pct !== null ? `、按期交付率 ≥ ${fmt(rec.target_otd_pct, 1)}%` : ''}
+              {cohortBasis
+                ? `、补交口径达成率 ≥ ${fmt(cohortTargetValue, 1)}%（宽限期 ${fmt(
+                    rec.backorder_grace_days ?? 0,
+                    1,
+                  )} 天，欠交完成率 ≥ ${fmt(rec.min_backorder_clear_rate_pct ?? 0, 1)}%）`
+                : ''}
             </span>
           </div>
 
@@ -1031,6 +1142,8 @@ export function WipSweepPanel({
                   <th>交付达成率</th>
                   <th>按期交付率</th>
                   <th>最终交付率</th>
+                  {cohortBasis && <th>补交口径达成率</th>}
+                  {cohortBasis && <th>欠交完成率</th>}
                   <th>瓶颈（利用率）</th>
                   <th>通行卡峰值占用</th>
                   <th>入口被拦次数</th>
@@ -1056,6 +1169,27 @@ export function WipSweepPanel({
                       <td>
                         {p.final_delivery_rate_pct === null ? '—' : pct(p.final_delivery_rate_pct)}
                       </td>
+                      {cohortBasis && (
+                        <td>
+                          {p.final_delivery_rate_cohort_pct === null ||
+                          p.final_delivery_rate_cohort_pct === undefined
+                            ? '—'
+                            : pct(p.final_delivery_rate_cohort_pct)}
+                        </td>
+                      )}
+                      {cohortBasis && (
+                        <td
+                          title={`期内欠交发生 ${fmt(p.backorder_created_units ?? 0, 1)} 件 · 补交完成 ${fmt(
+                            p.backorder_fulfilled_units ?? 0,
+                            1,
+                          )} 件 · 期末未清 ${fmt(p.backorder_end_units ?? 0, 1)} 件`}
+                        >
+                          {p.backorder_clear_rate_pct === null ||
+                          p.backorder_clear_rate_pct === undefined
+                            ? '—'
+                            : pct(p.backorder_clear_rate_pct)}
+                        </td>
+                      )}
                       <td>
                         {p.bottleneck_label ?? '—'}（{pct(p.bottleneck_util_pct)}）
                       </td>
@@ -1063,6 +1197,15 @@ export function WipSweepPanel({
                       <td>{p.conwip_blocked_starts === null ? '—' : fmt(p.conwip_blocked_starts, 1)}</td>
                       <td>
                         <span className={status.cls}>{status.text}</span>
+                        {p.backorder_incomplete && (
+                          <span
+                            className="vsm-badge badge-warn"
+                            style={{ marginLeft: 4 }}
+                            title="欠交完成率低于门槛：不进推荐区间，也不作为推荐上界的下一档"
+                          >
+                            欠交未清
+                          </span>
+                        )}
                       </td>
                     </tr>
                   );

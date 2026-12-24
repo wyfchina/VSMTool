@@ -157,6 +157,9 @@ class _BackorderRepStats:
     prod_fulfilled: dict[int, int]
     prod_end_units: dict[int, int]
     daily_end_units: list[float]
+    # 宽限期队列口径：发生时刻 ≤ 统计期末 − backorder_grace_days 的需求事件数 / 其中已交付数
+    cohort_demand_events: int = 0
+    cohort_delivered_events: int = 0
 
 
 class _ItemQueue:
@@ -1345,6 +1348,7 @@ def _run_single_replication(
     product_keys: list[list[str]] | None = None,
     product_demands: list[float] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    backorder_grace_days: float = 0.0,
 ) -> tuple[
     ReplicationSummaryOut,
     list[ProcessSimMetricOut],
@@ -1940,6 +1944,22 @@ def _run_single_replication(
     backorder_book: _BackorderBook | None = (
         _BackorderBook(avail_sec=avail_sec, last_t=warmup_sec) if config.enable_backorder else None
     )
+
+    # 补交口径（宽限期队列）：只统计发生时刻 ≤ 统计期末 − 宽限期 的需求事件，队列内到期末仍未清的
+    # 欠交计入未达成。宽限期为 0 时不在循环内取快照（队列 = 全部需求事件），与现有最终交付率口径一致。
+    cohort_cutoff_sec = total_sec - max(0.0, float(backorder_grace_days)) * avail_sec
+    cohort_snapshot: tuple[int, int, dict[int, int], dict[int, int]] | None = None
+
+    def _cohort_state() -> tuple[int, int, dict[int, int], dict[int, int]]:
+        """当前时刻的队列口径快照：需求事件数、即时满足数、各品种未清欠交数与已补交数。"""
+        if backorder_book is None:
+            return total_demand_events, fulfilled_demand, {}, {}
+        return (
+            total_demand_events,
+            fulfilled_demand,
+            {pi: len(queue) for pi, queue in backorder_book.queues.items()},
+            dict(backorder_book.prod_fulfilled),
+        )
 
     # 交付达成率口径：客户节点配置 leadTimeThresholdHours 时按「满足且前置期达标」判定，
     # 未配置时按「即时满足即视为按期」（即填充率口径）。缺货需求一律计入分母。
@@ -2554,6 +2574,8 @@ def _run_single_replication(
         now, _prio, _seq, kind, a1, a2 = heapq.heappop(pq)
         if now > total_sec + 1e-9:
             break
+        if cohort_snapshot is None and now > cohort_cutoff_sec + 1e-9:
+            cohort_snapshot = _cohort_state()
 
         if kind == "SUPPLIER_DELIVERY":
             s_idx = a1
@@ -2962,6 +2984,19 @@ def _run_single_replication(
         backorder_book.close(total_sec)
         daily_backlog_end[n_days - 1] = float(backorder_book.total)
 
+    if cohort_snapshot is None:
+        cohort_snapshot = _cohort_state()
+    cohort_demand_events = cohort_snapshot[0]
+    if backorder_book is not None:
+        # 品种内 FIFO：快照后被冲抵的必然是队列里最早的欠交，队列内到期末仍未清的部分计入未达成
+        cohort_open_units = 0
+        for prod_idx in backorder_book.queues:
+            cleared_after = backorder_book.prod_fulfilled.get(prod_idx, 0) - cohort_snapshot[3].get(prod_idx, 0)
+            cohort_open_units += max(0, cohort_snapshot[2].get(prod_idx, 0) - cleared_after)
+        cohort_delivered_events = cohort_demand_events - cohort_open_units
+    else:
+        cohort_delivered_events = cohort_snapshot[1]
+
     # ---------- V1.1：同边界 WIP / 吞吐 / 周期时间 ----------
     in_process_avg_all = sum(m.in_process_area_wip for p in processes for m in p.machines) / measure_sec
     proc_in_process_avg = [
@@ -3158,6 +3193,8 @@ def _run_single_replication(
             prod_fulfilled=dict(backorder_book.prod_fulfilled),
             prod_end_units=backorder_book.end_units_by_product(),
             daily_end_units=[float(x) for x in daily_backlog_end],
+            cohort_demand_events=cohort_demand_events,
+            cohort_delivered_events=cohort_delivered_events,
         )
     else:
         bo_stats = _BackorderRepStats(
@@ -3171,6 +3208,8 @@ def _run_single_replication(
             prod_fulfilled={},
             prod_end_units={},
             daily_end_units=[0.0] * n_days,
+            cohort_demand_events=cohort_demand_events,
+            cohort_delivered_events=cohort_delivered_events,
         )
     conwip_stats = _ConwipRepStats(
         active_max=conwip_active_max,
@@ -3211,8 +3250,13 @@ def run_discrete_simulation(
     shift_calendars: dict[str, float] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    backorder_grace_days: float = 0.0,
 ) -> SimulationResultOut:
-    """运行多随机种子蒙特卡洛离散事件仿真并聚合统计。"""
+    """运行多随机种子蒙特卡洛离散事件仿真并聚合统计。
+
+    ``backorder_grace_days`` 为补交宽限期（天，默认 0）：大于 0 时额外给出宽限期队列口径的
+    补交口径达成率 ``final_delivery_rate_cohort_pct``（只统计发生时刻 ≤ 统计期末 − 宽限期的需求事件）。
+    """
     avail_sec = daily_working_sec_override or available_time_sec_per_day
     avail_sec = max(60.0, avail_sec)
     demand = max(1.0, customer_demand_per_day)
@@ -3284,10 +3328,14 @@ def run_discrete_simulation(
     agg_on_time = 0
     # P2 欠交聚合（跨复制取均值；补交延迟样本合并后求均值/P95）
     agg_bo_fulfilled = 0
+    agg_bo_created = 0
     agg_bo_end = 0.0
     agg_bo_peak = 0.0
     agg_bo_avg = 0.0
     agg_bo_delays: list[float] = []
+    # 宽限期队列口径（补交口径达成率）：队列需求事件数与其中已交付数
+    agg_cohort_demand = 0
+    agg_cohort_delivered = 0
     agg_prod_bo_fulfilled: dict[int, int] = {i: 0 for i in range(len(cum_weights))}
     agg_prod_bo_end: dict[int, float] = {i: 0.0 for i in range(len(cum_weights))}
     # V1.1 流动统计（各复制取均值；周期时间样本合并后求均值 / 分位数）
@@ -3331,6 +3379,7 @@ def run_discrete_simulation(
             product_keys=product_keys,
             cancel_check=cancel_check,
             product_demands=product_target_demands,
+            backorder_grace_days=backorder_grace_days,
         )
         if progress_cb:
             progress_cb(r + 1, config.replications)
@@ -3354,7 +3403,10 @@ def run_discrete_simulation(
             agg_prod_ful[pi] += int(p_ful.get(pi, 0))
             agg_prod_on_time[pi] += int(p_on_time.get(pi, 0))
         agg_bo_fulfilled += int(bo_stats.fulfilled)
+        agg_bo_created += int(bo_stats.created)
         agg_bo_end += float(bo_stats.end_units)
+        agg_cohort_demand += int(bo_stats.cohort_demand_events)
+        agg_cohort_delivered += int(bo_stats.cohort_delivered_events)
         agg_bo_peak += float(bo_stats.peak_units)
         agg_bo_avg += float(bo_stats.avg_units)
         agg_bo_delays.extend(bo_stats.delays_days)
@@ -3499,6 +3551,10 @@ def run_discrete_simulation(
     agg_fulfilled = sum(agg_prod_ful.values())
     final_delivery_rate = (
         (agg_fulfilled + agg_bo_fulfilled) / agg_total_demand * 100.0 if agg_total_demand > 0 else 100.0
+    )
+    # 补交口径达成率（宽限期队列）：队列内已交付 ÷ 队列需求事件；队列内期末未清欠交计入未达成
+    final_delivery_rate_cohort = (
+        agg_cohort_delivered / agg_cohort_demand * 100.0 if agg_cohort_demand > 0 else 100.0
     )
 
     # 聚合多产品离散仿真 KPI 明细
@@ -3690,6 +3746,9 @@ def run_discrete_simulation(
         warmup_warning=warmup_warn,
         backorder_mode="backorder" if config.enable_backorder else "lost_sales",
         final_delivery_rate_pct=round(final_delivery_rate, 2),
+        final_delivery_rate_cohort_pct=round(final_delivery_rate_cohort, 2),
+        backorder_grace_days=max(0.0, float(backorder_grace_days)),
+        backorder_created_units=round(agg_bo_created / n_rep, 1),
         backorder_end_units=round(agg_bo_end / n_rep, 1),
         backorder_peak_units=round(agg_bo_peak / n_rep, 1),
         backorder_avg_units=round(agg_bo_avg / n_rep, 1),

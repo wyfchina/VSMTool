@@ -113,6 +113,7 @@ from backend.schemas import (
     WipSweepApplyRequest,
     WipSweepJobOut,
     WipSweepRequest,
+    validate_wip_sweep_backorder_target,
     validate_wip_sweep_sim_config,
 )
 from backend.seed import (
@@ -2167,6 +2168,9 @@ def _run_wip_sweep_worker(
     cal_map: dict[str, float],
     target_service_level_pct: float,
     target_otd_pct: float | None,
+    target_final_delivery_rate_pct: float | None,
+    backorder_grace_days: float,
+    min_backorder_clear_rate_pct: float,
     wip_points: list[int] | None,
 ) -> None:
     with _WIP_SWEEP_JOBS_LOCK:
@@ -2197,6 +2201,9 @@ def _run_wip_sweep_worker(
             shift_calendars=cal_map,
             target_service_level_pct=target_service_level_pct,
             target_otd_pct=target_otd_pct,
+            target_final_delivery_rate_pct=target_final_delivery_rate_pct,
+            backorder_grace_days=backorder_grace_days,
+            min_backorder_clear_rate_pct=min_backorder_clear_rate_pct,
             wip_points=wip_points,
             progress_cb=_on_progress,
             cancel_check=cancel_event.is_set,
@@ -2234,6 +2241,9 @@ def start_wip_sweep_job(
     config = payload.sim_config
     try:
         validate_wip_sweep_sim_config(config)
+        validate_wip_sweep_backorder_target(
+            config, payload.target_final_delivery_rate_pct, payload.backorder_grace_days
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2278,6 +2288,9 @@ def start_wip_sweep_job(
         cal_map,
         payload.target_service_level_pct,
         payload.target_otd_pct,
+        payload.target_final_delivery_rate_pct,
+        payload.backorder_grace_days,
+        payload.min_backorder_clear_rate_pct,
         payload.wip_points,
     )
     return out

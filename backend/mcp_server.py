@@ -63,6 +63,7 @@ from backend.schemas import (
     VsmGraph,
     VsmNode,
     WipSweepRequest,
+    validate_wip_sweep_backorder_target,
     validate_wip_sweep_sim_config,
 )
 from backend.seed import ensure_default_shift_calendars
@@ -1232,6 +1233,7 @@ def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, An
     init_db()
     cfg = args.sim_config
     validate_wip_sweep_sim_config(cfg)
+    validate_wip_sweep_backorder_target(cfg, args.target_final_delivery_rate_pct, args.backorder_grace_days)
 
     with get_session_factory()() as db:
         alt = _get_alt_or_raise(db, args.alternative_id)
@@ -1250,6 +1252,9 @@ def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, An
             daily_working_sec_override=daily_sec_override,
             target_service_level_pct=args.target_service_level_pct,
             target_otd_pct=args.target_otd_pct,
+            target_final_delivery_rate_pct=args.target_final_delivery_rate_pct,
+            backorder_grace_days=args.backorder_grace_days,
+            min_backorder_clear_rate_pct=args.min_backorder_clear_rate_pct,
             wip_points=args.wip_points,
         )
         return {
@@ -1267,6 +1272,18 @@ def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, An
                 "ct_mean_days / ct_ci95_days / ct_p95_days": "合格品流动时间均值、95% 置信区间半宽与 P95（天）",
                 "service_level_pct": "即时满足率（欠交补交不计入）；需要含补交口径时看 final_delivery_rate_pct",
                 "final_delivery_rate_pct": "最终交付率（含欠交补交）",
+                "final_delivery_rate_cohort_pct": (
+                    "补交口径达成率（宽限期队列）：只统计发生时刻 ≤ 统计期末 − backorder_grace_days 的需求事件，"
+                    "队列内期末未清欠交计入未达成；宽限期为 0 时与 final_delivery_rate_pct 同值"
+                ),
+                "backorder_created_units / backorder_fulfilled_units / backorder_end_units": (
+                    "期内欠交发生 / 补交完成 / 期末未清件数（各复制均值）；"
+                    "backorder_clear_rate_pct = 补交完成 ÷ 欠交发生（无欠交时记 100%）"
+                ),
+                "backorder_incomplete": (
+                    "欠交未清：启用补交口径目标且欠交完成率低于 min_backorder_clear_rate_pct；"
+                    "不计入推荐区间，也不作为推荐上界的下一档"
+                ),
                 "stalled": "停滞点：统计期内制造边界既无进入也无合格离界；不计入推荐区间，不得当作有效产能",
                 "recommendation": (
                     "wip_cap_low 为满足目标的最小上限；wip_cap_high 取「扫描表下一档」与 ceil(low × 1.2) 中较紧者，"
