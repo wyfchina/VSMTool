@@ -86,7 +86,7 @@ export function NavRail({
         type="button"
         className="nav-brand-mark"
         onClick={() => onSelectTab('canvas')}
-        title="VSMTool"
+        title="CHAGE and ASKA"
       >
         V
       </button>

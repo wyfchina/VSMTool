@@ -135,7 +135,7 @@ export async function shareOrDownloadZip(
       await nav.share({
         files: [file],
         title: `VSM 现场采集包：${title}`,
-        text: '请导入 VSMTool 桌面端生成现状草图骨架与待核实清单',
+        text: '请导入 CHAGE and ASKA 桌面端生成现状草图骨架与待核实清单',
       });
       return 'shared';
     } catch (err) {

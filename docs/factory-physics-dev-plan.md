@@ -1,4 +1,4 @@
-# VSMTool 工厂物理学（Factory Physics）集成方案与开发执行计划
+# CHAGE and ASKA 工厂物理学（Factory Physics）集成方案与开发执行计划
 
 > 本文档面向开发 Agent 直接执行编写，覆盖核心计算契约、数据 Schema、向后兼容规则、后端/前端/MCP 落点、分阶段任务单（V1.1 → V1.2 → V1.3）以及数学黄金案例验收标准。
 

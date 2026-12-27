@@ -206,7 +206,7 @@ export function App() {
                   <div className="empty-workspace-icon">
                     <Layers size={28} />
                   </div>
-                  <h2>欢迎使用 VSMTool 价值流分析平台</h2>
+                  <h2>欢迎使用 CHAGE and ASKA 价值流分析平台</h2>
                   <p>
                     当前工作区还没有项目。你可以新建价值流项目、导入已有的 `.vsmproj.json` 项目包，或直接加载标准示例案例体验分析与仿真。
                   </p>

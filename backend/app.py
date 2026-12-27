@@ -26,7 +26,7 @@ async def lifespan(_app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(
-        title="VSMTool",
+        title="CHAGE and ASKA",
         description="本地 Web 价值流图（VSM）分析、山积图与多方案对比平台",
         version="1.0.0",
         lifespan=lifespan,

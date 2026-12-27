@@ -1,8 +1,8 @@
-# VSMTool 解决方案与架构设计（v1.0）
+# CHAGE and ASKA 解决方案与架构设计（v1.0）
 
 ## 1. 项目定位与目标
 
-**VSMTool** 是基于净室设计原则构建的本地 Web 价值流图（Value Stream Mapping, VSM）分析与仿真工具，对标 SimVSM 3.22 的核心业务能力，采用全开源技术栈与本地离线计算架构，服务于制造业/供应链价值流梳理、瓶颈识别、多方案（现状图 vs 未来图）定量对比与后续动态仿真。
+**CHAGE and ASKA** 是基于净室设计原则构建的本地 Web 价值流图（Value Stream Mapping, VSM）分析与仿真工具，对标 SimVSM 3.22 的核心业务能力，采用全开源技术栈与本地离线计算架构，服务于制造业/供应链价值流梳理、瓶颈识别、多方案（现状图 vs 未来图）定量对比与后续动态仿真。
 
 ### 1.1 运行环境与零新增 Python 依赖原则
 经本机 3 个 Python 环境（3.10.11 / 3.12.0 / 3.13.12）实测，选用 **`Python 3.12.0`**（`C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe`）：
@@ -50,7 +50,7 @@ VSMTool/
 ```
 
 ### 2.1 对标 SimVSM 的开源替代选型
-| 能力域 | SimVSM 3.22 原方案 | VSMTool 净室替代 |
+| 能力域 | SimVSM 3.22 原方案 | CHAGE and ASKA 净室替代 |
 | :--- | :--- | :--- |
 | 运行壳层 | Electron | 本地 Web（FastAPI + React，单进程托管） |
 | 流程图画布 | GoJS（商业授权） | `@xyflow/react`（MIT）+ `elkjs` 自动布局 |

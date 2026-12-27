@@ -1,9 +1,9 @@
 ---
 name: vsmtool-modeling
-description: 通过 VSMTool 本地 MCP Server 创建、修改、静态校核、离散仿真、流动诊断、多方案对比与韧性评估价值流图（VSM）模型时使用。
+description: 通过 CHAGE and ASKA 本地 MCP Server 创建、修改、静态校核、离散仿真、流动诊断、多方案对比与韧性评估价值流图（VSM）模型时使用。
 ---
 
-# VSMTool MCP 建模与分析规范
+# CHAGE and ASKA MCP 建模与分析规范
 
 本技能指导 AI 通过 `vsmtool` MCP Server 直接读写本地 SQLite 数据库（`output/vsmtool.db`），并与本地 Web 画布实时共享数据。
 

@@ -1,4 +1,4 @@
-# VSMTool 数据字典（v1.0）
+# CHAGE and ASKA 数据字典（v1.0）
 
 本文档定义 SQLite 数据库实体表与 VSM 图谱 JSON 结构，覆盖 Phase 1 已实现字段以及 Phase 2–4 预留扩展表。
 

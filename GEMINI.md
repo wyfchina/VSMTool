@@ -1,9 +1,9 @@
-# VSMTool 项目规则
+# CHAGE and ASKA 项目规则
 
 > 本文件在 AI 助手于本项目下工作时自动加载（单文件上限 24KB），请保持精炼。
 
 ## 1. 项目简介
-- 项目名称：VSMTool
+- 项目名称：CHAGE and ASKA（简称 C&A；仓库名与安装目录沿用 VSMTool）
 - 项目背景：价值流图（VSM）分析、多方案对比与离散仿真本地 Web 平台（净室对标 SimVSM 核心能力，全开源离线运行）。
 - 主要技术栈：
   - 后端：Python 3.12（`C:\Users\吴一帆\AppData\Local\Programs\Python\Python312\python.exe`）+ FastAPI + SQLAlchemy + SQLite + openpyxl（纯 Python 标准库与零新增依赖，不依赖 numpy）

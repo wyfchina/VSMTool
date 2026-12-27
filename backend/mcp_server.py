@@ -1512,7 +1512,7 @@ ToolSpec = tuple[str, type[BaseModel], Callable[[Any], dict[str, Any]]]
 
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     "list_projects": (
-        "列出本地 VSMTool 数据库中的全部价值流项目、产品族、班次日历与方案摘要（含项目 ID 与方案 ID）。",
+        "列出本地 CHAGE and ASKA 数据库中的全部价值流项目、产品族、班次日历与方案摘要（含项目 ID 与方案 ID）。",
         ListProjectsIn,
         tool_list_projects,
     ),
@@ -1691,7 +1691,7 @@ def main() -> None:
     # 预先初始化数据库结构（含 WAL 与 busy_timeout）
     os.environ.setdefault("PYTHONUTF8", "1")
     init_db()
-    _log("VSMTool MCP server ready on stdio")
+    _log("CHAGE and ASKA MCP server ready on stdio")
 
     for raw_line in sys.stdin:
         line = raw_line.strip()

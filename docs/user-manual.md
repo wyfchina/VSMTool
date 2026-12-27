@@ -1,6 +1,8 @@
-# VSMTool 用户手册
+# CHAGE and ASKA 用户手册
 
-**版本适用范围**：VSMTool 本地 Web 平台（`new_faceplate` 分支，涵盖 Phase 1–3 核心分析模块及 Phase 4 零依赖本地 MCP Server）  
+**版本适用范围**：CHAGE and ASKA 本地 Web 平台（`new_faceplate` 分支，涵盖 Phase 1–3 核心分析模块及 Phase 4 零依赖本地 MCP Server）
+
+> **名称说明**：产品显示名称为 CHAGE and ASKA（简称 C&A）。安装目录、GitHub 仓库、环境变量、数据库文件名与导出包格式等标识沿用 VSMTool，下文仍会出现 `<VSMTool安装目录>`、`VSMTOOL_DB_PATH`、`output/vsmtool.db` 等写法。
 
 
 ---
@@ -18,7 +20,7 @@
 - [第 9 章 供应链韧性扰动分析（Resilience）](#第-9-章-供应链韧性扰动分析resilience)
 - [第 10 章 流动诊断（工厂物理学）](#第-10-章-流动诊断工厂物理学)
 - [第 11 章 数据交换、导出与持久化](#第-11-章-数据交换导出与持久化)
-- [第 12 章 AI 协同建模：VSMTool 本地 MCP Server](#第-12-章-ai-协同建模vsmtool-本地-mcp-server)
+- [第 12 章 AI 协同建模：CHAGE and ASKA 本地 MCP Server](#第-12-章-ai-协同建模chage-and-aska-本地-mcp-server)
 - [第 13 章 附录：计算公式速查、快捷键清单与常见问题](#第-13-章-附录计算公式速查快捷键清单与常见问题)
 
 ---
@@ -27,7 +29,7 @@
 
 ### 1.1 产品定位与架构特点
 
-**VSMTool** 是面向制造业与供应链价值流（Value Stream Mapping, VSM）分析的本地离线工作台，主要服务于以下场景：
+**CHAGE and ASKA（简称 C&A）** 是面向制造业与供应链价值流（Value Stream Mapping, VSM）分析的本地离线工作台，主要服务于以下场景：
 
 1. **价值流现状测绘（As-Is）与瓶颈识别**：绘制从供应商供料、库存缓冲、生产/组装工序到客户交付的完整物料流与信息流，自动计算客户节拍（Takt Time）、总前置期（PLT）、增值比（VA%）与工序负荷。
 2. **未来状态改善设计（To-Be）与多方案并排量化**：在同一项目内基于主基线派生多种改善方案，从静态指标和离散仿真两个维度对比改善收益。
@@ -38,7 +40,7 @@
 ```mermaid
 flowchart LR
     U["工艺/供应链工程师"] -->|浏览器操作| WEB["前端工作台 (React + React Flow + ECharts)"]
-    AI["支持 MCP 的 AI 客户端 (如 Claude Desktop / Cursor / Windsurf / Cline / Antigravity 等)"] -->|stdio JSON-RPC 2.0| MCP["VSMTool MCP Server (backend/mcp_server.py)"]
+    AI["支持 MCP 的 AI 客户端 (如 Claude Desktop / Cursor / Windsurf / Cline / Antigravity 等)"] -->|stdio JSON-RPC 2.0| MCP["CHAGE and ASKA MCP Server (backend/mcp_server.py)"]
     WEB -->|REST API| BE["后端计算引擎 (FastAPI + KPI / DES / VSM4 / Resilience)"]
     MCP -->|直接复用| BE
     BE -->|SQLAlchemy WAL 并发读写| DB["本地 SQLite (output/vsmtool.db)"]
@@ -47,7 +49,7 @@ flowchart LR
 ### 1.2 运行环境与启动服务
 
 - **运行环境**：Python 3.12+（需已安装 FastAPI、SQLAlchemy、Pydantic、openpyxl 等运行依赖）。前端产物构建后由 FastAPI 静态托管，单进程启动即可使用。
-- **启动命令**：进入 VSMTool 所在的安装目录（下文以 `<VSMTool安装目录>` 指代），执行：
+- **启动命令**：进入程序所在的安装目录（下文以 `<VSMTool安装目录>` 指代），执行：
 
 ```powershell
 python run_server.py
@@ -219,7 +221,7 @@ flowchart TD
 
 ### 4.1 15 类 VSM 图元速查表
 
-> **阅读导读**：VSMTool 将元素库划分为 5 个业务分组，建立图谱时应保证物理流向节点的连通性，注释与控制类节点用于补充调度规则或精益现场批注。
+> **阅读导读**：CHAGE and ASKA 将元素库划分为 5 个业务分组，建立图谱时应保证物理流向节点的连通性，注释与控制类节点用于补充调度规则或精益现场批注。
 
 | 分组 | 图元类型（`type`） | 中文名称 | 业务含义与核心参数 |
 | :--- | :--- | :--- | :--- |
@@ -695,9 +697,9 @@ flowchart TD
 
 ---
 
-## 第 12 章 AI 协同建模：VSMTool 本地 MCP Server
+## 第 12 章 AI 协同建模：CHAGE and ASKA 本地 MCP Server
 
-VSMTool 内置零第三方新增依赖的 **MCP（Model Context Protocol）Server**（[backend/mcp_server.py](../backend/mcp_server.py)）。AI 助手可通过该通道直接创建、编辑、校验、仿真与导出 VSM 模型，无需先手动整理 JSON 再点击浏览器导入。
+CHAGE and ASKA 内置零第三方新增依赖的 **MCP（Model Context Protocol）Server**（[backend/mcp_server.py](../backend/mcp_server.py)）。AI 助手可通过该通道直接创建、编辑、校验、仿真与导出 VSM 模型，无需先手动整理 JSON 再点击浏览器导入。
 
 ### 12.1 架构原理与零依赖特性
 
@@ -707,7 +709,7 @@ VSMTool 内置零第三方新增依赖的 **MCP（Model Context Protocol）Serve
 
 ### 12.2 通用 MCP 客户端接入配置与自检
 
-VSMTool 采用标准 `stdio` MCP 协议，适用于**所有支持本地 `stdio` MCP Server 的 AI 客户端与开发工具**（包括但不限于 Claude Desktop、Cursor、Windsurf、Cline、Continue、Cherry Studio、Antigravity 等）。
+CHAGE and ASKA 采用标准 `stdio` MCP 协议，适用于**所有支持本地 `stdio` MCP Server 的 AI 客户端与开发工具**（包括但不限于 Claude Desktop、Cursor、Windsurf、Cline、Continue、Cherry Studio、Antigravity 等）。
 
 在所用客户端的 MCP 配置文件中的 `mcpServers`（或同等服务列表字段）下新增 `"vsmtool"` 条目，并将占位符替换为实际的 Python 与安装目录路径（配置保存后重载或重启客户端生效）：
 
@@ -786,7 +788,7 @@ flowchart LR
 - **第一步（自然语言建图）**：你向 AI 描述产线信息（如“新建精密件产线：每天工作 450 分钟/班×2 班，日需求 500 件；包含原料仓 1500 件、CNC 加工 CT 75s、激光打标 CT 85s 与成品库 800 件”）。AI 调用 `create_vsm_project` 自动生成完整节点与连线并自动排好画布坐标，返回客户节拍（如 `108s`）、瓶颈工序及被标为 `estimate` 的估算项列表。
 - **第二步（派生改善方案）**：你确认后要求“在保留现状图的前提下，做一版未来图：把激光打标减到 60s 并用 300 件看板超市替代大缓存”。AI 先调用 `clone_alternative` 生成非主基线方案，再调用 `patch_alternative_graph` 修改节点参数并立即可见静态 PLT 与负荷降幅。
 - **第三步（仿真与对比验证）**：AI 分别调用 `run_discrete_simulation` 与 `compare_alternatives(include_simulation=true)`，用随机波动和故障条件核实实际吞吐提升，而不是直接把静态产能当作仿真结论。
-- **第四步（打开 Web 画布微调）**：当你需要进一步细调布局或查看动态图表时，只需在浏览器刷新 VSMTool 页面，即可从项目管理器或方案下拉框中看到 AI 新创建的项目与全部改善方案。
+- **第四步（打开 Web 画布微调）**：当你需要进一步细调布局或查看动态图表时，只需在浏览器刷新 CHAGE and ASKA 页面，即可从项目管理器或方案下拉框中看到 AI 新创建的项目与全部改善方案。
 
 ### 12.6 常见 MCP 排障要点
 
@@ -856,7 +858,7 @@ flowchart LR
 4. **默认端口 8090 被占用怎么办？**  
    启动时传入 `--port` 参数即可换用其他端口，例如：`python run_server.py --port 8095`。
 5. **需要同时建模多供应商合流，总前置期为什么没有把两条支线加起来？**  
-   在离散装配/汇合价值流中，两条并行供料支线同时运行，系统整体吞吐与订单交付取决于**最长关键路径**。VSMTool 会在时间梯上拆分显示每条支线并标出 `关键` 路径，但顶部汇总 PLT 严格按关键路径取值，避免虚增提前期。
+   在离散装配/汇合价值流中，两条并行供料支线同时运行，系统整体吞吐与订单交付取决于**最长关键路径**。CHAGE and ASKA 会在时间梯上拆分显示每条支线并标出 `关键` 路径，但顶部汇总 PLT 严格按关键路径取值，避免虚增提前期。
 6. **准交率 OTD 为什么和按期满足率不一样，有的记录还标着「旧口径结果」？**  
    OTD 的分母包含缺货需求，且客户节点配置了 `leadTimeThresholdHours` 时还要求前置期达标，因此 OTD 通常不高于按期满足率；当前口径可查看仿真面板 OTD 卡片与对比表上的标签（定义见 7.2）。标注「旧口径结果」的记录生成于口径修复之前，分母与判定规则与当前不同，建议重新运行仿真后再作比较。
 7. **静态可交付量为什么仍可能高于仿真实测，尤其在多品种混线时？**  

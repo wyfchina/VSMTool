@@ -345,7 +345,7 @@ def _get_alt_or_404(db: Session, alt_id: str) -> Alternative:
 
 @router.get("/health")
 def health_check() -> dict[str, str]:
-    return {"status": "ok", "service": "VSMTool", "phase": "3", "version": "1.0.0"}
+    return {"status": "ok", "service": "CHAGE and ASKA", "phase": "3", "version": "1.0.0"}
 
 
 # ---------- Projects ----------

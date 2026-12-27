@@ -4,7 +4,7 @@
 
 | 文档 | 说明 |
 | :--- | :--- |
-| [user-manual.md](./user-manual.md) | VSMTool 完整用户手册（含画布建模、静态指标与山积图、VSM 4.0、离散仿真、多方案对比、韧性分析及本地 MCP Server 专题） |
+| [user-manual.md](./user-manual.md) | CHAGE and ASKA 完整用户手册（含画布建模、静态指标与山积图、VSM 4.0、离散仿真、多方案对比、韧性分析及本地 MCP Server 专题） |
 | [solution-design.md](./solution-design.md) | 解决方案与四阶段架构设计说明（含 SimVSM 开源替代选型与 Phase 1–4 演进路线） |
 | [data-dictionary.md](./data-dictionary.md) | SQLite 表结构、图谱 JSON Schema、14 项仅记录字段、KPI 与仿真/韧性接口数据字典 |
 | [ui-modernization-plan.md](./ui-modernization-plan.md) | UI 现代化改版规划方案 |

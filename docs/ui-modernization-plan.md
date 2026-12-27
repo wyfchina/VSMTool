@@ -1,4 +1,4 @@
-# VSMTool 现代化 UI 改版方案
+# CHAGE and ASKA 现代化 UI 改版方案
 
 > 状态：3 期全部实施完成（对应代码已合入分支）。
 > 原型：`brain/.../vsmtool-ui-prototype.html`（基于 VALVE-X200 校准案例真实计算结果绘制）。

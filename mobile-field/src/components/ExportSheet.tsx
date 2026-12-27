@@ -28,7 +28,7 @@ export function ExportSheet({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mf-sheet-head">
-          <strong style={{ fontSize: 15 }}>导出交接至 VSMTool 桌面端</strong>
+          <strong style={{ fontSize: 15 }}>导出交接至 CHAGE and ASKA 桌面端</strong>
           <button type="button" className="mf-btn" onClick={onClose}>
             关闭
           </button>

@@ -1,7 +1,7 @@
 {
-  "name": "VSMTool 现场采集",
+  "name": "CHAGE and ASKA 现场采集",
   "short_name": "VSM采集",
-  "description": "VSMTool 第二主线：咨询师离线现场观察采集端（工序卡片、秒表测时、托盘快算与采证打包）",
+  "description": "CHAGE and ASKA 第二主线：咨询师离线现场观察采集端（工序卡片、秒表测时、托盘快算与采证打包）",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
