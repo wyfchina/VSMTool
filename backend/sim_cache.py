@@ -19,11 +19,13 @@ from backend.schemas import ProductOut, SimulationConfigIn, VsmGraph
 # 仿真语义版本：引擎口径发生变更（如 P0-1/P0-2 修复、P1-4 交付达成率口径修正、P2 欠交生命周期、
 # 装配合流改为按品种齐料、V1.1.1 半开统计窗口与流量守恒口径、V1.1.1 审核整改的缓冲到缓冲出界计量 /
 # 分位数置空 / 报废件独立 CT / BOM 独立子段零件单位、V1.2 T2.0 缓冲到缓冲转移后触发下游工序投料、
-# V1.2 T2.2 工序到达 / 在机有效耗时 / 离去间隔在线变异系数、V1.3 T3.1 CONWIP 通行卡门控）
+# V1.2 T2.2 工序到达 / 在机有效耗时 / 离去间隔在线变异系数、V1.3 T3.1 CONWIP 通行卡门控、
+# 审计 1227 整改 Batch A：预热期不再静默截断、欠交完成率按未舍入合计判定、空队列不再记 100%、
+# 制造边界在制品峰值全路径刷新、零 CT / 极端报废良率不再静默兜底）
 # 时递增，使旧缓存自动失效。
 # 与 backend.schemas.FLOW_BASIS_CURRENT（流动统计口径标识）职责不同、编号不要求同步：
 # 引擎实现语义变化只递增本版本号，统计口径标识保持不变（如 V1.2 / V1.3 只改引擎不改计量口径）。
-SIM_ENGINE_VERSION = "v1.3-conwip-control"
+SIM_ENGINE_VERSION = "v1.3.1-sweep-boundary-audit-fix"
 
 
 def build_sim_fingerprint(

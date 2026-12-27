@@ -205,7 +205,9 @@ def _resolve_process_product_entries(
 ) -> tuple[float, float, dict[str, float]]:
     """若节点维护多产品明细表，按流经产品需求权重计算加权平均 CT 与良率，并输出各产品 CT 拆分。"""
     base_ct = max(0.0, _to_float(data.get("cycleTimeSec"), 0.0))
-    base_yld = min(100.0, max(1.0, _to_float(data.get("yieldPct"), 100.0)))
+    # 整改 A5（P1-06）：良率下限由 1% 放宽到 0——良率 0 必须真实反映为「无合格产出」，
+    # 不能再被静默抬到 1%（静态产能随之置 0，见 _node_good_yield_degenerate）
+    base_yld = min(100.0, max(0.0, _to_float(data.get("yieldPct"), 100.0)))
     entries = data.get("productEntries")
     if not isinstance(entries, list) or not entries:
         return base_ct, base_yld, {}
@@ -229,7 +231,7 @@ def _resolve_process_product_entries(
         if not pname:
             continue
         rct = max(0.0, _to_float(row.get("cycleTimeSec"), base_ct))
-        ryld = min(100.0, max(1.0, _to_float(row.get("yieldPct"), base_yld)))
+        ryld = min(100.0, max(0.0, _to_float(row.get("yieldPct"), base_yld)))
         if routed_weight_map and pname in routed_weight_map:
             rw = max(1e-6, routed_weight_map[pname])
         else:
@@ -403,6 +405,9 @@ def _estimate_node_static_cap(
             else avail_sec
         )
         co_unit = co / (batch * machines) if co > 0 else 0.0
+        # 整改 A5（P1-06）：良率 ≤ 0 或报废率 ≥ 100% 时静态产能为 0（并避免 yld = 0 除零）
+        if _node_good_yield_degenerate(data, yld_pct):
+            return 0.0
         eff = (max(0.1, ct) / (machines * uptime * yld)) + co_unit
         f_sec = _resolve_foreign_occupancy_sec(data, n_avail, machines, uptime, yld)
         rem_avail = max(0.0, n_avail - f_sec)
@@ -943,8 +948,19 @@ def _product_yield_pct(data: dict, aliases: set[str], fallback_pct: float) -> fl
     if isinstance(entries, list):
         for row in entries:
             if isinstance(row, dict) and str(row.get("productName") or "").strip() in aliases:
-                return min(100.0, max(1.0, _to_float(row.get("yieldPct"), fallback_pct)))
+                return min(100.0, max(0.0, _to_float(row.get("yieldPct"), fallback_pct)))
     return fallback_pct
+
+
+def _node_good_yield_degenerate(data: dict, yield_pct: float) -> bool:
+    """整改 A5（P1-06）：良率 ≤ 0 或报废率 ≥ 100% 的工序不产出任何合格品。
+
+    这类退化节点的静态日产能必须为 0（同时避免除零），不能再被 1% / 5% 的静默下限
+    抬成看似可用的产能；0 < 良率 < 100% 的既有静态语义保持不变。
+    """
+    if yield_pct <= 0.0:
+        return True
+    return _to_float(data.get("scrapRatePct"), 0.0) >= 100.0
 
 
 def _node_label(node: VsmNode) -> str:
@@ -1318,7 +1334,12 @@ def calculate_vsm_kpis(
 
             net_process_sec = ct / machines
             changeover_per_unit_sec = co / (batch * machines) if co > 0 else 0.0
-            effective_cycle_sec = (ct / (machines * uptime * yld)) + changeover_per_unit_sec
+            if _node_good_yield_degenerate(data, yield_pct):
+                # 整改 A5（P1-06）：良率 ≤ 0 或报废率 ≥ 100% 的工序不产出合格品 → 有效周期置 0，
+                # 静态日产能随之为 0（同时避免 yld = 0 除零）
+                effective_cycle_sec = 0.0
+            else:
+                effective_cycle_sec = (ct / (machines * uptime * yld)) + changeover_per_unit_sec
             loss_sec = max(0.0, effective_cycle_sec - net_process_sec - changeover_per_unit_sec)
             foreign_sec = _resolve_foreign_occupancy_sec(data, node_avail_sec, machines, uptime, yld)
             foreign_load_pct = (foreign_sec / node_avail_sec) * 100.0 if node_avail_sec > 0 else 0.0
@@ -2273,6 +2294,17 @@ def validate_vsm_graph(
                         node_id=node.id,
                         code="zero_cycle_time",
                         message=f"工序「{label}」周期时间 CT ≤ 0，请核对节拍参数",
+                    )
+                )
+            # 整改 A5（P1-06）：良率 ≤ 0 或报废率 ≥ 100% 时静态产能按 0 计，显式告警而不是静默兜底
+            _yld_pct = _resolve_process_product_entries(node.data, None)[1]
+            if _node_good_yield_degenerate(node.data, _yld_pct):
+                warnings.append(
+                    ValidationWarningOut(
+                        severity="error",
+                        node_id=node.id,
+                        code="zero_good_yield",
+                        message=f"工序「{label}」良率 ≤ 0 或报废率 ≥ 100%，不产出任何合格品，静态产能按 0 计",
                     )
                 )
         elif node.type == "supermarket":

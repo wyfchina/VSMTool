@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 NodeType = Literal[
     "supplier",
@@ -25,6 +25,27 @@ NodeType = Literal[
     "worker_pool",
 ]
 FlowKind = Literal["push", "pull", "fifo", "transport", "info_electronic", "info_manual"]
+
+
+def _reject_bool_for_int(value: object, field_name: str) -> object:
+    """整数字段的前置校验（整改 B4 / P1-09）：布尔值不得当作整数。
+
+    ``True`` / ``False`` 不能当复制次数、随机种子或任何上限；其余输入交给 Pydantic 常规校验。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} 必须是整数，不能传入布尔值")
+    return value
+
+
+def _strict_int(value: object, field_name: str) -> object:
+    """扫描上限类整数字段的前置校验（整改 B4 / P1-09）：只接受 JSON 整数。
+
+    显式拒绝布尔值、字符串与小数（含 ``3.0``），不做任何隐式转换——与
+    ``normalize_wip_sweep_points`` 的「不截断、不强制转换」口径一致。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} 必须是整数（不接受布尔值、字符串或小数）")
+    return value
 
 
 class Position(BaseModel):
@@ -434,6 +455,12 @@ class SimulationConfigIn(BaseModel):
     wip_cap_mode: Literal["none", "conwip"] = "none"
     wip_cap_units: float | None = Field(default=None, gt=0.0, le=1_000_000.0)
 
+    @field_validator("replications", "base_seed", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: object, info: ValidationInfo) -> object:
+        """整改 B4（P1-09）：布尔值不得混入整数字段（REST / MCP / 扫描共用同一入口模型）。"""
+        return _reject_bool_for_int(value, info.field_name)
+
     @model_validator(mode="after")
     def _require_cap_units_for_conwip(self) -> "SimulationConfigIn":
         """V1.3 T3.1 复审整改：启用 CONWIP 必须给出正数上限，禁止静默退化为关闭。
@@ -445,6 +472,18 @@ class SimulationConfigIn(BaseModel):
                 "启用 CONWIP 受控投料（wip_cap_mode='conwip'）时必须提供 wip_cap_units"
                 "（制造边界内在制品上限，正数）"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _require_warmup_before_sim_end(self) -> "SimulationConfigIn":
+        """整改 A3（P1-03）：预热期必须严格短于总仿真期。
+
+        引擎不再把 ``warmup_days`` 静默截断到 ``sim_days * 0.8``（那会把统计窗口悄悄拉长到
+        预热期内，窗口天数与合格产出数对不上）。此处是唯一入口校验；绕过 Pydantic 的调用方
+        由 ``backend/sim_engine.py`` 显式抛 ``ValueError``。
+        """
+        if self.warmup_days >= self.sim_days:
+            raise ValueError("预热天数必须小于总仿真天数")
         return self
 
 
@@ -563,6 +602,15 @@ class ReplicationSummaryOut(BaseModel):
     p95_lead_time_days: float
     avg_wip: float
     service_level_pct: float
+    # 整改 A1（P0-01）：单次复制的制造边界口径（未舍入），扫描与诊断共用同一份数据。
+    # 全部为可选字段，历史 JSON 缺失时保持 None / 0，不影响既有消费者。
+    mfg_throughput_per_day: float | None = None
+    # 合格离界件观测均值；无合格观测样本时回退全部观测样本均值；仍无样本为 None
+    mfg_avg_ct_days: float | None = None
+    # 观测样本 P95（优先合格样本）；无观测样本（含停滞）时为 None
+    mfg_p95_ct_days: float | None = None
+    mfg_ct_sample_count: int = 0
+    mfg_lead_time_basis: Literal["observed", "inferred_littles_law", "no_output"] | None = None
 
 
 class DailySimPointOut(BaseModel):
@@ -649,6 +697,27 @@ class SimulationResultOut(BaseModel):
     backorder_fulfilled_units: float | None = None
     backorder_avg_delay_days: float | None = None
     backorder_p95_delay_days: float | None = None
+    # 整改 A2（P1-01）：欠交发生 / 补交完成的未舍入整数合计（跨复制），完成率据此原值判定；
+    # 历史结果缺失时为 None（此时扫描层才回退到均值展示字段）
+    backorder_created_total: int | None = None
+    backorder_fulfilled_total: int | None = None
+    # 整改 A2（P1-02）：宽限期队列口径的入样需求数与已交付数（跨复制整数合计）。
+    # 入样需求为 0 时 final_delivery_rate_cohort_pct 必须为 None（证据不足），不得记 100%。
+    backorder_cohort_demand_total: int | None = None
+    backorder_cohort_delivered_total: int | None = None
+    # Batch B 复审补丁：交付类目标的未舍入整数合计（跨复制）。扫描层据此按原值比较
+    # 即时满足率 / 按期率，避免展示字段的 2 位小数舍入翻转阈值结论；
+    # 历史结果缺失时为 None（此时扫描层回退到展示字段）。
+    demand_events_total: int | None = None
+    fulfilled_demand_total: int | None = None
+    on_time_events_total: int | None = None
+    # 整改 A4（P0-02）：统计窗口期初 / 期末成品库存与净消耗（跨复制均值，件）。
+    # 净消耗 = max(0, 期初 − 期末)；用于识别「靠吃掉期初成品库存暂时达标」的扫描点。
+    fg_wip_window_start: float | None = None
+    fg_wip_window_end: float | None = None
+    fg_net_drawdown_units: float | None = None
+    # 整改 A4（P0-02）：窗口内因消耗期初成品库存看似达标，稳态产能不足以长期支撑
+    sustained_capacity_warning: bool = False
     # V1.1 工厂物理学：flow_metrics_basis 标记边界统计口径
     # （"v1.1.1_half_open_conservation" / 旧 V1.1 "v1.1_boundary_aligned" / "legacy_buffer_only"）
     flow_metrics_basis: str = "legacy_buffer_only"
@@ -866,10 +935,18 @@ class WipSweepRequest(BaseModel):
         description="各扫描点共用的仿真参数；wip_cap_mode 必须保持 none（每个扫描点由引擎统一设置 conwip 与上限）",
     )
 
-    @field_validator("wip_points")
+    @field_validator("wip_points", mode="before")
     @classmethod
-    def _validate_wip_points(cls, value: list[int] | None) -> list[int] | None:
-        return normalize_wip_sweep_points(value)
+    def _validate_wip_points(cls, value: object) -> list[int] | None:
+        """整改 B4（P1-09）：在 Pydantic 隐式类型转换之前按共享口径校验扫描点。
+
+        ``mode="before"`` 保证 ``[true]`` / ``["3"]`` / ``[3.0]`` / ``[3.5]`` 原样进入
+        ``normalize_wip_sweep_points`` 并被显式拒绝，而不是先被转换成 1 / 3 / 3 再通过校验；
+        REST（422）、MCP（结构化错误）与引擎直接调用因此得到同一套拒绝口径。
+        """
+        if value is not None and not isinstance(value, list):
+            raise ValueError("wip_points 必须是整数数组（不接受布尔值、字符串或小数）")
+        return normalize_wip_sweep_points(value)  # type: ignore[arg-type]
 
 
 class WipSweepPointOut(BaseModel):
@@ -880,11 +957,15 @@ class WipSweepPointOut(BaseModel):
     # 停滞点不计入推荐区间，也不得当作有效产能
     stalled: bool = False
     # 多次复制的均值与 95% 置信区间半宽（t_{0.975, n-1}，n 为复制数）
+    # 整改 A1（P0-01 / P2-02）：全部取自制造边界口径；有效样本不足 2 次复制时置信区间为 None
+    # （严禁记 0.0），无观测样本（如停滞点）时 CT 均值 / P95 为 None。
     th_mean: float
-    th_ci95: float
-    ct_mean_days: float
-    ct_ci95_days: float
-    ct_p95_days: float
+    th_ci95: float | None = None
+    ct_mean_days: float | None = None
+    ct_ci95_days: float | None = None
+    ct_p95_days: float | None = None
+    # CT 均值的来源：observed（有观测样本）/ inferred_littles_law（无样本）/ no_output（无产出）
+    ct_lead_time_basis: Literal["observed", "inferred_littles_law", "no_output"] = "observed"
     # 制造边界时间平均在制品（与 W_0 同口径）
     avg_wip_observed: float
     service_level_pct: float
@@ -898,11 +979,30 @@ class WipSweepPointOut(BaseModel):
     backorder_clear_rate_pct: float | None = None
     # 欠交未清：启用补交口径目标且欠交完成率低于门槛；不计入推荐区间
     backorder_incomplete: bool = False
+    # 整改 A2（P1-02）：宽限期队列入样需求数（各复制均值）；为 0 表示证据不足
+    backorder_cohort_demand_units: float | None = None
+    # 启用补交目标且入样需求为 0：该点不得进入推荐区间（证据不足）
+    backorder_cohort_insufficient: bool = False
+    # 整改 A4（P0-02）：成品库存期初 / 期末与净消耗（件），以及稳态产能不足警示
+    fg_wip_window_start: float | None = None
+    fg_wip_window_end: float | None = None
+    fg_net_drawdown_units: float | None = None
+    sustained_capacity_warning: bool = False
     bottleneck_label: str | None = None
     bottleneck_util_pct: float = 0.0
     # CONWIP 回执：通行卡占用峰值 / 入口被拦截次数（用于判断上限是否吃紧）
     conwip_active_max_units: float | None = None
     conwip_blocked_starts: float | None = None
+    # 整改 C2（R2-02）：后端统一达标结论与未通过原因。meets_targets 与推荐筛选 _meets(idx)
+    # 严格共用同一份判定结果（前端直接消费，不再拿舍入后的展示百分数重算）；
+    # 历史结果缺字段时为 None，前端回退到本地重算。
+    meets_targets: bool | None = None
+    # 未通过时的简洁中文原因；展示百分数因四舍五入看似达标而未舍入原值不足时（如 94.996% < 95%），
+    # 原因中显式带出 3 位小数原始率与分子 / 分母。通过时为 None。
+    reject_reason: str | None = None
+    # 整改 C6（R2-06）：CT 观测样本来源——good_only（合格离界样本）/ all_exits_fallback
+    # （无合格样本时回退全部离界样本，含报废件，不得当作客户产品流动时间）/ none（无样本）
+    ct_sample_scope: Literal["good_only", "all_exits_fallback", "none"] = "none"
 
 
 class WipSweepRecommendationOut(BaseModel):
@@ -947,6 +1047,12 @@ class WipSweepApplyRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     recommended_wip_cap: int = Field(ge=1, le=1_000_000)
     description: str = ""
+
+    @field_validator("recommended_wip_cap", mode="before")
+    @classmethod
+    def _strict_recommended_wip_cap(cls, value: object) -> object:
+        """整改 B4（P1-09）：一键建方案的推荐上限同样只接受整数（拒绝布尔 / 字符串 / 小数）。"""
+        return _strict_int(value, "recommended_wip_cap")
 
 
 # ---------- Phase 3: VSM 4.0 Information Flow Diagram ----------
@@ -1062,6 +1168,12 @@ class ResilienceRequest(BaseModel):
     # P2 欠交生命周期：默认开启；关闭即回到「缺货即丢单」，既有韧性数值不变
     enable_backorder: bool = True
 
+    @field_validator("replications", "base_seed", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: object, info: ValidationInfo) -> object:
+        """整改 C4（R2-04）：布尔值不得当作复制次数 / 随机种子（与仿真配置同一口径）。"""
+        return _reject_bool_for_int(value, info.field_name)
+
 
 class ResilienceDayPointOut(BaseModel):
     day: int
@@ -1159,6 +1271,12 @@ class ResilienceCompareRequest(BaseModel):
     enable_rework: bool = False
     enable_backorder: bool = True
     strategies: list[ResilienceStrategySpec] = Field(default_factory=_default_resilience_strategies)
+
+    @field_validator("replications", "base_seed", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: object, info: ValidationInfo) -> object:
+        """整改 C4（R2-04）：布尔值不得当作复制次数 / 随机种子（与仿真配置同一口径）。"""
+        return _reject_bool_for_int(value, info.field_name)
 
 
 class ResilienceStrategyItemOut(BaseModel):
@@ -1388,6 +1506,10 @@ class CurveApplicabilityOut(BaseModel):
     reasons: list[str] = Field(default_factory=list)
     # 最长无合流 / 无分支串联子段的首尾节点 ID，前端可一键切换到该子区间
     suggested_subrange: list[str] | None = None
+    # 整改 C6（R2-06）：受限拓扑下 force_curves=True 实际输出外推曲线时的专门警告。
+    # 通用「受限 / 不适用」原因不足以说明本次曲线是显式强制外推，故单独标记。
+    forced_extrapolation: bool = False
+    forced_warning: str | None = None
 
 
 class BenchmarkAtWipOut(BaseModel):

@@ -747,7 +747,7 @@ class FlowBoundarySimStatsOut(BaseModel):
     - **阶段边界（S2）**：T3.2 只提供 REST API，**不**具备完整用户界面；前端「WIP 控投实验」面板在 T3.3，MCP 工具、用户手册章节与端到端测试在 T3.4。
     - **作业状态边界（N2）**：`_WIP_SWEEP_JOBS` 为进程内存字典 —— 服务重启后作业消失、多进程部署无法共享、扫描结果不恢复；当前定位为本地分析工具，不是持久化后台任务系统（用户手册章节随 T3.4 补充）。
     - **校验规则一致性（N1，不阻塞）**：API 与引擎两处保持同一套边界数值（1~1_000_000、最多 30 点、整数）；提取共享纯校验函数留待后续，避免跨模块耦合。
-    - **前端需明示（T3.3）**：推荐上界是裕度值（`ceil(low × 1.2)` 与扫描表下一档取较紧者），**不一定是已实际仿真的扫描点**。
+    - **前端需明示（T3.3）**：推荐上界是裕度值（`ceil(low × 1.2)` 与扫描表下一档取较紧者），**不一定是已实际仿真的扫描点**。**（2026-12-27 audit1227 整改 A4 起已废止：上界只沿连续达标的已测点向上取，遇到首个停滞 / 不达标点立即停止，且不超过 20% 缓冲裕度与扫描上限，上界一定是已测且达标的点。）**
     - **验证**：`ruff check backend tests` 全绿；`test_t32_*` **9 项全绿**（8 + 本轮 1）；全量 `pytest` **219 项全绿**（218 + 本轮 1）。本轮仍无前端改动。
 
 #### `T3.3` 前端「WIP 控投实验」同图对比与一键建方案
@@ -761,7 +761,7 @@ class FlowBoundarySimStatsOut(BaseModel):
   - **表单**：目标交付达成率（默认 95）、目标按期交付率（可空）、WIP 上限扫描点（文本，逗号/空格/中文标点分隔整数，留空按 $W_0$ 倍数自动生成）、仿真天数 20 / 预热 3 / 蒙特卡洛 5、三个开关（随机故障 / 返工 / 欠交补交）、折叠「高级配置」（`ct_cv` 0.1、`mttr_min` 20、`base_seed` 42）。
   - **前端校验与后端边界一致**：0~100；扫描点须为 1~1_000_000 整数且 ≤ 30 个；`sim_days` 1~90；`warmup` 0~30 且 < `sim_days`；`replications` 1~30 整数；`ct_cv` 0~0.5；`mttr` 1~480；`base_seed` 0~1e6 整数；问题以 `deviation-banner is-warning` 列表展示并禁用开始按钮。
   - **异步**：启动返回 202 → 每 400ms 轮询至 `completed / cancelled / failed`（`jobIdRef` + `mountedRef` 防泄漏，切换方案清空结果）；取消调 `cancelWipSweepJob`；进度条复用 `.sim-progress-wrap/-meta/-track/-fill`。
-  - **口径诚实性**：扫描固定按制造边界 → 当前诊断边界非制造边界时警告且**不叠加理论曲线**；画布 `dirty` 时警告并禁用开始；横轴为在制品，扫描点取 `avg_wip_observed`；推荐阴影区按 `wip_cap_low..high` **上限刻度**绘制并明示「实测在制品 ≤ 上限」；停滞点单独 scatter、标灰、不计入推荐；推荐上界注明是裕度值、**不一定是已仿真点**；不可达标时只给 `reason`、不给数字。
+  - **口径诚实性**：扫描固定按制造边界 → 当前诊断边界非制造边界时警告且**不叠加理论曲线**；画布 `dirty` 时警告并禁用开始；横轴为在制品，扫描点取 `avg_wip_observed`；推荐阴影区按 `wip_cap_low..high` **上限刻度**绘制并明示「实测在制品 ≤ 上限」；停滞点单独 scatter、标灰、不计入推荐；推荐上界注明是裕度值、**不一定是已仿真点**（**2026-12-27 audit1227 整改 A4 起已废止，上界改为连续达标的已测点**）；不可达标时只给 `reason`、不给数字。
   - **图表**：理论三曲线沿用 `FlowBenchmarkChart` 配色（`#16a34a` / `#2563eb` / `#dc2626`）；扫描实测线 `#0f766e`、现状点 `#7c3aed`；`markLine` 画 $W_0$ 与客户需求、`markArea` 画推荐区间；模式切换（吞吐–在制品 / 流动时间–在制品）；CI 与均值按 `unit`（件/天 ↔ 件/小时）与 `pickTimeUnit` 换算；横轴「扫描范围 / 全量程」切换（默认 `xMax = max(1, scanMaxX × 1.25)`，`scanMaxX = max(各点 avg_wip_observed, wip_cap_low, wip_cap_high)`，理论曲线保留一个越界点让线段画到右缘被裁）。
   - **95% 置信带用 `custom` 多边形**（`encode {x: 0, y: [1, 2]}`，`renderItem` 仅在 `dataIndex === 0` 返回上下界围成的 polygon，`silent` + `clip`），**不用 `stack` + `areaStyle`**：值轴上堆叠面积实测会把带状多边形延伸到坐标区右缘、堆叠不生效导致纵轴按未堆叠值取上限，全量程模式下扫描线横坐标还被放大约 283 倍；已在独立实验页用「仅两条 CI 系列」最小复现并与 `custom` 方案对照确认。
   - **两处坐标区收敛**：现状点超出当前横轴范围时不入图（否则会把纵轴撑大），改由图下文字提示；全量程模式下隐藏推荐区间标签（区间仅剩几像素、标签会被裁出坐标区），改由上方推荐横幅说明。
@@ -770,7 +770,7 @@ class FlowBoundarySimStatsOut(BaseModel):
   - **验证**：`npm run build`（`tsc -b && vite build`）零错误；临时 Playwright 用例 3 项全绿（扫描 → 结果表 → 同图 → 一键建方案；非法扫描点拦截 + 运行中取消；悬停扫描点提示含上限与置信区间）。**端到端测试按计划属 T3.4，本轮临时用例不提交。**
   - **独立复审（2026-12-23；结论「有条件通过：可提交 T3.3，可进入 T3.4；T3.4 完成前不视为完整 V1.3 发布版」）**：
     - **规范轴 0 阻塞**：中文业务语言为主，技术字段集中在高级配置 / 提示区；类型、API 客户端、组件接入关系清晰；无新增 Python 依赖、无明显资源释放问题；`mountedRef` / `jobIdRef` 已防卸载后继续更新；无阻塞构建的 TypeScript 问题。
-    - **规格轴 0 阻塞**：表单边界与后端一致、扫描点分隔符、画布 `dirty` 禁用开始、非制造边界提示并隐藏理论曲线、400ms 轮询 / 取消 / 失败提示 / 切换方案清空结果、停滞点标灰不计入推荐、推荐区间按上限刻度并注明上界可能非已仿真点、不可达标只给原因、一键建方案只用下限且不改源方案、置信带 `custom` 多边形、现状点超范围不入图、全量程隐藏区间标签、提示框含上限与置信区间 —— 均已核对落实。
+    - **规格轴 0 阻塞**：表单边界与后端一致、扫描点分隔符、画布 `dirty` 禁用开始、非制造边界提示并隐藏理论曲线、400ms 轮询 / 取消 / 失败提示 / 切换方案清空结果、停滞点标灰不计入推荐、推荐区间按上限刻度并注明上界可能非已仿真点（**该表述已由 2026-12-27 audit1227 整改 A4 覆盖：上界改为连续达标的已测点**）、不可达标只给原因、一键建方案只用下限且不改源方案、置信带 `custom` 多边形、现状点超范围不入图、全量程隐藏区间标签、提示框含上限与置信区间 —— 均已核对落实。
     - **留到 T3.4 的两项（不阻塞 T3.3）**：① 非制造边界时现状点仍可能与制造边界扫描点同图（图例未标明其属交付 / 自定义边界，存在跨边界误读风险）→ 建议非制造边界时隐藏现状点，或把图例改为「当前交付边界实际」等明确名称；② 切换方案只清空前端结果、未主动取消旧作业，扫描线程池仅 1 个工作线程，长任务可能继续占用 → 建议切换方案时对旧作业做一次尽力取消。
     - **验证证据边界**：复审为静态复核（开发计划、组件、类型、API、现有 `frontend/e2e` 目录），未独立重跑 `npm run build` 与 Playwright；`frontend/e2e` 中暂无正式 T3.3 测试文件（临时用例已删除），与「正式 E2E 属 T3.4」的安排一致。
     - **提交注意**：`docs/factory_phy.md` 为已有未跟踪文件，**不得**纳入 T3.3 提交。
@@ -852,6 +852,43 @@ class FlowBoundarySimStatsOut(BaseModel):
 - **文档同步**：手册 7.3（口径表 + 宽限期队列口径说明）、10.9（表单 / 判定 / 结果表）、12.3（MCP 工具入参与返回）、13.1（公式速查）；`.agents/skills/vsmtool-modeling/SKILL.md` 扫描实验读法。
 - **本轮改动文件**：`backend/sim_engine.py`、`backend/schemas.py`、`backend/factory_physics.py`、`backend/routes.py`、`backend/mcp_server.py`、`frontend/src/components/WipSweepPanel.tsx`、`frontend/src/types/vsm.ts`、`frontend/e2e/wip-sweep.spec.ts`、`tests/test_backorder_sweep_target.py`、`tests/test_mcp_server.py`、`docs/user-manual.md`、`frontend/e2e/README.md`、`.agents/skills/vsmtool-modeling/SKILL.md`、本计划。
 - **本轮 DoD 核验（2026-12-24）**：`ruff check backend tests` 全绿；全量 `pytest` **236 项全绿**（222 + 本轮新增 14 项，无失败无跳过）；`npm run build` exit 0（仅既有 ECharts / ELK 大包体积提示）；`npm run typecheck:e2e` exit 0；`npm run e2e:fast` **27 条全绿**（2.5 分钟，含本轮新增 1 条）；`git status -- data` 为空；`pyproject.toml` 零改动；`docs/factory_phy.md` 仍为用户自有未跟踪文件，未触碰。**完成后停下等待用户确认或独立复审；独立复审通过后，经用户要求提交并 push。**
+
+---
+
+#### `audit1227 整改` 第三方独立验证缺陷整改（Batch A / Batch B；2026-12-27；代码完成，未提交）
+
+- **背景**：2026-12-27 第三方独立验证判定不通过（3×P0、9×P1、4×P2，共 16 项）。任务单与验收标准见 `docs/factory-physics-remediation-plan.md`；取证日志保留在 `output/verify_tmp/audit1227/`（**不得删除**）。本轮**不 commit、不 push**，既有 24 个品牌更名文件不回滚、不混提。
+- **Batch A（Task A1 ~ A6）**：
+  - A1（P0-01 / P2-02）：扫描全口径统一按**制造边界**计量（与测量标记无关）；单次复制或有效复制 < 2 时置信区间置空（不再显示 `± 0`）。
+  - A2（P1-01 / P1-02）：欠交完成率改按未舍入整数合计判定（`28/35 = 80%` 精确覆盖）；宽限期队列入样为 0 时判「证据不足」，不得记 100%。
+  - A3（P1-03）：预热期不再被静默截断到 80%。
+  - A4（P0-02 / P0-03）：新增期初 / 期末成品库存与净消耗识别「靠吃期初库存暂时达标」的扫描点（`sustained_capacity_warning`）；推荐区间排除停滞点，上界只沿**连续达标的已测点**向上取且不超过 20% 缓冲裕度与扫描上限。
+  - A5（P1-05 / P1-06）：CONWIP 通行卡峰值全路径刷新（G5 峰值 8.5）；零 CT / 极端报废等无效工艺参数护栏（静态侧报废仅退化情形置零）。
+  - A6：仿真缓存版本号升级（`SIM_ENGINE_VERSION`），旧缓存失效。
+- **Batch A 复审补丁（用户确认后落地）**：
+  1. 推荐不可达原因分支重排：全部停滞优先 → **仅当 `any(p.sustained_capacity_warning)` 时**才输出「短期统计窗口内…暂时达标」→ 稳态产能不足且无任何点达标时直接报产能不足 → 证据不足 → 需求超产能 → 欠交未清 → 最高点未达标。
+  2. `backorder_cohort_insufficient` 仅在 `target_final_delivery_rate_pct is not None` 且入样为 0 时置 `True`（与 `backorder_incomplete` 对齐）。
+  3. 三项交付目标统一按**未舍入原值**比较：`SimulationResultOut` 新增可选整数字段 `demand_events_total` / `fulfilled_demand_total` / `on_time_events_total`（默认 `None` 保历史兼容，缺字段时回退展示字段）。
+- **Batch B（Task B1 ~ B5）**：
+  - B1（P1-04）：`_longest_serial_segment` 由「最长串联子段」改为**闭环复核**——新增 `_node_on_cycle` / `_serial_benchmark_excluded_nodes` / `_serial_chain_candidates` / `_is_pure_serial_sub_boundary`，排除装配合流、环上节点与绑定超载共享工人池的节点，对每个候选用真实子边界 + `_assess_applicability(..., allow_suggestion=False)` 复核，**只返回首个复核非 `restricted` 的子段，否则 `None`**（前端：无建议时不给按钮，改为中文说明）。
+  - B2（P1-07）：利特尔法则补全四象限判定，`err <= 5%` 一律不得误判 `inconsistent`。
+  - B3（P1-08）：`_resolve_cv0` 统一为「先过滤 `x > 0` 且有限，过滤后 ≥ 3 条即按样本标准差 ÷ 均值」，唯一取值顺序为有效秒表样本 → 手工 `processCtCv` → 仿真配置 / 默认 0.10；前端徽章始终显示实际生效来源与数值。
+  - B4（P1-09）：`wip_points` / `recommended_wip_cap` 严格整数校验（拒绝 `bool` / 字符串 / 浮点），REST 422、MCP 结构化错误、引擎 `ValueError` 三入口一致。
+  - B5（P2-01 / P2-03 / P2-04）：扫描 `notes` 改为纯中文业务表述（不再暴露 `avg_wip_observed` / `service_level_pct` / `final_delivery_rate_pct` / `proc_unit_factor` 与 `W_0` / `r_b` 符号），件/小时视图下说明与原因单位同步换算，完整 $CT_q$ 表达式与英文符号收进「查看技术细节」折叠区；`backend/routes.py` 新增 `WIP_SWEEP_MAX_PENDING = 10` 与原子计数，超限返回 HTTP 429；MCP `DiagnoseFlowPhysicsIn` 新增 `force_curves`（`include_curves` 只控制序列化，不再隐式绕过受限门禁）。
+- **口径与断言登记（供复审核对）**：
+  - **推荐原因保留 `r_b` 符号**：既有 golden 用例 `test_t32_sweep_reports_unachievable_when_demand_exceeds_rb` 断言 `reason` 含 `r_b`；按「不修改既有断言迁就新口径」的红线保留该业务符号（面板快照条同样展示 `W₀ / r_b`），去符号化只作用于 `notes`。
+  - Batch A 已认可的三处断言 / 口径变更维持：`wip_cap_high` 断言 12 → 10、`tests/test_p2_backorder.py` 引擎版本串同步、`frontend/e2e/wip-sweep.spec.ts` 首条用例目标 95% → 80%。
+  - 用户拍板维持现状两项：零 CT（缺失或 ≤ 0 且无明细正 CT 均拒绝）、静态侧报废（仅退化情形置零）。
+- **文档同步**：`docs/user-manual.md`（10.5 建议子段读法、10.6 CV₀ 唯一取值顺序、10.9 推荐上界与排队上限、12.3 两个 MCP 工具入参）、`docs/data-dictionary.md`（工序节点 `fieldCtSamplesSec` / `processCtCv`；仿真响应补历史纯缓冲口径、三边界字段、交付类整数合计、成品净消耗、CONWIP 通行卡与补交队列字段）、`.agents/skills/vsmtool-modeling/SKILL.md`（`force_curves`、受限子段复核口径、空置信区间、推荐上界、严格整数）、`frontend/e2e/README.md`（移除写死的后端用例计数、更新为 34 条与新增坑位）、本计划（标注 T3.2 / T3.3 已废止的「上界是裕度值」表述）。
+- **测试**：新增 `tests/test_remediation_audit1227.py`（17 条：Batch A 9 条 + Batch B 7 条 + 1 条历史旧 JSON 回归），并向 `frontend/e2e/flow-diagnostics.spec.ts`（+3）与 `frontend/e2e/wip-sweep.spec.ts`（+1）追加 Batch B 断言。
+- **本轮 DoD 核验（2026-12-27，串行执行，原始退出码）**：
+  - `pytest -q` → **253 passed**，exit 0；
+  - `ruff check backend tests` → All checks passed，exit 0；
+  - `frontend`: `npm.cmd run build` → exit 0（仅既有 ECharts / ELK 大包体积提示）；
+  - `frontend`: `npm.cmd run typecheck:e2e` → exit 0；
+  - `frontend`: `npm.cmd run e2e:fast` → **34 passed（3.2 分钟）**，exit 0；
+  - `mobile-field`: `npm.cmd run build` → exit 0；
+  - `git status -- data` 为空；`output/verify_tmp/audit1227/` 16373 个文件保持不变；`pyproject.toml` 仅品牌描述改动、依赖零新增；`docs/factory_phy.md` 未触碰；**未 commit、未 push**。
 
 ---
 

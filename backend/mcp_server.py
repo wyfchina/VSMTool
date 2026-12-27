@@ -17,7 +17,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Callable, Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, ValidationInfo, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
@@ -63,6 +63,7 @@ from backend.schemas import (
     VsmGraph,
     VsmNode,
     WipSweepRequest,
+    _reject_bool_for_int,
     validate_wip_sweep_backorder_target,
     validate_wip_sweep_sim_config,
 )
@@ -466,8 +467,16 @@ class DiagnoseFlowPhysicsIn(BaseModel):
     include_curves: bool = Field(
         default=False,
         description=(
-            "是否返回三条基准曲线采样点（Best / PWC / Worst 的吞吐与流动时间随在制品变化，V1.2 T2.1 起提供）；"
-            "受限拓扑下只有传 true 才会输出曲线，默认不返回以控制体积"
+            "是否在返回体中携带三条基准曲线采样点（Best / PWC / Worst 的吞吐与流动时间随在制品变化，V1.2 T2.1 起提供）；"
+            "默认不返回以控制体积。整改 B5（P2-04）：本字段只控制序列化，**不再隐式绕过受限拓扑门禁**——"
+            "受限拓扑下即使 include_curves=true 也不返回曲线，除非同时传 force_curves=true"
+        ),
+    )
+    force_curves: bool = Field(
+        default=False,
+        description=(
+            "是否强制在受限拓扑（装配合流 / 返工环 / 共享工人池 / 单位不可比等）下也输出基准曲线；"
+            "仅供专家复核使用，输出需显式声明为受限口径"
         ),
     )
     include_all_processes: bool = Field(
@@ -512,6 +521,12 @@ class RunResilienceAnalysisIn(BaseModel):
     enable_backorder: bool = Field(default=True, description="是否启用欠交补交（缺货入队、到货优先补交）")
     compare_strategies: bool = Field(default=False, description="是否同时横向对比四类默认抗风险缓解对策")
     save_scenario: bool = Field(default=True, description="是否将单情景韧性结果持久化到数据库")
+
+    @field_validator("replications", "base_seed", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: object, info: ValidationInfo) -> object:
+        """整改 C4（R2-04）：布尔值不得当作复制次数 / 随机种子（与 REST、仿真配置同一口径）。"""
+        return _reject_bool_for_int(value, info.field_name)
 
 
 class ExportAlternativeArtifactIn(BaseModel):
@@ -1156,7 +1171,7 @@ def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
                 simulation_run_id=args.simulation_run_id,
                 subrange_start_id=args.subrange_start_id,
                 subrange_end_id=args.subrange_end_id,
-                force_curves=args.include_curves,
+                force_curves=args.force_curves,
             )
         except LookupError as exc:
             raise ValueError(
@@ -1206,7 +1221,13 @@ def tool_diagnose_flow_physics(args: DiagnoseFlowPhysicsIn) -> dict[str, Any]:
                 ),
                 "curves": (
                     "三基准曲线采样点：wip 为横轴在制品，th_* 为吞吐（件/天），ct_*_days 为流动时间（天）；"
-                    "仅在 r_b > 0、T0 > 0、非 legacy 且拓扑适用（或 include_curves=true）时给出，否则为空数组"
+                    "仅在 r_b > 0、T0 > 0、非 legacy 且拓扑适用时给出；"
+                    "受限拓扑下须显式传 force_curves=true 才会给出，否则为空数组；"
+                    "include_curves=false 时不携带曲线"
+                ),
+                "applicability.forced_extrapolation / forced_warning": (
+                    "受限拓扑下 force_curves=true 实际输出外推曲线时为 true，并给出专门警告："
+                    "该曲线为显式强制外推输出，仅供专家复核，不得直接用于现场投料或产能决策"
                 ),
                 "process_variability": (
                     "逐工序波动与排队估算：cv0 为净加工波动（来源 cv0_source：stopwatch_samples 现场秒表样本 / "
@@ -1269,7 +1290,18 @@ def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, An
                 "wip_cap": "该扫描点的 CONWIP 通行卡上限（制造边界内在制品，边界计量单位）",
                 "avg_wip_observed": "制造边界时间平均在制品（与 W_0 同口径）；图表横轴取该值而非 wip_cap",
                 "th_mean / th_ci95": "各复制合格品日均吞吐的均值与 95% 置信区间半宽（件/天）",
-                "ct_mean_days / ct_ci95_days / ct_p95_days": "合格品流动时间均值、95% 置信区间半宽与 P95（天）",
+                "ct_mean_days / ct_ci95_days / ct_p95_days": (
+                    "流动时间均值、95% 置信区间半宽与 P95（天）；样本来源见 ct_sample_scope："
+                    "good_only = 合格离界样本；all_exits_fallback = 无合格样本时回退全部离界样本（含报废件，"
+                    "不得当作客户产品流动时间）；none = 无观测样本或停滞"
+                ),
+                "ct_sample_scope": (
+                    "流动时间观测样本来源：good_only / all_exits_fallback（含报废件回退）/ none"
+                ),
+                "meets_targets / reject_reason": (
+                    "后端统一达标结论与未通过原因（与推荐区间筛选严格同源，按未舍入原值比较）；"
+                    "展示百分数因四舍五入看似达标而原值不足时，reject_reason 带出 3 位小数原始率与分子 / 分母"
+                ),
                 "service_level_pct": "即时满足率（欠交补交不计入）；需要含补交口径时看 final_delivery_rate_pct",
                 "final_delivery_rate_pct": "最终交付率（含欠交补交）",
                 "final_delivery_rate_cohort_pct": (
@@ -1286,8 +1318,9 @@ def tool_run_wip_sweep_experiment(args: RunWipSweepExperimentIn) -> dict[str, An
                 ),
                 "stalled": "停滞点：统计期内制造边界既无进入也无合格离界；不计入推荐区间，不得当作有效产能",
                 "recommendation": (
-                    "wip_cap_low 为满足目标的最小上限；wip_cap_high 取「扫描表下一档」与 ceil(low × 1.2) 中较紧者，"
-                    "属裕度值，不一定是已实际仿真的扫描点；target_achievable=false 时 low/high 均为 null，只给 reason"
+                    "wip_cap_low 为满足目标的最小上限；wip_cap_high 在向上取整的裕度内（不超过 low 的 20% 缓冲）"
+                    "取连续达标的最大实测上限，不越出已测范围；实测吞吐低于目标所需供给且伴随成品库存净消耗的点"
+                    "（吃老本）不计入推荐区间；target_achievable=false 时 low/high 均为 null，只给 reason"
                 ),
                 "bottleneck_shifts": "上限变化导致瓶颈节点改变时的逐条摘要",
             },

@@ -53,6 +53,7 @@ from backend.kpi_engine import (
 from backend.schemas import (
     # FLOW_BASIS_CURRENT 定义在 backend.schemas（与 sim_engine 共用同一处，避免字面量漂移）
     FLOW_BASIS_CURRENT,
+    WIP_SWEEP_MAX_UNITS,
     BenchmarkAtWipOut,
     BenchmarkCurvePointOut,
     CurveApplicabilityOut,
@@ -91,6 +92,12 @@ MAX_PATHS = 200
 CT_COVERAGE_SUFFICIENT_THRESHOLD = 0.9
 # 期初 / 期末在制品漂移阈值：超过该值视为「在制品变化明显」的直接证据
 WIP_DRIFT_EVIDENCE_THRESHOLD = 0.15
+# 整改 C3（R2-03）：利特尔法则公式残差阈值（%）与极小浮点容差。
+# 十进制精确 5% 在二进制浮点下可能算成 5.000000000000004%，直接与 5.0 比较会把
+# 「恰好 5%」误判为超阈；统一用 err <= 阈值 + 1e-9 比较，同时保证真超阈
+# （如 5.00000333%）依然判不一致。
+LITTLES_LAW_ERR_THRESHOLD = 5.0
+LITTLES_LAW_ERR_TOLERANCE = 1e-9
 
 _BOUNDARY_LABELS = {
     "manufacturing": "制造边界（首道工序入口 → 末端工序出口）",
@@ -499,7 +506,13 @@ def _process_times(
     yld = pm.yield_pct / 100.0
     co = pm.changeover_time_sec
     batch = max(1.0, pm.batch_size)
-    te = ct / (uptime * yld) + (co / batch if co > 0 else 0.0)
+    denom = uptime * yld
+    if denom <= 0:
+        # 整改 A5（P1-06）：良率 0（或可用率 0）的工序不产出合格品，有效加工时间按 0 处理
+        # （与零 CT 同一退化路径），同时避免除零
+        te = 0.0
+    else:
+        te = ct / denom + (co / batch if co > 0 else 0.0)
     cal_id = str(data.get("shiftCalendarId") or "")
     node_avail = (
         max(60.0, float(shift_calendars[cal_id]))
@@ -654,30 +667,128 @@ def _branch_asymmetry(
     return False, None
 
 
-def _longest_serial_segment(
-    net: _FlowNet, bnd: _Boundary
-) -> list[str] | None:
-    """最长无合流 / 无分支串联工艺子段（长度 ≥ 2 时返回首尾节点 ID）。"""
-    up, down = _process_graph(net, bnd)
-    best: list[str] = []
-    for pid in bnd.process_ids:
-        is_middle = len(up[pid]) == 1 and len(down[up[pid][0]]) == 1
-        if is_middle:
+def _node_on_cycle(net: _FlowNet, nid: str) -> bool:
+    """该节点是否位于有向环路上（从自身出发能沿物料流回到自身）。"""
+    seen: set[str] = set()
+    stack = list(net.succ.get(nid, []))
+    while stack:
+        cur = stack.pop()
+        if cur == nid:
+            return True
+        if cur in seen:
             continue
+        seen.add(cur)
+        stack.extend(net.succ.get(cur, []))
+    return False
+
+
+def _serial_benchmark_excluded_nodes(
+    net: _FlowNet, bnd: _Boundary, kpis: VsmKpiOut, graph: VsmGraph
+) -> set[str]:
+    """不适合串联基准的工序节点（整改 B1 / P1-04 前置排除）。
+
+    - 装配合流节点（``assembly_process``）：投入零件与产出总成单位不可比；
+    - 位于有向环（返工回路）上的节点；
+    - 绑定到负荷超过 100% 的共享工人池的节点。
+
+    跨边界共享工人池、BOM 配比不等于 1 与分支不对称不在此处判定，
+    由闭环复核按真实子边界给出结论。
+    """
+    excluded: set[str] = set()
+    for pid in bnd.process_ids:
+        if net.node_map[pid].type == "assembly_process" or _node_on_cycle(net, pid):
+            excluded.add(pid)
+    overloaded_pools = {w.pool_id for w in kpis.worker_pool_metrics if w.overloaded}
+    if overloaded_pools:
+        ids = bnd.node_ids
+        for pid, pool_id in _pool_bindings(graph).items():
+            if pool_id in overloaded_pools and pid in ids:
+                excluded.add(pid)
+    return excluded
+
+
+def _serial_chain_candidates(net: _FlowNet, bnd: _Boundary) -> list[list[str]]:
+    """边界内所有长度 ≥ 2 的纯串联工艺链（按长度降序，起点 / 终点次序稳定）。"""
+    up, down = _process_graph(net, bnd)
+    order = {pid: idx for idx, pid in enumerate(bnd.process_ids)}
+    chains: dict[tuple[str, str], list[str]] = {}
+    for pid in bnd.process_ids:
         chain = [pid]
-        cur = pid
         seen = {pid}
-        while len(down[cur]) == 1:
+        cur = pid
+        while len(down.get(cur, [])) == 1:
             nxt = down[cur][0]
-            if len(up[nxt]) != 1 or nxt in seen:
+            if len(up.get(nxt, [])) != 1 or nxt in seen:
                 break
             chain.append(nxt)
             seen.add(nxt)
             cur = nxt
-        if len(chain) > len(best):
-            best = chain
-    if len(best) >= 2:
-        return [best[0], best[-1]]
+        for i in range(len(chain)):
+            for j in range(i + 1, len(chain)):
+                sub = chain[i : j + 1]
+                chains.setdefault((sub[0], sub[-1]), sub)
+    return sorted(
+        chains.values(),
+        key=lambda c: (-len(c), order.get(c[0], 0), order.get(c[-1], 0)),
+    )
+
+
+def _is_pure_serial_sub_boundary(net: _FlowNet, bnd: _Boundary) -> bool:
+    """子边界内工序是否构成单一串联链（无合流、无分支）。"""
+    if len(bnd.process_ids) < 2:
+        return False
+    up, down = _process_graph(net, bnd)
+    return all(
+        len(up.get(pid, [])) <= 1 and len(down.get(pid, [])) <= 1 for pid in bnd.process_ids
+    )
+
+
+def _longest_serial_segment(
+    net: _FlowNet,
+    bnd: _Boundary,
+    *,
+    kpis: VsmKpiOut,
+    graph: VsmGraph,
+    te_map: dict[str, float],
+    proc_avail_secs: list[float],
+    is_multi_product: bool,
+    rb_per_day: float,
+    demand: float,
+) -> list[str] | None:
+    """受限拓扑下的建议串联子段（整改 B1 / P1-04）：只返回经闭环复核后非 restricted 的子段。
+
+    1. 先排除不适合串联基准的节点（装配合流、环上节点、超载共享工人池）；
+    2. 对所有长度 ≥ 2 的候选串联子段（按长度降序）用真实
+       ``_extract_boundary(net, "custom_range", 起点, 终点)`` + ``_assess_applicability(...)``
+       做闭环复核，**只返回首个复核结果不为 ``restricted`` 的子段**；
+    3. 无任何有效子段时返回 ``None``：前端不再显示「切换到建议串联子段」按钮，
+       避免「点完仍受限、同一按钮再次出现」的死循环。
+    """
+    excluded = _serial_benchmark_excluded_nodes(net, bnd, kpis, graph)
+    for chain in _serial_chain_candidates(net, bnd):
+        if any(pid in excluded for pid in chain):
+            continue
+        start_id, end_id = chain[0], chain[-1]
+        try:
+            sub = _extract_boundary(net, "custom_range", start_id, end_id)
+        except ValueError:
+            continue
+        if not _is_pure_serial_sub_boundary(net, sub):
+            continue
+        check = _assess_applicability(
+            net,
+            sub,
+            kpis,
+            graph,
+            te_map,
+            proc_avail_secs,
+            is_multi_product,
+            rb_per_day,
+            demand,
+            allow_suggestion=False,
+        )
+        if check.level != "restricted":
+            return [start_id, end_id]
     return None
 
 
@@ -691,8 +802,12 @@ def _assess_applicability(
     is_multi_product: bool,
     rb_per_day: float,
     demand: float,
+    allow_suggestion: bool = True,
 ) -> CurveApplicabilityOut:
-    """适用性门禁：restricted / reference / high。"""
+    """适用性门禁：restricted / reference / high。
+
+    ``allow_suggestion=False`` 用于建议子段的闭环复核：复核本身不得再递归给出建议。
+    """
     reasons: list[str] = []
     restricted = False
     ids = bnd.node_ids
@@ -727,7 +842,21 @@ def _assess_applicability(
             f"节点「{asym_label}」下游存在多条并行分支且各分支工序结构不对称，串联流动曲线不适用"
         )
 
-    suggested = _longest_serial_segment(net, bnd) if restricted else None
+    suggested = (
+        _longest_serial_segment(
+            net,
+            bnd,
+            kpis=kpis,
+            graph=graph,
+            te_map=te_map,
+            proc_avail_secs=proc_avail_secs,
+            is_multi_product=is_multi_product,
+            rb_per_day=rb_per_day,
+            demand=demand,
+        )
+        if (restricted and allow_suggestion)
+        else None
+    )
 
     if restricted:
         return CurveApplicabilityOut(level="restricted", reasons=reasons, suggested_subrange=suggested)
@@ -948,16 +1077,16 @@ TAIL_RISK_RATIO = 1.8
 
 
 def _resolve_cv0(data: dict[str, Any], cfg_ct_cv: float | None) -> tuple[float, str, int | None]:
-    """单工序纯加工变异系数 CV_0（规格 2.5(1) 三级优先级）。
+    """单工序纯加工变异系数 CV_0（整改 B3 / P1-08 统一口径）。
 
-    1. ``fieldCtSamplesSec`` 为长度 ≥ 3 的正数列表 → 样本标准差 / 均值（``stopwatch_samples``）；
-    2. ``processCtCv`` 显式设置且 ≥ 0 → 直接采用（``node_config``）；
-    3. 仿真配置 ``ct_cv``，无仿真时用默认 0.10（``global_default``）。
+    唯一优先级：**有效秒表样本优先** → 节点手工 ``processCtCv`` → 仿真配置 / 默认 0.10。
+    有效样本口径（前后端一致）：先过滤掉非正数与非有限值（``x > 0`` 且有限），过滤后长度 ≥ 3
+    即按样本标准差 ÷ 均值计算；混合 ``[-1, 0, 10, 20, 30]`` 时取 ``[10, 20, 30]`` 算出 0.50。
     """
     samples = data.get("fieldCtSamplesSec")
-    if isinstance(samples, list) and len(samples) >= 3:
-        vals = [_to_float(x, 0.0) for x in samples]
-        if all(v > 0 for v in vals):
+    if isinstance(samples, list):
+        vals = [v for v in (_to_float(x, 0.0) for x in samples) if v > 0 and math.isfinite(v)]
+        if len(vals) >= 3:
             n = len(vals)
             mean = sum(vals) / n
             if mean > 0:
@@ -1330,6 +1459,13 @@ def _check_littles_law(
     样本覆盖率低于 ``coverage_threshold`` 时，样本不足以代表统计期内的离界件：
     - 期初 / 期末在制品漂移明显（直接证据）→ 仍给出 ``transient_drift``；
     - 否则不给出一致 / 稳态 / 不一致结论，返回 ``insufficient_evidence``（仅保留参考误差）。
+
+    误差与漂移四象限（整改 B2 / P1-07）：
+    1. ``err <= 5%`` 且漂移 ≤ 阈值 → ``consistent``；
+    2. ``err <= 5%`` 且漂移 > 阈值 → 绝对变化 ≤ 1.5 件归 ``consistent``（小在制品量下的整数离散波动），
+       否则归 ``transient_drift``；**任何 ``err <= 5%`` 的情况都不得判为 ``inconsistent``**；
+    3. ``err > 5%`` 且漂移 > 阈值 → ``transient_drift``；
+    4. ``err > 5%`` 且漂移 ≤ 阈值 → ``inconsistent``。
     """
     if data_source_mode != "simulation":
         return LittlesLawCheckOut(
@@ -1404,13 +1540,31 @@ def _check_littles_law(
             ),
         )
 
-    if err <= 5.0 and drift <= WIP_DRIFT_EVIDENCE_THRESHOLD:
+    if err <= LITTLES_LAW_ERR_THRESHOLD + LITTLES_LAW_ERR_TOLERANCE and drift <= WIP_DRIFT_EVIDENCE_THRESHOLD:
         status = "consistent"
         explanation = (
             f"实测在制品 {wip_units:.2f} 件与「全部离界速率 × 流动时间」推算的 {expected:.2f} 件"
             f"相差 {err:.1f}%，统计期内系统基本处于稳态。"
         )
-    elif err > 5.0 and drift > WIP_DRIFT_EVIDENCE_THRESHOLD:
+    elif err <= LITTLES_LAW_ERR_THRESHOLD + LITTLES_LAW_ERR_TOLERANCE:
+        # 整改 B2（P1-07）：公式残差已低于 5% 时不得判定为口径错误（inconsistent）。
+        # 相对漂移偏大只说明窗口起止在制品在变；小在制品量下的整数离散波动属正常现象。
+        delta = abs(we - ws)
+        if delta <= 1.5:
+            status = "consistent"
+            explanation = (
+                f"实测在制品 {wip_units:.2f} 件与推算值 {expected:.2f} 件相差 {err:.1f}%，"
+                f"期末在制品较期初变化 {delta:.1f} 件：在制品量很小的情况下，"
+                "这种整数离散波动属正常现象，统计期内系统基本处于稳态。"
+            )
+        else:
+            status = "transient_drift"
+            explanation = (
+                f"实测在制品 {wip_units:.2f} 件与推算值 {expected:.2f} 件相差 {err:.1f}%，"
+                f"期末在制品较期初变化 {delta:.1f} 件：公式残差低于 5%，"
+                "但窗口起止库存变化显著，统计期内系统尚未达到稳态。"
+            )
+    elif drift > WIP_DRIFT_EVIDENCE_THRESHOLD:
         status = "transient_drift"
         explanation = (
             f"实测在制品 {wip_units:.2f} 件与推算值 {expected:.2f} 件相差 {err:.1f}%，"
@@ -2142,6 +2296,20 @@ def compute_flow_diagnostics(
             position_level=level,
         )
 
+    # 整改 C6（R2-06）：受限拓扑下 force_curves=True 实际输出外推曲线时给出专门警告。
+    # 通用「受限 / 不适用」原因不足以说明本次曲线是显式强制外推，调用方（尤其 MCP）必须能一眼识别。
+    if applicability.level == "restricted" and force_curves and curves:
+        applicability = applicability.model_copy(
+            update={
+                "forced_extrapolation": True,
+                "forced_warning": (
+                    "本次三基准曲线为受限拓扑下的显式强制外推输出（force_curves=true）："
+                    "该拓扑不满足单品种串联基准的适用条件，曲线仅供专家复核，"
+                    "不得直接用于现场投料或产能决策。"
+                ),
+            }
+        )
+
     # 旧口径历史结果的工序统计不进入动态诊断（复审意见 B）：瓶颈、过量投料、阻塞与饥饿类诊断
     # 依赖仿真工序的阻塞 / 待料占比，必须为空；只保留基于当前画布静态 KPI 的诊断项。
     sim_proc_by_id = (
@@ -2264,11 +2432,15 @@ def _sweep_mean(values: list[float], fallback: float) -> float:
     return sum(values) / len(values) if values else fallback
 
 
-def _ci95_halfwidth(values: list[float]) -> float:
-    """样本均值的 95% 置信区间半宽（t_{0.975, n-1} · s / √n）；样本不足 2 个时为 0。"""
+def _ci95_halfwidth(values: list[float]) -> float | None:
+    """样本均值的 95% 置信区间半宽（t_{0.975, n-1} · s / √n）。
+
+    整改 A1（P2-02）：有效样本不足 2 个（典型情形：仅 1 次复制）时无法估计置信区间，返回 None，
+    绝不返回 0.0——0.0 会被读成「区间宽度为零的精确估计」。
+    """
     n = len(values)
     if n < 2:
-        return 0.0
+        return None
     mean = sum(values) / n
     variance = sum((v - mean) ** 2 for v in values) / (n - 1)
     t_crit = _T_CRIT_975.get(n - 1, 1.96)
@@ -2343,6 +2515,17 @@ def run_wip_sweep_experiment(
     reps = int(base_cfg.replications)
     total_runs = len(points) * reps
     out_points: list[WipSweepPointOut] = []
+    # 整改 A2（P1-02）：各扫描点补交口径达成率的未舍入原值（与 out_points 下标对齐），供阈值判定使用
+    cohort_raw_rates: list[float | None] = []
+    # Batch B 复审补丁：即时满足率 / 按期率的未舍入原值（合计事件数 ÷ 合计需求事件数），
+    # 与 out_points 下标对齐；历史结果缺合计字段时为 None，判定时回退到展示字段
+    service_raw_rates: list[float | None] = []
+    otd_raw_rates: list[float | None] = []
+    # 整改 C2（R2-02）：各扫描点未通过原因需要带出分子 / 分母，故保留原始事件计数（与下标对齐）
+    service_raw_counts: list[tuple[int, int] | None] = []
+    otd_raw_counts: list[tuple[int, int] | None] = []
+    cohort_raw_counts: list[tuple[float, float] | None] = []
+    clear_rate_counts: list[tuple[float, float]] = []
 
     for idx, cap in enumerate(points):
         if cancel_check is not None and cancel_check():
@@ -2371,24 +2554,131 @@ def run_wip_sweep_experiment(
             progress_cb(min(total_runs, (idx + 1) * reps), total_runs)
 
         rep_rows = list(res.replication_summaries or [])
-        th_vals = [float(r.daily_throughput) for r in rep_rows]
-        ct_vals = [float(r.avg_lead_time_days) for r in rep_rows]
-        p95_vals = [float(r.p95_lead_time_days) for r in rep_rows]
         mfg = (res.flow_boundaries or {}).get("manufacturing")
         # 停滞点：统计期内制造边界既无进入也无合格离界（装配网络某支路独占通行卡的固有现象）
         stalled = bool(mfg is not None and mfg.entries_count <= 1e-9 and mfg.exits_count <= 1e-9)
-        bo_created = float(res.backorder_created_units or 0.0)
-        bo_fulfilled = float(res.backorder_fulfilled_units or 0.0)
-        clear_rate = (bo_fulfilled / bo_created * 100.0) if bo_created > 0 else 100.0
+
+        # ---------- 整改 A1（P0-01）：扫描口径统一到制造边界，且不做提前舍入 ----------
+        # 吞吐 / CT 全部取制造边界口径；旧的全图 daily_throughput / avg_lead_time_days（带 1 位 / 3 位
+        # 提前舍入，且随度量点设置变化）不再参与扫描结果。
+        th_vals = [
+            float(r.mfg_throughput_per_day)
+            for r in rep_rows
+            if r.mfg_throughput_per_day is not None
+        ]
+        ct_vals = [
+            float(r.mfg_avg_ct_days)
+            for r in rep_rows
+            if r.mfg_lead_time_basis == "observed" and r.mfg_avg_ct_days is not None
+        ]
+        th_point = (
+            float(mfg.throughput_per_day) if mfg is not None else float(res.avg_daily_throughput)
+        )
+        ct_basis = mfg.lead_time_basis if mfg is not None else "no_output"
+        ct_point: float | None = None
+        p95_point: float | None = None
+        # 整改 C6（R2-06）：CT 观测样本来源——合格离界样本 / 无合格样本回退全部离界（含报废）/ 无样本
+        ct_sample_scope = "none"
+        if mfg is not None and ct_basis == "observed":
+            # 优先合格离界件观测样本，无合格样本时回退全部观测样本；无观测样本 / 停滞严格为 None
+            if mfg.avg_ct_good_days is not None:
+                ct_point = mfg.avg_ct_good_days
+                p95_point = mfg.p95_ct_good_days
+                ct_sample_scope = "good_only"
+            else:
+                ct_point = mfg.avg_ct_days
+                p95_point = mfg.p95_ct_days
+                ct_sample_scope = "all_exits_fallback"
+        if stalled:
+            ct_point = None
+            p95_point = None
+            ct_sample_scope = "none"
+
+        # ---------- 整改 A2（P1-01）：欠交完成率按未舍入整数合计原值判定 ----------
+        if res.backorder_created_total is not None and res.backorder_fulfilled_total is not None:
+            bo_created_raw = float(res.backorder_created_total)
+            bo_fulfilled_raw = float(res.backorder_fulfilled_total)
+        else:
+            # 历史结果缺未舍入合计字段时才回退到 1 位小数均值展示字段
+            bo_created_raw = float(res.backorder_created_units or 0.0)
+            bo_fulfilled_raw = float(res.backorder_fulfilled_units or 0.0)
+        raw_clear_rate = (
+            (bo_fulfilled_raw / bo_created_raw * 100.0) if bo_created_raw > 0 else 100.0
+        )
+        # 门槛比较在舍入前进行，展示字段最后再 round 到 2 位
+        backorder_incomplete = bool(
+            target_final_delivery_rate_pct is not None
+            and raw_clear_rate < min_backorder_clear_rate_pct - 1e-9
+        )
+
+        # ---------- 整改 A2（P1-02）：宽限期队列入样为 0 → 达成率为空（证据不足），严禁记 100% ----------
+        cohort_demand_display: float | None
+        if (
+            res.backorder_cohort_demand_total is not None
+            and res.backorder_cohort_delivered_total is not None
+        ):
+            cohort_demand_raw = float(res.backorder_cohort_demand_total)
+            cohort_delivered_raw = float(res.backorder_cohort_delivered_total)
+            cohort_rate_raw: float | None = (
+                cohort_delivered_raw / cohort_demand_raw * 100.0 if cohort_demand_raw > 0 else None
+            )
+            cohort_demand_display = cohort_demand_raw / max(1, reps)
+        else:
+            cohort_demand_raw = None
+            cohort_rate_raw = res.final_delivery_rate_cohort_pct
+            cohort_demand_display = None
+        cohort_insufficient = bool(
+            target_final_delivery_rate_pct is not None
+            and cohort_demand_raw is not None
+            and cohort_demand_raw <= 0
+        )
+
+        # ---------- Batch B 复审补丁：交付类目标按未舍入原值比较 ----------
+        demand_total = res.demand_events_total
+        if demand_total is not None and demand_total > 0:
+            service_raw: float | None = (
+                float(res.fulfilled_demand_total) / float(demand_total) * 100.0
+                if res.fulfilled_demand_total is not None
+                else None
+            )
+            otd_raw: float | None = (
+                float(res.on_time_events_total) / float(demand_total) * 100.0
+                if res.on_time_events_total is not None
+                else None
+            )
+        else:
+            service_raw = None
+            otd_raw = None
+        service_raw_rates.append(service_raw)
+        otd_raw_rates.append(otd_raw)
+        service_raw_counts.append(
+            (int(res.fulfilled_demand_total), int(demand_total))
+            if service_raw is not None and res.fulfilled_demand_total is not None
+            else None
+        )
+        otd_raw_counts.append(
+            (int(res.on_time_events_total), int(demand_total))
+            if otd_raw is not None and res.on_time_events_total is not None
+            else None
+        )
+        cohort_raw_counts.append(
+            (cohort_demand_raw, cohort_delivered_raw)
+            if cohort_demand_raw is not None and cohort_delivered_raw is not None
+            else None
+        )
+        clear_rate_counts.append((bo_fulfilled_raw, bo_created_raw))
+
         out_points.append(
             WipSweepPointOut(
                 wip_cap=cap,
                 stalled=stalled,
-                th_mean=_sweep_mean(th_vals, float(res.avg_daily_throughput)),
+                th_mean=th_point,
                 th_ci95=_ci95_halfwidth(th_vals),
-                ct_mean_days=_sweep_mean(ct_vals, float(res.avg_lead_time_days)),
+                ct_mean_days=ct_point,
                 ct_ci95_days=_ci95_halfwidth(ct_vals),
-                ct_p95_days=_sweep_mean(p95_vals, float(res.p95_lead_time_days)),
+                ct_p95_days=p95_point,
+                ct_lead_time_basis=ct_basis,
+                ct_sample_scope=ct_sample_scope,
                 avg_wip_observed=(
                     float(mfg.wip_total_avg) if mfg is not None else float(res.avg_wip_units)
                 ),
@@ -2399,46 +2689,229 @@ def run_wip_sweep_experiment(
                 backorder_created_units=res.backorder_created_units,
                 backorder_fulfilled_units=res.backorder_fulfilled_units,
                 backorder_end_units=res.backorder_end_units,
-                backorder_clear_rate_pct=round(clear_rate, 2),
-                backorder_incomplete=bool(
-                    target_final_delivery_rate_pct is not None
-                    and clear_rate < min_backorder_clear_rate_pct - 1e-9
-                ),
+                backorder_clear_rate_pct=round(raw_clear_rate, 2),
+                backorder_incomplete=backorder_incomplete,
+                backorder_cohort_demand_units=cohort_demand_display,
+                backorder_cohort_insufficient=cohort_insufficient,
+                fg_wip_window_start=res.fg_wip_window_start,
+                fg_wip_window_end=res.fg_wip_window_end,
+                fg_net_drawdown_units=res.fg_net_drawdown_units,
+                # 稳态可持续警示在全部扫描点跑完后按护栏统一标记
+                sustained_capacity_warning=False,
                 bottleneck_label=res.sim_bottleneck_label,
                 bottleneck_util_pct=float(res.sim_bottleneck_util_pct),
                 conwip_active_max_units=res.conwip_active_max_units,
                 conwip_blocked_starts=res.conwip_blocked_starts,
             )
         )
+        cohort_raw_rates.append(cohort_rate_raw)
 
-    def _meets(point: WipSweepPointOut) -> bool:
-        if point.stalled or point.backorder_incomplete:
+    # ---------- 整改 A4（P0-02）+ 整改 C1（R2-01）：稳态可持续护栏 ----------
+    demand_day = max(float(customer_demand_per_day), 0.0)
+    steady_cap_ratio_pct = (
+        min(100.0, (rb / demand_day) * 100.0) if (rb > 0 and demand_day > 0) else 0.0
+    )
+    required_supply_pct = max(
+        float(target_service_level_pct),
+        float(target_otd_pct or 0.0),
+        float(target_final_delivery_rate_pct or 0.0),
+    )
+    # 全线静态产能不足：需求长期超过瓶颈有效产能上限且交付目标高于稳态可覆盖比例；
+    # 零产能兜底（r_b ≤ 0 且存在正交付目标）同样禁止任何正目标推荐
+    globally_unsustainable = bool(
+        demand_day > 0
+        and required_supply_pct > 0
+        and (
+            rb <= 1e-9
+            or (demand_day > rb + 1e-9 and required_supply_pct > steady_cap_ratio_pct + 1e-6)
+        )
+    )
+    # 目标所需供给（件/天）：逐点实测吞吐必须达到该水平才算「可持续」
+    required_good_th = demand_day * (required_supply_pct / 100.0)
+
+    def _delivery_targets_met(idx: int) -> bool:
+        """交付类目标是否满足（不含稳态可持续性），用于识别「靠短期窗口看似达标」的点。"""
+        point = out_points[idx]
+        if point.stalled or point.backorder_incomplete or point.backorder_cohort_insufficient:
             return False
-        if point.service_level_pct < target_service_level_pct - 1e-9:
+        # Batch B 复审补丁：即时满足率 / 按期率改用未舍入原值（合计事件数 ÷ 合计需求事件数）比较，
+        # 避免展示舍入翻转阈值结论；历史结果缺合计字段时回退到展示字段
+        sl_value = service_raw_rates[idx]
+        if sl_value is None:
+            sl_value = point.service_level_pct
+        if sl_value < target_service_level_pct - 1e-9:
             return False
-        if target_otd_pct is not None and point.on_time_delivery_pct < target_otd_pct - 1e-9:
-            return False
+        if target_otd_pct is not None:
+            otd_value = otd_raw_rates[idx]
+            if otd_value is None:
+                otd_value = point.on_time_delivery_pct
+            if otd_value < target_otd_pct - 1e-9:
+                return False
         if target_final_delivery_rate_pct is not None:
-            cohort_rate = point.final_delivery_rate_cohort_pct
-            if cohort_rate is None or cohort_rate < target_final_delivery_rate_pct - 1e-9:
+            # 补交口径达成率按未舍入原值比较，避免展示舍入翻转阈值结论
+            raw_rate = cohort_raw_rates[idx]
+            if raw_rate is None or raw_rate < target_final_delivery_rate_pct - 1e-9:
                 return False
         return True
+
+    # 整改 C1（R2-01）：逐点实际可持续供给护栏。
+    # 只有「实测吞吐低于目标所需供给 且 伴随成品库存净消耗」的点才拦截——
+    # 吞吐已达目标所需供给的点（或无净消耗的点）一律不拦截，避免误杀正常扫描点。
+    per_point_reject: dict[int, str] = {}
+    for _idx, _point in enumerate(out_points):
+        if _point.stalled:
+            continue
+        _note: str | None = None
+        if globally_unsustainable:
+            _note = (
+                f"瓶颈有效产能上限 r_b = {rb:.2f} 件/天 仅能长期覆盖约 {steady_cap_ratio_pct:.1f}% 需求"
+                f"（需求 {demand_day:g} 件/天），无法持续满足 {required_supply_pct:g}% 交付目标"
+            )
+        elif _point.th_mean <= 1e-9:
+            _note = (
+                f"该上限下实测合格品吞吐为 0，无法提供目标所需的 {required_good_th:.2f} 件/天，"
+                "不得当作有效产能"
+            )
+        else:
+            _drawdown = float(_point.fg_net_drawdown_units or 0.0)
+            if _drawdown > 1e-6 and _point.th_mean < required_good_th - 1e-6:
+                if _point.th_ci95 is not None and _point.th_mean + _point.th_ci95 >= required_good_th - 1e-6:
+                    _note = (
+                        "实测吞吐均值低于目标所需供给且存在成品库存净消耗，受随机波动影响证据不足以确认"
+                        f"长期可持续（实测吞吐 {_point.th_mean:.2f} 件/天，目标所需供给 "
+                        f"{required_good_th:.2f} 件/天，成品净消耗约 {_drawdown:.0f} 件），"
+                        "建议增加复制次数或延长仿真周期复核"
+                    )
+                elif _point.th_ci95 is not None:
+                    _note = (
+                        f"实测吞吐 {_point.th_mean:.2f} 件/天（95% 置信区间上界 "
+                        f"{_point.th_mean + _point.th_ci95:.2f} 件/天）低于目标所需供给 "
+                        f"{required_good_th:.2f} 件/天，且存在成品库存净消耗约 {_drawdown:.0f} 件："
+                        "确定性不足，不得计入推荐区间"
+                    )
+                else:
+                    _note = (
+                        f"实测吞吐 {_point.th_mean:.2f} 件/天低于目标所需供给 {required_good_th:.2f} 件/天，"
+                        f"且存在成品库存净消耗约 {_drawdown:.0f} 件（单次复制无法估计置信区间）："
+                        "不得计入推荐区间"
+                    )
+        if _note is not None:
+            per_point_reject[_idx] = _note
+            # 短期交付达标却不可持续的点额外打「吃老本」标记，供推荐原因与前端徽标使用
+            if _delivery_targets_met(_idx):
+                _point.sustained_capacity_warning = True
+
+    def _meets(idx: int) -> bool:
+        """严格达标判定：排除停滞、欠交未清、空队列证据不足、任一交付目标未达、稳态不可持续点。"""
+        return (
+            _delivery_targets_met(idx)
+            and idx not in per_point_reject
+            and not out_points[idx].sustained_capacity_warning
+        )
+
+    # ---------- 整改 C2（R2-02）：后端统一输出 meets_targets / reject_reason ----------
+    def _rate_text(raw: float, counts: tuple[int, int] | None) -> str:
+        """未舍入原始率（3 位小数）+ 分子 / 分母。"""
+        text = f"{raw:.3f}%"
+        if counts is not None and counts[1] > 0:
+            text += f"（{counts[0]}/{counts[1]}）"
+        return text
+
+    def _display_note(display: float | None, target: float) -> str:
+        """展示百分数因四舍五入看似达标时，显式说明判定按未舍入原值。"""
+        if display is not None and display >= target - 1e-9:
+            return f"（展示值 {display:.2f}% 为四舍五入结果，判定按未舍入原值）"
+        return ""
+
+    def _reject_reason(idx: int) -> str:
+        """未通过原因：先列交付类未达标项（按未舍入原值），再列逐点可持续供给不足。
+
+        两类原因同时存在时全部列出——交付率原值不足与「吃老本」不可持续互不掩盖，
+        前端一行即可看到完整判据。
+        """
+        point = out_points[idx]
+        if point.stalled:
+            return "停滞点：统计期内制造边界既无进入也无合格离界，不得当作有效产能"
+        parts: list[str] = []
+        if point.backorder_incomplete:
+            fulfilled, created = clear_rate_counts[idx]
+            raw_rate = (fulfilled / created * 100.0) if created > 0 else 100.0
+            counts = (int(fulfilled), int(created)) if created > 0 else None
+            parts.append(
+                f"欠交完成率 {_rate_text(raw_rate, counts)}"
+                f"低于门槛 {min_backorder_clear_rate_pct:g}%"
+                f"{_display_note(point.backorder_clear_rate_pct, min_backorder_clear_rate_pct)}"
+                "：欠交未能基本清完"
+            )
+        if point.backorder_cohort_insufficient:
+            parts.append("宽限期队列入样需求为 0：补交口径达成率证据不足，不得判达标")
+        sl_raw = service_raw_rates[idx]
+        sl_value = sl_raw if sl_raw is not None else point.service_level_pct
+        if sl_value < target_service_level_pct - 1e-9:
+            parts.append(
+                f"即时满足率 {_rate_text(sl_value, service_raw_counts[idx])}"
+                f"低于目标 {target_service_level_pct:g}%"
+                f"{_display_note(point.service_level_pct, target_service_level_pct)}"
+            )
+        if target_otd_pct is not None:
+            otd_raw = otd_raw_rates[idx]
+            otd_value = otd_raw if otd_raw is not None else point.on_time_delivery_pct
+            if otd_value < target_otd_pct - 1e-9:
+                parts.append(
+                    f"按期率 {_rate_text(otd_value, otd_raw_counts[idx])}"
+                    f"低于目标 {target_otd_pct:g}%"
+                    f"{_display_note(point.on_time_delivery_pct, target_otd_pct)}"
+                )
+        if target_final_delivery_rate_pct is not None:
+            cohort_raw = cohort_raw_rates[idx]
+            if cohort_raw is None or cohort_raw < target_final_delivery_rate_pct - 1e-9:
+                cohort_counts = cohort_raw_counts[idx]
+                counts = (
+                    (int(cohort_counts[1]), int(cohort_counts[0])) if cohort_counts is not None else None
+                )
+                parts.append(
+                    f"补交口径达成率 {_rate_text(cohort_raw or 0.0, counts)}"
+                    f"低于目标 {target_final_delivery_rate_pct:g}%"
+                    f"{_display_note(point.final_delivery_rate_cohort_pct, target_final_delivery_rate_pct)}"
+                )
+        if idx in per_point_reject:
+            parts.append(per_point_reject[idx])
+        return "；".join(parts) if parts else "未达到交付目标"
+
+    for _idx, _point in enumerate(out_points):
+        _point.meets_targets = _meets(_idx)
+        _point.reject_reason = None if _point.meets_targets else _reject_reason(_idx)
+
 
     # 停滞点与欠交未清点都不计入推荐区间，也不作为推荐上界的「下一档」
     not_stalled = [p for p in out_points if not p.stalled]
     eligible = [p for p in not_stalled if not p.backorder_incomplete]
-    hit = next((p for p in eligible if _meets(p)), None)
-    if hit is not None:
-        hit_idx = out_points.index(hit)
-        nxt = next(
-            (q for q in out_points[hit_idx + 1 :] if not q.stalled and not q.backorder_incomplete),
-            None,
-        )
-        low = hit.wip_cap
-        # 上界取「扫描表下一档」与「20% 缓冲裕度」中较紧的一个：下一档在裕度内直接用实测档，
-        # 否则用 ceil(low × 1.2)，避免扫描点稀疏时给出过宽的推荐区间
-        margin = max(low + 1, int(math.ceil(low * 1.2)))
-        high = nxt.wip_cap if (nxt is not None and nxt.wip_cap <= margin) else margin
+    hit_idx = next((i for i in range(len(out_points)) if _meets(i)), None)
+    narrow_note: str | None = None
+    if hit_idx is not None:
+        low = out_points[hit_idx].wip_cap
+        # 整改 A4（P0-03）：上界只沿「连续达标」的已测点向上取，遇到首个停滞 / 不达标点立即停止；
+        # 上界必须是已测且达标的点，且不超过 20% 缓冲裕度与扫描上限——禁止越过任何已测失败 /
+        # 停滞点，禁止把失败 / 停滞点或超过 WIP_SWEEP_MAX_UNITS 的值塞回 wip_cap_high
+        last_ok = hit_idx
+        for j in range(hit_idx + 1, len(out_points)):
+            if not _meets(j):
+                break
+            last_ok = j
+        margin_cap = min(WIP_SWEEP_MAX_UNITS, max(low + 1, int(math.ceil(low * 1.2))))
+        high = low
+        for j in range(hit_idx, last_ok + 1):
+            cap_j = out_points[j].wip_cap
+            if cap_j <= margin_cap:
+                high = max(high, cap_j)
+        if high == low:
+            if last_ok == hit_idx and hit_idx + 1 < len(out_points):
+                narrow_note = f"仅上限 {low} 件经验证有效，更高上限出现停滞或不达标"
+            elif last_ok > hit_idx:
+                narrow_note = (
+                    f"更高上限虽连续达标但超出 20% 缓冲裕度（≤ {margin_cap} 件），"
+                    f"推荐上界仍取已验证的 {low} 件"
+                )
         recommendation = WipSweepRecommendationOut(
             target_achievable=True,
             wip_cap_low=low,
@@ -2453,22 +2926,64 @@ def run_wip_sweep_experiment(
             ),
         )
     else:
-        demand = max(float(customer_demand_per_day), 0.0)
         excluded = sum(1 for p in out_points if p.backorder_incomplete)
+        max_drawdown = max(
+            (float(p.fg_net_drawdown_units or 0.0) for p in out_points), default=0.0
+        )
+        any_short_term_met = any(p.sustained_capacity_warning for p in out_points)
+        # 整改 C5（R2-05）：存在「短期交付达标但逐点实际可持续供给不足」的点
+        per_point_short_term = any(
+            (idx in per_point_reject) and _delivery_targets_met(idx)
+            for idx in range(len(out_points))
+        )
         if not not_stalled:
+            # ① 全部停滞优先报告（即使同时存在稳态产能不足）
             reason = (
                 "所有扫描点均停滞（统计期内制造边界无进入与产出），"
                 "请提高扫描上限或检查装配合流支路平衡"
             )
-        elif rb > 0 and demand > rb + 1e-9:
-            reason = (
-                f"需求 {demand:g} 件/天 超过瓶颈有效产能上限 r_b = {rb:.2f} 件/天，"
-                "限 WIP 无法解决产能不足"
+        elif globally_unsustainable:
+            # ② 全线静态产能不足（含零产能兜底）：短期窗口内确实存在「看似达标」的点时，
+            # 说明只能来自期初成品库存 / 在制品的消耗；否则直接报告产能不足
+            base = (
+                f"瓶颈有效产能上限 r_b = {rb:.2f} 件/天 仅能长期覆盖约 "
+                f"{steady_cap_ratio_pct:.1f}% 需求（需求 {demand_day:g} 件/天），"
+                f"无法持续满足 {required_supply_pct:g}% 交付目标"
             )
+            if any_short_term_met and max_drawdown > 0:
+                reason = (
+                    f"短期统计窗口内因消耗期初成品库存（净消耗约 {max_drawdown:.0f} 件）暂时达标，"
+                    f"但{base}，请先扩能或延长仿真周期复核"
+                )
+            elif any_short_term_met:
+                reason = f"短期统计窗口内暂时达标，但{base}，请先扩能或延长仿真周期复核"
+            else:
+                reason = f"{base}；统计窗口内没有任何扫描点达到交付目标，请先扩能或延长仿真周期复核"
+        elif per_point_short_term:
+            # ③ 逐点实际可持续供给不足：受控投料吞吐低于目标所需供给，靠期初成品净消耗维持
+            reason = (
+                f"存在扫描点短期交付达标，但其受控投料吞吐低于目标所需供给 {required_good_th:.2f} 件/天，"
+                f"靠期初成品库存净消耗约 {max_drawdown:.0f} 件维持："
+                "限 WIP 无法解决产能不足，请先扩能或提高扫描上限后复核"
+            )
+        elif not_stalled and all(p.backorder_cohort_insufficient for p in not_stalled):
+            # ④ 全部非停滞点因宽限期队列入样 0 被排除（证据不足）
+            reason = "当前统计窗口与宽限期组合下无符合条件的需求样本（入样 0 笔），证据不足"
         elif not eligible:
+            # ⑤ 全部非停滞点因欠交完成率低于门槛被排除：优先报欠交完成率不足，产能只作背景附注
             reason = (
                 f"所有扫描点的欠交完成率都低于 {min_backorder_clear_rate_pct:g}%：统计期内欠交未能基本清完，"
                 "请延长仿真天数或先解决产能与波动问题"
+            )
+            if rb > 0 and demand_day > rb + 1e-9:
+                reason += (
+                    f"（背景：需求 {demand_day:g} 件/天 超过瓶颈有效产能上限 r_b = {rb:.2f} 件/天，"
+                    "但本次未达标的主因是欠交完成率不足）"
+                )
+        elif rb > 0 and demand_day > rb + 1e-9:
+            reason = (
+                f"需求 {demand_day:g} 件/天 超过瓶颈有效产能上限 r_b = {rb:.2f} 件/天，"
+                "限 WIP 无法解决产能不足"
             )
         else:
             reason = "最高扫描点仍未达到目标交付率，请提高扫描上限或先解决产能与波动问题"
@@ -2500,14 +3015,16 @@ def run_wip_sweep_experiment(
             )
         prev_label = point.bottleneck_label
 
+    # 整改 B5（P2-01）：口径说明统一为业务中文表述，不再暴露 avg_wip_observed /
+    # service_level_pct / final_delivery_rate_pct / proc_unit_factor 等程序字段名与 W_0 / r_b 符号
     notes: list[str] = [
-        f"静态理想临界在制品 W_0 = {w0:.2f} 件，瓶颈有效产能上限 r_b = {rb:.2f} 件/天",
-        "avg_wip_observed 为制造边界时间平均在制品（与 W_0 同口径）",
-        "service_level_pct 为即时满足率（欠交补交不计入）；需要含补交口径时看 final_delivery_rate_pct",
+        f"静态理想临界在制品 {w0:.2f} 件，瓶颈有效产能上限 {rb:.2f} 件/天",
+        "扫描点的平均在制品按制造边界的时间平均口径统计，与理想临界在制品同口径",
+        "即时满足率不含欠交补交；需要含补交口径时看最终交付率（含补交）",
     ]
     if any(node.type == "assembly_process" for node in graph.nodes):
         notes.append(
-            "装配合流按 1 / proc_unit_factor 计入通行卡占用，口径偏保守；极小上限下可能出现停滞点"
+            "装配合流按折算系数计入通行卡占用，口径偏保守；极小上限下可能出现停滞点"
         )
     if any(point.stalled for point in out_points):
         notes.append("存在停滞点（统计期内无进入与产出）：不计入推荐区间，也不得当作有效产能")
@@ -2519,6 +3036,33 @@ def run_wip_sweep_experiment(
         notes.append(
             f"欠交完成率 = 期内补交完成 ÷ 期内欠交发生，需 ≥ {min_backorder_clear_rate_pct:g}%；"
             "不达标的扫描点标记「欠交未清」，不计入推荐区间"
+        )
+    if narrow_note:
+        notes.append(narrow_note)
+    if any(p.th_ci95 is None or p.ct_ci95_days is None for p in out_points):
+        notes.append(
+            "仅 1 次复制（或有效样本不足 2 次）时无法估计 95% 置信区间："
+            "对应扫描点不显示 ± 区间与置信带，只给单点估计"
+        )
+    if any(p.backorder_cohort_insufficient for p in out_points):
+        notes.append(
+            "存在宽限期队列入样需求为 0 的扫描点：补交口径达成率为空（证据不足），不计入推荐区间；"
+            "这与「无欠交（无需补交）」不同"
+        )
+    if any(p.sustained_capacity_warning for p in out_points):
+        notes.append(
+            "存在稳态产能不足警示点：统计窗口内看似达标，但瓶颈有效产能上限无法长期覆盖需求，"
+            "不计入推荐区间"
+        )
+    if per_point_reject:
+        notes.append(
+            "存在实测吞吐低于目标所需供给且伴随成品库存净消耗的扫描点："
+            "短期交付达标靠期初成品库存维持，不得计入推荐区间"
+        )
+    if any(p.ct_sample_scope == "all_exits_fallback" for p in out_points):
+        notes.append(
+            "存在无合格离界样本的扫描点：流动时间回退为全部离界样本（含报废件）均值，"
+            "不得当作客户产品流动时间使用"
         )
 
     return WipSweepResultOut(

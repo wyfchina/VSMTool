@@ -39,7 +39,7 @@ export function ProcessInspector({
   const loadPct = metric?.load_ratio_pct ?? 0;
   const loadCls = loadPct > 100 ? 'is-bad' : loadPct >= 85 ? 'is-warn' : 'is-ok';
 
-  // V1.2 T2.2：现场秒表样本自动算净加工波动 CV₀（至少 3 个正样本，与后端 _resolve_cv0 同口径）
+  // 整改 B3（P1-08）：现场秒表样本先过滤 x > 0 且有限，过滤后 ≥ 3 条才按样本标准差 ÷ 均值算 CV₀（与后端 _resolve_cv0 同口径）
   const ctSamples = Array.isArray(d.fieldCtSamplesSec)
     ? d.fieldCtSamplesSec.filter(
         (v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0,
@@ -386,22 +386,22 @@ export function ProcessInspector({
                 <div className="inspector-tip">
                   <span
                     className={`vsm-badge ${
-                      manualCv0 !== null
-                        ? 'badge-warn'
-                        : autoCv0 !== null
-                          ? 'badge-info'
+                      autoCv0 !== null
+                        ? 'badge-info'
+                        : manualCv0 !== null
+                          ? 'badge-warn'
                           : 'badge-muted'
                     }`}
                   >
-                    {manualCv0 !== null
-                      ? `手工指定 CV₀ = ${manualCv0.toFixed(3)}`
-                      : autoCv0 !== null
-                        ? `秒表自动 CV₀ = ${autoCv0.toFixed(3)}（${ctSamples.length} 个样本）`
-                        : '无秒表样本（至少 3 个正样本才自动计算）'}
+                    {autoCv0 !== null
+                      ? `当前生效：秒表样本 CV₀ = ${autoCv0.toFixed(3)}（${ctSamples.length} 个有效样本）`
+                      : manualCv0 !== null
+                        ? `当前生效：手工指定 CV₀ = ${manualCv0.toFixed(3)}（有效秒表样本 ${ctSamples.length} 条，不足 3 条）`
+                        : `当前生效：仿真配置或默认 0.10（有效秒表样本 ${ctSamples.length} 条，不足 3 条）`}
                   </span>
                   <div style={{ marginTop: 4 }}>
-                    净加工波动 CV₀ 优先级：现场秒表样本 → 节点手工指定 → 仿真配置或默认 0.10；
-                    流动诊断的波动性与排队估算按该口径读取。
+                    净加工波动取值顺序：有效秒表样本（先过滤非正数与非有限值，过滤后至少 3 条，按样本标准差 ÷
+                    均值）→ 节点手工指定 → 仿真配置或默认 0.10；流动诊断的波动性与排队估算按该口径读取。
                   </div>
                 </div>
                 <label className="field-check">
@@ -414,7 +414,7 @@ export function ProcessInspector({
                       })
                     }
                   />
-                  <span>手工指定净加工波动 CV₀（勾选后优先于秒表样本）</span>
+                  <span>手工指定净加工波动 CV₀（仅在有效秒表样本不足 3 条时生效）</span>
                 </label>
                 {manualCv0 !== null && (
                   <NumField

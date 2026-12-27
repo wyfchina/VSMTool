@@ -419,7 +419,7 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
               ))}
             </ul>
           )}
-          {applicability.suggested_subrange && applicability.suggested_subrange.length >= 2 && (
+          {applicability.suggested_subrange && applicability.suggested_subrange.length >= 2 ? (
             <div style={{ marginTop: 8 }}>
               <button
                 type="button"
@@ -434,7 +434,17 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
               >
                 改用建议的串联子段
               </button>
+              <div className="muted-note" style={{ marginTop: 4 }}>
+                该子段已按真实子边界复核为可用（不再受限），切换后可直接查看三基准曲线。
+              </div>
             </div>
+          ) : (
+            applicability.level === 'restricted' && (
+              <div className="muted-note" style={{ marginTop: 8 }}>
+                本图不存在可直接套用单品种串联基准的子段（候选子段经复核后仍受限），因此不提供切换按钮；
+                请改用离散仿真或 WIP 控投实验评估该拓扑。
+              </div>
+            )
           )}
         </div>
       )}
@@ -783,10 +793,9 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
               </div>
             )}
             <p className="muted-note" style={{ maxWidth: 'none', marginTop: 8 }}>
-              排队估算采用多机台 VUT 稳态近似（CT_q ≈ ((CV_a² + CV_e²)/2) ·
-              u^(√(2(m+1))−1)/(m(1−u)) · t_e），仅在利用率低于 99% 时给出；
-              CV₀ 优先取现场秒表样本（至少 3 个正样本），其次节点手工指定，最后取仿真配置或默认 0.10。
-              按批到货时按件 CV_a 会被批内零间隔放大：表格同时给出按批次到达波动与平均批大小供对照，排队估算仍按按件口径。
+              排队估算采用多机台稳态近似，仅在利用率低于 99% 时给出；完整表达式与符号说明见下方「查看技术细节」。
+              净加工波动优先取现场秒表样本（至少 3 个有效正样本），其次节点手工指定，最后取仿真配置或默认 0.10。
+              按批到货时按件到达波动会被批内零间隔放大：表格同时给出按批次到达波动与平均批大小供对照，排队估算仍按按件口径。
             </p>
           </div>
 
@@ -938,6 +947,21 @@ export function FlowDiagnosticsPanel({ onLocateNode }: FlowDiagnosticsPanelProps
                       <td colSpan={3}>
                         本页指标按半开窗口［预热结束，仿真结束）计数，结束时刻的事件不计入；
                         仿真结果页的历史字段仍按旧窗口统计，同一次仿真出现小幅差异属正常。
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>排队估算表达式</th>
+                      <td colSpan={3}>
+                        CT_q ≈ ((CV_a² + CV_e²)/2) · u^(√(2(m+1))−1)/(m(1−u)) · t_e
+                        （多机台 VUT 稳态近似：CT_q 排队时长，CV_a 到达波动，CV_e 有效加工波动，
+                        u 利用率，m 机台数，t_e 有效加工时间；仅在利用率低于 99% 时给出）
+                      </td>
+                    </tr>
+                    <tr>
+                      <th>净加工波动取值顺序</th>
+                      <td colSpan={3}>
+                        CV₀ 有效秒表样本（先过滤 x &gt; 0 且有限，过滤后 ≥ 3 条按样本标准差 ÷ 均值）→
+                        节点手工指定 → 仿真配置或默认 0.10
                       </td>
                     </tr>
                     {littles && (

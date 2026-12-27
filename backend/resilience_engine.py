@@ -100,6 +100,10 @@ def validate_disruption_target(graph: VsmGraph, disruption: DisruptionSpec) -> N
 
 def validate_resilience_request(request: ResilienceRequest | ResilienceCompareRequest) -> None:
     """校验韧性请求的跨字段约束；不满足时抛 ValueError（由调用方转 400）。"""
+    # 整改 C4（R2-04）：布尔值不得当作复制次数 / 随机种子。Pydantic 的 before-validator 只覆盖
+    # 正常构造路径；绕过校验（model_copy / model_construct）时在此显式拒绝，与仿真内核口径一致。
+    if isinstance(request.replications, bool) or isinstance(request.base_seed, bool):
+        raise ValueError("replications 与 base_seed 必须是整数，不能传入布尔值")
     if request.warmup_days >= request.sim_days:
         raise ValueError("预热天数（warmup_days）必须小于总仿真天数（sim_days）")
     if request.disruption.start_day >= request.sim_days:

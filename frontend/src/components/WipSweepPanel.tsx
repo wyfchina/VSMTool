@@ -125,7 +125,9 @@ function WipSweepChart({
     const points = result.points;
     const maxCtDays = Math.max(
       0,
-      ...points.map((p) => Math.max(p.ct_mean_days + p.ct_ci95_days, p.ct_p95_days)),
+      ...points.map((p) =>
+        Math.max((p.ct_mean_days ?? 0) + (p.ct_ci95_days ?? 0), p.ct_p95_days ?? 0),
+      ),
       ...(hasTheory
         ? visibleCurves.map((c) => Math.max(c.ct_best_days, c.ct_pwc_days, c.ct_worst_days))
         : [0]),
@@ -140,13 +142,20 @@ function WipSweepChart({
       Number(
         (mode === 'th' ? thPerDay / rateDivisor : (ctDays * availSec) / time.unitSec).toFixed(4),
       );
-    const toCi = (p: WipSweepPointDTO): number =>
-      Number(
-        (mode === 'th'
-          ? p.th_ci95 / rateDivisor
-          : (p.ct_ci95_days * availSec) / time.unitSec
-        ).toFixed(4),
+    /** 流动时间为空（无观测样本 / 停滞）时返回 null，交给 ECharts 留空而不是画成 0 */
+    const toYOrNull = (p: WipSweepPointDTO): number | null => {
+      if (mode === 'th') return Number((p.th_mean / rateDivisor).toFixed(4));
+      if (p.ct_mean_days === null || p.ct_mean_days === undefined) return null;
+      return Number(((p.ct_mean_days * availSec) / time.unitSec).toFixed(4));
+    };
+    /** 复制数 < 2（或有效样本不足 2 次）时后端给 null：不得画置信带、不得显示 ± 0 */
+    const toCi = (p: WipSweepPointDTO): number | null => {
+      const raw = mode === 'th' ? p.th_ci95 : p.ct_ci95_days;
+      if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
+      return Number(
+        (mode === 'th' ? raw / rateDivisor : (raw * availSec) / time.unitSec).toFixed(4),
       );
+    };
 
     const live = points
       .filter((p) => !p.stalled)
@@ -188,15 +197,19 @@ function WipSweepChart({
 
     // 95% 置信带：用自定义多边形直接围出「均值 ± CI95」面积。
     // 不用 stack + areaStyle：值轴上堆叠面积会把多边形延伸到坐标区边缘（实测渲染越界）。
-    const bandPoints = live.map((p) => {
-      const mean = toY(p.th_mean, p.ct_mean_days);
-      const ci = toCi(p);
-      return {
-        x: toX(p.avg_wip_observed),
-        lower: Math.max(0, Number((mean - ci).toFixed(4))),
-        upper: Number((mean + ci).toFixed(4)),
-      };
-    });
+    const bandPoints = live
+      .map((p) => {
+        const mean = toYOrNull(p);
+        const ci = toCi(p);
+        // 单次复制（或有效样本不足 2 次）时没有置信区间：不画置信带，只留单点估计
+        if (mean === null || ci === null) return null;
+        return {
+          x: toX(p.avg_wip_observed),
+          lower: Math.max(0, Number((mean - ci).toFixed(4))),
+          upper: Number((mean + ci).toFixed(4)),
+        };
+      })
+      .filter((b): b is { x: number; lower: number; upper: number } => b !== null);
     if (bandPoints.length >= 2) {
       series.push({
         name: '95% 置信区间',
@@ -251,7 +264,7 @@ function WipSweepChart({
       symbolSize: 8,
       itemStyle: { color: '#0f766e' },
       lineStyle: { width: 2.5 },
-      data: live.map((p) => [toX(p.avg_wip_observed), toY(p.th_mean, p.ct_mean_days)]),
+      data: live.map((p) => [toX(p.avg_wip_observed), toYOrNull(p)]),
       markLine: {
         symbol: ['none', 'none'] as [string, string],
         silent: true,
@@ -282,7 +295,7 @@ function WipSweepChart({
         type: 'scatter',
         symbolSize: 9,
         itemStyle: { color: '#f3f4f6', borderColor: '#6b7280', borderWidth: 1.5 },
-        data: stalled.map((p) => [toX(p.avg_wip_observed), toY(p.th_mean, p.ct_mean_days)]),
+        data: stalled.map((p) => [toX(p.avg_wip_observed), toYOrNull(p)]),
       });
     }
 
@@ -336,11 +349,15 @@ function WipSweepChart({
             return `${item.marker ?? ''}${item.seriesName ?? ''}：${text} ${yUnit}${capNote}`;
           });
           if (hit) {
-            const mean = toY(hit.th_mean, hit.ct_mean_days);
+            const mean = toYOrNull(hit);
             const ci = toCi(hit);
-            lines.push(
-              `95% 置信区间：${Math.max(0, mean - ci).toFixed(2)} ~ ${(mean + ci).toFixed(2)} ${yUnit}`,
-            );
+            if (mean !== null && ci !== null) {
+              lines.push(
+                `95% 置信区间：${Math.max(0, mean - ci).toFixed(2)} ~ ${(mean + ci).toFixed(2)} ${yUnit}`,
+              );
+            } else {
+              lines.push('95% 置信区间：无法估计（仅 1 次复制或有效样本不足 2 次）');
+            }
           }
           const head = `在制品 ${typeof wip === 'number' ? wip.toFixed(1) : '—'} 件`;
           return [head, ...lines].join('<br/>');
@@ -764,11 +781,33 @@ export function WipSweepPanel({
   const rateDivisor = unit === 'day' ? 1 : hoursPerDay;
   const rateUnit = unit === 'day' ? '件/天' : '件/小时';
   const rateText = (v: number): string => (v / rateDivisor).toFixed(2);
+  /**
+   * 整改 B5（P2-01）：件/小时视图下同步换算说明与原因文案里的速率单位，避免残留「件/天」。
+   * 后端口径提示与推荐原因按件/天给出，前端按本次有效工作时间换算后展示。
+   */
+  const syncRateUnit = (text: string): string =>
+    unit === 'day'
+      ? text
+      : text.replace(
+          /(\d+(?:\.\d+)?) 件\/天/g,
+          (_m, v: string) => `${(Number(v) / rateDivisor).toFixed(2)} 件/小时`,
+        );
+  /** 流动时间：空值（无观测样本 / 停滞）显示 —，不显示 0 或「暂无数据」 */
+  const ctText = (days: number | null | undefined): string =>
+    days === null || days === undefined || !Number.isFinite(days) ? '—' : fmtDuration(days, availSec);
 
   const canStart = !!altId && !dirty && !isRunning && validation.payload !== null;
 
-  const statusOf = (p: WipSweepPointDTO): { text: string; cls: string } => {
-    if (p.stalled) return { text: '停滞', cls: 'vsm-badge badge-danger' };
+  const statusOf = (
+    p: WipSweepPointDTO,
+  ): { text: string; cls: string; title?: string } => {
+    if (p.stalled) {
+      return {
+        text: '停滞',
+        cls: 'vsm-badge badge-danger',
+        title: p.reject_reason ?? undefined,
+      };
+    }
     if (
       rec &&
       rec.wip_cap_low !== null &&
@@ -778,8 +817,22 @@ export function WipSweepPanel({
     ) {
       return { text: '推荐区间', cls: 'vsm-badge badge-info' };
     }
+    // 整改 C2（R2-02）：优先消费后端统一判定（与推荐区间筛选同源，按未舍入原值比较），
+    // 不再用舍入后的展示百分数在页面重算；历史结果缺该字段时才回退到本地重算。
+    if (typeof p.meets_targets === 'boolean') {
+      return p.meets_targets
+        ? { text: '达标', cls: 'vsm-badge badge-muted' }
+        : {
+            text: '未达标',
+            cls: 'vsm-badge badge-warn',
+            title: p.reject_reason ?? undefined,
+          };
+    }
     const meets =
       !!rec &&
+      // 稳态产能不足（吃老本假达标）与队列入样为 0（证据不足）都不能算达标
+      p.sustained_capacity_warning !== true &&
+      p.backorder_cohort_insufficient !== true &&
       p.service_level_pct >= rec.target_service_level_pct - 1e-9 &&
       (rec.target_otd_pct === null || p.on_time_delivery_pct >= rec.target_otd_pct - 1e-9) &&
       (rec.target_final_delivery_rate_pct === null ||
@@ -1104,14 +1157,14 @@ export function WipSweepPanel({
                 推荐 WIP 上限区间：{rec.wip_cap_low} ~ {rec.wip_cap_high} 件
               </strong>
               <div style={{ marginTop: 2 }}>
-                下限为满足目标的最小上限；上限是裕度值（扫描表下一档与 20% 裕度取较紧者），
-                <strong>不一定是已实际仿真的扫描点</strong>。
+                下限为满足目标的最小上限；上限是<strong>连续达标且已实际仿真</strong>的扫描点中，在向上取整的裕度内
+                （不超过下限的 20% 缓冲）取<strong>连续达标的最大实测上限</strong>——停滞点与未达标点一律排除，上界不会越出已测范围。
               </div>
             </div>
           ) : (
             <div className="deviation-banner is-warning">
               <strong>当前扫描范围内无法达标，不给出推荐上限。</strong>
-              {rec.reason && <div style={{ marginTop: 2 }}>{rec.reason}</div>}
+              {rec.reason && <div style={{ marginTop: 2 }}>{syncRateUnit(rec.reason)}</div>}
             </div>
           )}
 
@@ -1130,6 +1183,20 @@ export function WipSweepPanel({
             />
           </div>
 
+          {result.points.some(
+            (p) =>
+              p.th_ci95 === null ||
+              p.th_ci95 === undefined ||
+              p.ct_ci95_days === null ||
+              p.ct_ci95_days === undefined,
+          ) && (
+            <div className="deviation-banner is-warning" style={{ marginTop: 10 }}>
+              <AlertTriangle size={14} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+              仅 1 次复制（或有效样本不足 2 次），无法估计 95% 置信区间：表中吞吐与流动时间只给单点估计，
+              图上不绘制 95% 置信带，也不显示 ± 0。
+            </div>
+          )}
+
           <div className="table-scroll" style={{ marginTop: 10 }}>
             <table className="data-table">
               <thead>
@@ -1138,7 +1205,7 @@ export function WipSweepPanel({
                   <th>实测平均 WIP</th>
                   <th>吞吐（{rateUnit}）</th>
                   <th>流动时间（均值 ± CI95）</th>
-                  <th>CT P95</th>
+                  <th title="P95 为多次复制合并观测样本口径；无观测样本或停滞时显示 —">CT P95</th>
                   <th>交付达成率</th>
                   <th>按期交付率</th>
                   <th>最终交付率</th>
@@ -1157,24 +1224,49 @@ export function WipSweepPanel({
                     <tr key={p.wip_cap} className={p.stalled ? 'row-danger' : undefined}>
                       <td>{p.wip_cap} 件</td>
                       <td>{fmt(p.avg_wip_observed, 2)}</td>
-                      <td>
-                        {rateText(p.th_mean)} ± {rateText(p.th_ci95)}
+                      <td
+                        title={
+                          p.th_ci95 === null || p.th_ci95 === undefined
+                            ? '仅 1 次复制（或有效样本不足 2 次），无法估计 95% 置信区间'
+                            : undefined
+                        }
+                      >
+                        {rateText(p.th_mean)}
+                        {p.th_ci95 === null || p.th_ci95 === undefined
+                          ? '（无 CI）'
+                          : ` ± ${rateText(p.th_ci95)}`}
                       </td>
-                      <td>
-                        {fmtDuration(p.ct_mean_days, availSec)}（±{fmtDuration(p.ct_ci95_days, availSec)}）
+                      <td
+                        title={
+                          p.ct_ci95_days === null || p.ct_ci95_days === undefined
+                            ? '仅 1 次复制（或有效样本不足 2 次），无法估计 95% 置信区间'
+                            : undefined
+                        }
+                      >
+                        {ctText(p.ct_mean_days)}
+                        {p.ct_ci95_days === null || p.ct_ci95_days === undefined
+                          ? ''
+                          : `（±${fmtDuration(p.ct_ci95_days, availSec)}）`}
                       </td>
-                      <td>{fmtDuration(p.ct_p95_days, availSec)}</td>
+                      <td>{ctText(p.ct_p95_days)}</td>
                       <td>{pct(p.service_level_pct)}</td>
                       <td>{pct(p.on_time_delivery_pct)}</td>
                       <td>
                         {p.final_delivery_rate_pct === null ? '—' : pct(p.final_delivery_rate_pct)}
                       </td>
                       {cohortBasis && (
-                        <td>
-                          {p.final_delivery_rate_cohort_pct === null ||
-                          p.final_delivery_rate_cohort_pct === undefined
-                            ? '—'
-                            : pct(p.final_delivery_rate_cohort_pct)}
+                        <td
+                          title={`宽限期队列入样需求 ${fmt(
+                            p.backorder_cohort_demand_units ?? 0,
+                            1,
+                          )} 笔（各复制均值）· 期末未清欠交 ${fmt(p.backorder_end_units ?? 0, 1)} 件`}
+                        >
+                          {p.backorder_cohort_insufficient
+                            ? '证据不足（入样 0 笔）'
+                            : p.final_delivery_rate_cohort_pct === null ||
+                                p.final_delivery_rate_cohort_pct === undefined
+                              ? '—'
+                              : pct(p.final_delivery_rate_cohort_pct)}
                         </td>
                       )}
                       {cohortBasis && (
@@ -1182,12 +1274,17 @@ export function WipSweepPanel({
                           title={`期内欠交发生 ${fmt(p.backorder_created_units ?? 0, 1)} 件 · 补交完成 ${fmt(
                             p.backorder_fulfilled_units ?? 0,
                             1,
-                          )} 件 · 期末未清 ${fmt(p.backorder_end_units ?? 0, 1)} 件`}
+                          )} 件 · 期末未清 ${fmt(p.backorder_end_units ?? 0, 1)} 件 · 队列入样需求 ${fmt(
+                            p.backorder_cohort_demand_units ?? 0,
+                            1,
+                          )} 笔`}
                         >
-                          {p.backorder_clear_rate_pct === null ||
-                          p.backorder_clear_rate_pct === undefined
-                            ? '—'
-                            : pct(p.backorder_clear_rate_pct)}
+                          {(p.backorder_created_units ?? 0) <= 0
+                            ? '无欠交（无需补交）'
+                            : p.backorder_clear_rate_pct === null ||
+                                p.backorder_clear_rate_pct === undefined
+                              ? '—'
+                              : pct(p.backorder_clear_rate_pct)}
                         </td>
                       )}
                       <td>
@@ -1196,7 +1293,9 @@ export function WipSweepPanel({
                       <td>{p.conwip_active_max_units === null ? '—' : fmt(p.conwip_active_max_units, 1)}</td>
                       <td>{p.conwip_blocked_starts === null ? '—' : fmt(p.conwip_blocked_starts, 1)}</td>
                       <td>
-                        <span className={status.cls}>{status.text}</span>
+                        <span className={status.cls} title={status.title}>
+                          {status.text}
+                        </span>
                         {p.backorder_incomplete && (
                           <span
                             className="vsm-badge badge-warn"
@@ -1206,6 +1305,55 @@ export function WipSweepPanel({
                             欠交未清
                           </span>
                         )}
+                        {p.backorder_cohort_insufficient && (
+                          <span
+                            className="vsm-badge badge-warn"
+                            style={{ marginLeft: 4 }}
+                            title="当前统计窗口与宽限期组合下队列入样为 0 笔，证据不足：不判达标"
+                          >
+                            证据不足
+                          </span>
+                        )}
+                        {p.sustained_capacity_warning && (
+                          <span
+                            className="vsm-badge badge-warn"
+                            style={{ marginLeft: 4 }}
+                            title={
+                              p.reject_reason ??
+                              '窗口内看似达标，但成品库存净消耗、稳态产能不足，长期无法持续满足交付目标'
+                            }
+                          >
+                            稳态产能不足
+                          </span>
+                        )}
+                        {/* 整改 C2（R2-02）：逐点实际可持续供给不足的短期达标点，单独给出「短期耗库 / 不可持续」徽标，
+                            悬浮显示后端给出的未通过原因（含未舍入原始率与分子分母） */}
+                        {p.sustained_capacity_warning &&
+                          (p.fg_net_drawdown_units ?? 0) > 0 && (
+                            <span
+                              className="vsm-badge badge-warn"
+                              style={{ marginLeft: 4 }}
+                              title={
+                                p.reject_reason ??
+                                '该上限下实测吞吐低于目标所需供给，靠期初成品库存净消耗维持短期交付'
+                              }
+                            >
+                              短期耗库
+                            </span>
+                          )}
+                        {p.sustained_capacity_warning &&
+                          (p.fg_net_drawdown_units ?? 0) <= 0 && (
+                            <span
+                              className="vsm-badge badge-warn"
+                              style={{ marginLeft: 4 }}
+                              title={
+                                p.reject_reason ??
+                                '该上限下实测供给无法长期持续满足交付目标'
+                              }
+                            >
+                              不可持续
+                            </span>
+                          )}
                       </td>
                     </tr>
                   );
@@ -1230,7 +1378,7 @@ export function WipSweepPanel({
               <strong>口径提示：</strong>
               <ul style={{ margin: '2px 0 0 18px', padding: 0 }}>
                 {result.notes.map((note, idx) => (
-                  <li key={idx}>{note}</li>
+                  <li key={idx}>{syncRateUnit(note)}</li>
                 ))}
               </ul>
             </div>

@@ -59,7 +59,7 @@
 | `type` | 中文业务名称 | 核心 `data` 参数 |
 | :--- | :--- | :--- |
 | `supplier` | 供应商 | `label`, `productName`, `packagingSize`, `restockingTimeSec`, `restockingTimePerOrder`, `deliveryFrequencyDays`, `batchSize`, `reliabilityPct`, `shiftCalendarId` |
-| `process` / `assembly_process` | 生产 / 组装工序 | `label`, `productName`, `productEntries[]`（多产品 CT/良率）, `foreignOrders[]`（共享机台外部订单占用）, `isValueAdding`, `cycleTimeSec`, `changeoverTimeSec`, `setupMode` (`simple`/`matrix`), `setupMatrix`, `batchSize`, `transferQuantity`, `bomMultiplier`, `machines`, `operators`, `uptimePct`, `availabilityBasis`, `mttrSec`, `yieldPct`, `scrapRatePct`, `reworkRatePct`, `reworkAtStation`, `minReworkSec`/`maxReworkSec`, `exitStrategy`, `allBaseProdInStorageNecessary`, `shiftCalendarId`, `measurementPoint` |
+| `process` / `assembly_process` | 生产 / 组装工序 | `label`, `productName`, `productEntries[]`（多产品 CT/良率）, `foreignOrders[]`（共享机台外部订单占用）, `isValueAdding`, `cycleTimeSec`, `changeoverTimeSec`, `setupMode` (`simple`/`matrix`), `setupMatrix`, `batchSize`, `transferQuantity`, `bomMultiplier`, `machines`, `operators`, `uptimePct`, `availabilityBasis`, `mttrSec`, `yieldPct`, `scrapRatePct`, `reworkRatePct`, `reworkAtStation`, `minReworkSec`/`maxReworkSec`, `exitStrategy`, `allBaseProdInStorageNecessary`, `shiftCalendarId`, `measurementPoint`, `fieldCtSamplesSec[]`（现场秒表样本，秒；有效样本 = 正数且有限值，**先过滤再计数**，过滤后 ≥3 条时净加工波动 CV₀ = 样本标准差 ÷ 均值）, `processCtCv`（手工指定净加工波动 CV₀，**仅在有效秒表样本不足 3 条时生效**） |
 | `lead_process` | 通过时间工序 | `label`, `leadTimeMin`（固定通过时间/分）, `maxConcurrency`（最大并行批次）, `isValueAdding`, `measurementPoint` |
 | `inventory` / `fifo_lane` | 库存 / FIFO 通道 | `label`, `productName`, `productEntries[]`, `quantity`, `delayTimeSec`（入库延期秒数）, `maxCapacity`（`-1` 表无限）, `isFifo`, `measurementPoint` |
 | `supermarket` | 超市（拉动缓冲） | `label`, `productName`, `productEntries[]`, `quantity`, `safetyStock`, `reorderPoint`, `maxStock`/`maxCapacity`, `kanbanCards`, `delayTimeSec`, `stockCheckIntervalSec`, `measurementPoint` |
@@ -132,6 +132,26 @@
 | `wip_series[]` | 随仿真天数变化的 `total_wip`、`cumulative_output` 与分缓冲曲线采样点 |
 | `replication_summaries[]` | 各独立随机种子的蒙特卡洛单次结果明细 |
 | `product_metrics[]` | 多产品仿真分 SKU KPI 明细（`product_name`、`target_daily_demand`、`avg_daily_throughput`、`total_completed_units`、`avg_lead_time_days`、`p95_lead_time_days`、`service_level_pct`、`on_time_delivery_pct`） |
+| `flow_metrics_basis` / `lead_time_basis` | 流动统计口径号与流动时间来源。当前口径 `v1.1.2_local_units_conservation`；缺该字段的历史 JSON / SQLite 记录按 **legacy 纯缓冲口径**隔离解释（`legacy_buffer_only`），不参与当前口径的流量守恒与利特尔检验。`lead_time_basis`：`observed` / `inferred_littles_law` / `legacy` |
+| `avg_wip_units` / `system_avg_wip_units` / `in_process_avg_wip_units` | `avg_wip_units` 是**纯缓冲口径**的时间平均在制品（不含工序内加工中件，历史结果同口径，**口径不得变更**）；`system_avg_wip_units` 为全图口径（缓冲 + 在机，原始单位不做 BOM 折算）；`in_process_avg_wip_units` 为在机部分。历史结果缺失后两者时为 `null` |
+| `flow_boundaries{}` | 各测量边界（制造 / 交付 / 自定义区间）的同口径统计（吞吐、平均 CT、P95 CT、CT 样本数、流动时间口径）；`replication_summaries[].mfg_*` 是单次复制的制造边界未舍入值，扫描与诊断共用同一份数据 |
+| `demand_events_total` / `fulfilled_demand_total` / `on_time_events_total` | 需求事件数 / 即时满足事件数 / 按期交付事件数（跨复制**整数原值**）。扫描层据此对「即时满足率 / 按期率」按**未舍入原值**判定达标，避免展示字段 2 位小数舍入翻转阈值结论；历史结果缺字段时为 `null`，扫描层回退到展示字段 |
+| `backorder_created_total` / `backorder_fulfilled_total` | 欠交发生 / 补交完成的整数合计（跨复制），欠交完成率按原值判定；历史结果缺字段时为 `null` |
+| `backorder_cohort_demand_total` / `backorder_cohort_delivered_total` | 宽限期队列口径的入样需求数与已交付数（整数合计）。**入样为 0 时队列口径达成率必须为 `null`（证据不足），不得记 100%**；历史结果缺字段时为 `null` |
+| `fg_wip_window_start` / `fg_wip_window_end` / `fg_net_drawdown_units` | 统计窗口期初 / 期末成品库存与净消耗件数（`max(0, 期初 − 期末)`），用于识别「靠吃掉期初成品库存暂时达标」的扫描点 |
+| `sustained_capacity_warning` | 稳态可持续产能不足警示：窗口内因消耗期初库存看似达标、长期产能不足时为 `true` |
+| `wip_cap_mode` / `wip_cap_units` / `conwip_active_max_units` / `conwip_blocked_starts` / `conwip_trimmed_units` | CONWIP 受控投料回执：模式（`none` / `conwip`）、制造边界内在制品上限、通行卡占用历史峰值（应始终 ≤ 上限）、入口放行被拦截次数、t=0 超限被裁剪件数；未开启时除模式外均为 `null` |
+
+### 4.1 WIP 控投扫描与流动诊断的 Batch C 新增字段
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `WipSweepPointOut.meets_targets` | 后端**统一达标结论**（`bool \| null`），与推荐区间筛选严格共用同一份判定（按未舍入原值比较）；历史结果缺字段时为 `null`，前端回退本地重算 |
+| `WipSweepPointOut.reject_reason` | 未通过时的简洁中文原因（通过为 `null`）。展示百分数因四舍五入看似达标而未舍入原值不足时（如 23749/25000 = 94.996% < 95%），原因中显式带出 **3 位小数原始率与分子 / 分母**；交付类未达标与逐点可持续供给不足同时存在时全部列出 |
+| `WipSweepPointOut.ct_sample_scope` | 流动时间观测样本来源：`good_only`（合格离界样本）/ `all_exits_fallback`（**无合格样本时回退全部离界样本，含报废件**，不得当作客户产品流动时间，如全报废场景）/ `none`（无观测样本或停滞点） |
+| `WipSweepPointOut.th_ci95` / `ct_ci95_days` | **基于复制均值的 95% 置信区间半宽**；`ct_mean_days` / `ct_p95_days` 是多次复制**合并观测样本**的均值与 P95，两者口径不同，不得互相替代；有效复制 < 2 次时置信区间为 `null`（不得显示 `± 0`） |
+| `CurveApplicabilityOut.forced_extrapolation` / `forced_warning` | 受限拓扑（`level == "restricted"`）下 `force_curves=true` **实际输出外推曲线**时为 `true`，并给出专门中文警告：本次曲线为显式强制外推输出，仅供专家复核，不得直接用于现场投料或产能决策；未强制外推时为 `false` / `null` |
+| 逐点实际可持续供给护栏（扫描层行为） | 目标所需供给 = 需求 × 目标%；实测吞吐低于该值**且**伴随成品库存净消耗的点不计入推荐区间（短期交付达标时打 `sustained_capacity_warning`）；零产能（静态产能与实产均为 0）时禁止任何正目标推荐；吞吐已达目标所需供给的点不受拦截 |
 
 ---
 

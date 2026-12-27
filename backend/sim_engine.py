@@ -860,13 +860,23 @@ def _compile_topology(
             max_rew = 0.0
             foreign_specs: list[tuple[str, float, float, float]] = []
         else:
-            raw_ct = _to_float(d.get("cycleTimeSec"), 30.0)
-            ct = max(0.5, raw_ct if raw_ct > 0 else (sum(entry_cts) / len(entry_cts) if entry_cts else 30.0))
+            # 整改 A5（P1-06）：不再静默回退 30 秒。CT 缺失或 ≤ 0 且产品明细中无有效正 CT 时直接拒绝，
+            # 避免「零 CT 被当成 30 秒」跑出看似合理的吞吐。
+            raw_ct = _to_float(d.get("cycleTimeSec"), 0.0)
+            if raw_ct > 0:
+                ct = max(0.5, raw_ct)
+            elif entry_cts:
+                ct = max(0.5, sum(entry_cts) / len(entry_cts))
+            else:
+                raise ValueError(
+                    f"工序「{str(d.get('label') or node.id)}」缺少有效的正加工周期时间（CT），无法运行仿真"
+                )
             co = max(0.0, _to_float(d.get("changeoverTimeSec"), 0.0))
             batch = max(1, _to_int(d.get("batchSize"), 1))
             machines_n = max(1, _to_int(d.get("machines"), 1))
             uptime = min(1.0, max(0.05, _to_float(d.get("uptimePct"), 100.0) / 100.0))
-            yld = min(1.0, max(0.05, _to_float(d.get("yieldPct"), 100.0) / 100.0))
+            # 整改 A5（P1-06）：良率合法范围 [0, 1]，不再静默抬到 5%——良率 0 必须真实产出 0 件合格品
+            yld = min(1.0, max(0.0, _to_float(d.get("yieldPct"), 100.0) / 100.0))
             node_mttr_sec = _to_float(d.get("mttrSec"), 0.0)
             mttr_sec = node_mttr_sec if node_mttr_sec > 0 else config.mttr_min * 60.0
             mtbf_sec = (
@@ -890,8 +900,10 @@ def _compile_topology(
                 else None
             )
             eff_avail = node_avail_sec if node_avail_sec is not None else avail_sec
-            scrap_rate = min(0.95, max(0.0, _to_float(d.get("scrapRatePct"), 0.0) / 100.0))
-            rework_rate = min(0.95, max(0.0, _to_float(d.get("reworkRatePct"), 0.0) / 100.0))
+            # 整改 A5（P1-06）：报废率 / 返修率合法范围 [0, 1]，不再静默压到 95%——
+            # 报废率 100% 必须真实产出 0 件合格品
+            scrap_rate = min(1.0, max(0.0, _to_float(d.get("scrapRatePct"), 0.0) / 100.0))
+            rework_rate = min(1.0, max(0.0, _to_float(d.get("reworkRatePct"), 0.0) / 100.0))
             rework_at_station = bool(d.get("reworkAtStation", False))
             min_rew = max(0.0, _to_float(d.get("minReworkSec"), 0.0))
             max_rew = max(min_rew, _to_float(d.get("maxReworkSec"), 0.0))
@@ -1279,6 +1291,9 @@ class _FlowRepStats:
     in_process_avg_units: float
     proc_in_process_avg: list[float]
     boundaries: dict[str, _FlowBoundaryRepStats]
+    # 整改 A4（P0-02）：统计窗口期初 / 期末成品缓冲总件数（物理件），用于识别靠吃掉期初成品库存达标
+    fg_wip_window_start: float = 0.0
+    fg_wip_window_end: float = 0.0
 
 
 @dataclass
@@ -1403,8 +1418,12 @@ def _run_single_replication(
     infinite_entry_set = set(entry_buf_indices) if has_infinite_entry else set()
 
     total_sec = config.sim_days * avail_sec
-    warmup_sec = min(config.warmup_days * avail_sec, total_sec * 0.8)
-    measure_sec = max(1.0, total_sec - warmup_sec)
+    # 整改 A3（P1-03）：预热期不再静默截断到 80%；统计窗口严格等于 sim_days − warmup_days。
+    # 绕过 Pydantic 校验（model_copy / model_construct）直接传入时在此显式拒绝。
+    if config.warmup_days >= config.sim_days:
+        raise ValueError("预热天数必须小于总仿真天数")
+    warmup_sec = config.warmup_days * avail_sec
+    measure_sec = total_sec - warmup_sec
     takt_sec = avail_sec / max(demand, 1e-6)
 
     disrupt_start_sec = disruption.start_day * avail_sec if disruption else float("inf")
@@ -1574,6 +1593,9 @@ def _run_single_replication(
     custom_proc_set = set(custom_proc_indices)
     boundary_wip_start: dict[str, float] = {}
     boundary_wip_end: dict[str, float] = {}
+    # 整改 A4（P0-02）：成品缓冲窗口期初 / 期末总件数（物理件）
+    fg_wip_start = 0.0
+    fg_wip_end = 0.0
 
     def _in_window(now: float) -> bool:
         """统计窗口为半开区间 [预热结束, 仿真结束)：结束时刻的事件不计入统计。"""
@@ -1745,22 +1767,30 @@ def _run_single_replication(
                     total += 1.0 / f
         return total
 
+    def _fg_wip_now() -> float:
+        """成品缓冲当前总件数（物理件）。"""
+        return float(sum(len(buffers[bi].queue) for bi in fg_buf_indices))
+
     def _snapshot_wip_window_start() -> None:
+        nonlocal fg_wip_start
         boundary_wip_start["manufacturing"] = _boundary_wip_now(mfg_buf_indices, mfg_proc_indices)
         boundary_wip_start["delivery"] = _boundary_wip_now(delivery_buf_indices, delivery_proc_indices)
         if has_measure_range:
             boundary_wip_start["custom_range"] = _boundary_wip_now(
                 custom_buf_indices, custom_proc_indices, custom_buf_unit_factor, custom_proc_unit_factor
             )
+        fg_wip_start = _fg_wip_now()
 
     def _snapshot_wip_window_end() -> None:
         """统计窗口终点快照：半开区间下取「结束时刻事件处理之前」的状态。"""
+        nonlocal fg_wip_end
         boundary_wip_end["manufacturing"] = _boundary_wip_now(mfg_buf_indices, mfg_proc_indices)
         boundary_wip_end["delivery"] = _boundary_wip_now(delivery_buf_indices, delivery_proc_indices)
         if has_measure_range:
             boundary_wip_end["custom_range"] = _boundary_wip_now(
                 custom_buf_indices, custom_proc_indices, custom_buf_unit_factor, custom_proc_unit_factor
             )
+        fg_wip_end = _fg_wip_now()
 
     def day_index(t_sec: float) -> int:
         return min(n_days - 1, max(0, int(t_sec // avail_sec)))
@@ -2572,6 +2602,12 @@ def _run_single_replication(
 
     while pq:
         now, _prio, _seq, kind, a1, a2 = heapq.heappop(pq)
+        if conwip_enabled:
+            # 整改 A5（P1-05）：在每个事件边界刷新制造边界在制品峰值。此刻上一事件已处理完毕、
+            # 状态自洽，覆盖入口取料上机、装配合流逐支路取料、外部缓冲转入边界内缓冲、机台完工
+            # 写入边界内输出缓冲等全部增加路径；若在处理中途采样，会把「机台仍持有工件、同时已
+            # 写入下游缓冲」的中间态重复计数（实测会把 8.5 件的装配瞬时峰值记成 9.5 件）。
+            _conwip_active(record=True)
         if now > total_sec + 1e-9:
             break
         if cohort_snapshot is None and now > cohort_cutoff_sec + 1e-9:
@@ -3084,6 +3120,8 @@ def _run_single_replication(
         in_process_avg_units=in_process_avg_all,
         proc_in_process_avg=proc_in_process_avg,
         boundaries=boundary_stats,
+        fg_wip_window_start=fg_wip_start,
+        fg_wip_window_end=fg_wip_end,
     )
 
     # 汇总工序五态占比（含外部工单加工占比）
@@ -3157,6 +3195,24 @@ def _run_single_replication(
         avg_lt = avg_wip_all / max(daily_tp, 1e-6) if daily_tp > 0 else 0.0
         p95_lt = avg_lt
 
+    # 整改 A1（P0-01）：单次复制的制造边界口径（未舍入），供扫描层与诊断层共用。
+    # 吞吐 = 合格离界件 ÷ 精确统计窗口；CT 优先合格离界件观测样本，无合格样本时回退全部观测样本；
+    # 无任何观测样本（如停滞）时 CT 均值 / P95 置空，绝不提前舍入。
+    mfg_rep = boundary_stats["manufacturing"]
+    mfg_measure_days = measure_sec / avail_sec
+    mfg_tp_per_day = (
+        mfg_rep.exits_count / mfg_measure_days if mfg_measure_days > 0 else 0.0
+    )
+    mfg_pref_samples = mfg_rep.ct_samples_good_days or mfg_rep.ct_samples_days
+    mfg_avg_ct = _mean(mfg_pref_samples) if mfg_pref_samples else None
+    mfg_p95_ct = _percentile(mfg_pref_samples, 95.0) if mfg_pref_samples else None
+    if mfg_rep.ct_samples_days:
+        mfg_basis = "observed"
+    elif (mfg_rep.exits_count + mfg_rep.scrap_out_count) > 0:
+        mfg_basis = "inferred_littles_law"
+    else:
+        mfg_basis = "no_output"
+
     rep_summary = ReplicationSummaryOut(
         seed=seed,
         daily_throughput=round(daily_tp, 1),
@@ -3164,6 +3220,11 @@ def _run_single_replication(
         p95_lead_time_days=round(p95_lt, 3),
         avg_wip=round(avg_wip_all, 1),
         service_level_pct=round(service_level, 2),
+        mfg_throughput_per_day=mfg_tp_per_day,
+        mfg_avg_ct_days=mfg_avg_ct,
+        mfg_p95_ct_days=mfg_p95_ct,
+        mfg_ct_sample_count=len(mfg_pref_samples),
+        mfg_lead_time_basis=mfg_basis,
     )
 
     daily_series = [
@@ -3239,6 +3300,43 @@ def _run_single_replication(
     )
 
 
+def _reject_bool_sim_ints(config: SimulationConfigIn) -> None:
+    """整改 C4（R2-04）：绕过 Pydantic 校验（``model_copy`` / ``model_construct``）传入布尔值时显式拒绝。
+
+    ``True`` / ``False`` 不能当复制次数或随机种子；Pydantic 的 before-validator 只覆盖正常
+    构造路径，内核入口必须自己再校验一次，保证 REST / MCP / 直接调用三入口口径一致。
+    """
+    if isinstance(config.replications, bool) or isinstance(config.base_seed, bool):
+        raise ValueError("replications 与 base_seed 必须是整数，不能传入布尔值")
+
+
+def validate_sim_inputs(
+    graph: VsmGraph,
+    config: SimulationConfigIn,
+    customer_demand_per_day: float | None = None,
+    available_time_sec_per_day: float | None = None,
+    shift_calendars: dict[str, float] | None = None,
+) -> None:
+    """提交前同步校验仿真入参（整改 A3 P1-03 / A5 P1-06），供异步端点前置返回 400。
+
+    只编译拓扑与校验配置，不运行事件循环：
+    - 预热天数 ≥ 总仿真天数 → ValueError（不再静默截断到 80%）；
+    - 工序缺少有效正加工周期时间（CT）→ ValueError（不再静默回退 30 秒）；
+    - 复制次数 / 随机种子为布尔值 → ValueError（整改 C4 / R2-04）。
+    """
+    _reject_bool_sim_ints(config)
+    if config.warmup_days >= config.sim_days:
+        raise ValueError("预热天数必须小于总仿真天数")
+    _compile_topology(
+        graph,
+        max(1.0, float(customer_demand_per_day or 1.0)),
+        max(60.0, float(available_time_sec_per_day or 28800.0)),
+        config,
+        random.Random(config.base_seed),
+        shift_calendars=shift_calendars,
+    )
+
+
 def run_discrete_simulation(
     graph: VsmGraph,
     customer_demand_per_day: float,
@@ -3260,6 +3358,13 @@ def run_discrete_simulation(
     avail_sec = daily_working_sec_override or available_time_sec_per_day
     avail_sec = max(60.0, avail_sec)
     demand = max(1.0, customer_demand_per_day)
+
+    # 整改 A3（P1-03）：绕过 Pydantic 校验（model_copy / model_construct）直接传入时显式拒绝，
+    # 不再静默截断预热期到 80%。统计窗口严格等于 sim_days − warmup_days。
+    if config.warmup_days >= config.sim_days:
+        raise ValueError("预热天数必须小于总仿真天数")
+    # 整改 C4（R2-04）：布尔值不得当作复制次数 / 随机种子（内核入口自行校验）
+    _reject_bool_sim_ints(config)
 
     static_kpis = calculate_vsm_kpis(
         graph=graph,
@@ -3553,14 +3658,17 @@ def run_discrete_simulation(
         (agg_fulfilled + agg_bo_fulfilled) / agg_total_demand * 100.0 if agg_total_demand > 0 else 100.0
     )
     # 补交口径达成率（宽限期队列）：队列内已交付 ÷ 队列需求事件；队列内期末未清欠交计入未达成
-    final_delivery_rate_cohort = (
-        agg_cohort_delivered / agg_cohort_demand * 100.0 if agg_cohort_demand > 0 else 100.0
+    # 整改 A2（P1-02）：入样需求事件为 0 时必须为空（证据不足），严禁回退为 100.0；
+    # 旧展示字段（backorder_*_units 均值）保持 1 位小数口径供兼容消费者使用，未舍入整数合计另见 *_total。
+    final_delivery_rate_cohort: float | None = (
+        agg_cohort_delivered / agg_cohort_demand * 100.0 if agg_cohort_demand > 0 else None
     )
 
     # 聚合多产品离散仿真 KPI 明细
     agg_product_metrics: list[ProductSimMetricOut] = []
     if len(product_names) >= 2:
-        measure_days_cfg = max(1e-6, (config.sim_days - min(config.warmup_days, config.sim_days * 0.8)))
+        # 整改 A3（P1-03）：统计窗口严格等于 sim_days − warmup_days，不再按 80% 截断预热期
+        measure_days_cfg = max(1e-6, config.sim_days - config.warmup_days)
         for pi, pname in enumerate(product_names):
             p_lts = agg_prod_lt.get(pi, [])
             p_tot_comp = agg_prod_comp.get(pi, 0.0) / n_rep
@@ -3603,8 +3711,17 @@ def run_discrete_simulation(
         static_lt=static_kpis.total_lead_time_days,
     )
 
-    measure_days_outer = max(1e-6, config.sim_days - min(config.warmup_days, config.sim_days * 0.8))
+    # 整改 A3（P1-03）：统计窗口严格等于 sim_days − warmup_days，不再按 80% 截断预热期
+    measure_days_outer = max(1e-6, config.sim_days - config.warmup_days)
     cust_daily_ship = sum(all_ship_daily) / n_rep if all_ship_daily else avg_tp
+
+    # 整改 A4（P0-02）：成品缓冲窗口期初 / 期末总件数（跨复制取均值）与净消耗，供扫描层识别
+    # 「靠吃掉期初成品库存暂时达标」的点；净消耗只取非负值（期末高于期初记 0）。
+    fg_wip_start_mean = (
+        sum(f.fg_wip_window_start for f in all_flow) / n_rep if all_flow else 0.0
+    )
+    fg_wip_end_mean = sum(f.fg_wip_window_end for f in all_flow) / n_rep if all_flow else 0.0
+    fg_net_drawdown = max(0.0, fg_wip_start_mean - fg_wip_end_mean)
 
     # ---------- V1.1.1：聚合在机件与各测量边界统计（计算层保留原始精度，展示层再格式化） ----------
     in_process_avg_units = sum(f.in_process_avg_units for f in all_flow) / n_rep if all_flow else 0.0
@@ -3746,13 +3863,29 @@ def run_discrete_simulation(
         warmup_warning=warmup_warn,
         backorder_mode="backorder" if config.enable_backorder else "lost_sales",
         final_delivery_rate_pct=round(final_delivery_rate, 2),
-        final_delivery_rate_cohort_pct=round(final_delivery_rate_cohort, 2),
+        final_delivery_rate_cohort_pct=(
+            None if final_delivery_rate_cohort is None else round(final_delivery_rate_cohort, 2)
+        ),
         backorder_grace_days=max(0.0, float(backorder_grace_days)),
         backorder_created_units=round(agg_bo_created / n_rep, 1),
         backorder_end_units=round(agg_bo_end / n_rep, 1),
         backorder_peak_units=round(agg_bo_peak / n_rep, 1),
         backorder_avg_units=round(agg_bo_avg / n_rep, 1),
         backorder_fulfilled_units=round(agg_bo_fulfilled / n_rep, 1),
+        # 整改 A2（P1-01）：未舍入整数合计，扫描层按原值判定完成率门槛，避免均值舍入翻转结论
+        backorder_created_total=int(agg_bo_created),
+        backorder_fulfilled_total=int(agg_bo_fulfilled),
+        backorder_cohort_demand_total=int(agg_cohort_demand),
+        backorder_cohort_delivered_total=int(agg_cohort_delivered),
+        # Batch B 复审补丁：交付类目标的未舍入整数合计（跨复制），扫描层按原值比较
+        # 即时满足率（fulfilled ÷ demand）与按期率（on_time ÷ demand），避免展示舍入翻转阈值结论
+        demand_events_total=int(agg_total_demand),
+        fulfilled_demand_total=int(agg_fulfilled),
+        on_time_events_total=int(agg_on_time),
+        # 整改 A4（P0-02）：成品缓冲窗口期初 / 期末总件数与净消耗（跨复制均值）
+        fg_wip_window_start=fg_wip_start_mean,
+        fg_wip_window_end=fg_wip_end_mean,
+        fg_net_drawdown_units=fg_net_drawdown,
         backorder_avg_delay_days=round(_mean(agg_bo_delays), 3),
         backorder_p95_delay_days=round(_percentile(agg_bo_delays, 95.0), 3),
         # 口径常量取自 backend.schemas.FLOW_BASIS_CURRENT（与诊断层共用同一处定义）：

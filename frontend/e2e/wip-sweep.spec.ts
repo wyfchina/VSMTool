@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { SEED_PROJECT, openApp, openProject } from './helpers';
+import { SEED_PROJECT, openApp, openProject, uniqueName } from './helpers';
 
 const nav = (page: Page) => page.getByRole('navigation', { name: '主模块导航' });
 
@@ -13,9 +13,17 @@ interface SweepPoint {
   wip_cap: number;
   avg_wip_observed: number;
   stalled: boolean;
+  th_ci95?: number | null;
+  ct_ci95_days?: number | null;
   final_delivery_rate_cohort_pct?: number | null;
   backorder_clear_rate_pct?: number | null;
   backorder_incomplete?: boolean;
+  service_level_pct?: number;
+  sustained_capacity_warning?: boolean;
+  // Batch C（R2-02）：后端统一判定与未通过原因，前端直接消费
+  meets_targets?: boolean | null;
+  reject_reason?: string | null;
+  ct_sample_scope?: 'good_only' | 'all_exits_fallback' | 'none';
 }
 
 interface SweepResult {
@@ -102,6 +110,12 @@ async function openSweepPanel(page: Page): Promise<{ card: Locator; altId: strin
 test('扫描 → 结果表与同图 → 一键建方案（源方案不变，用后删除新方案）', async ({ page }) => {
   const { card, altId } = await openSweepPanel(page);
   await fillLightConfig(card);
+  // 整改 A4（P0-02）：示例项目瓶颈有效产能 r_b ≈ 341.5 件/天，只覆盖 85.4% 的 400 件/天需求。
+  // 默认 95% 目标会被稳态护栏判为「吃老本假达标」而不再给出推荐（见下一条用例）。
+  // 整改 C1（R2-01）起还要逐点核对「实测吞吐 ≥ 目标所需供给」：扫描点 8 的实测吞吐约 307 件/天，
+  // 80% 目标需要 320 件/天，属于靠成品库存净消耗维持的假达标，不再给出推荐；
+  // 这里把目标放到 70%（所需供给 280 件/天），让「可达标 → 一键建方案」链路仍被覆盖。
+  await card.getByLabel('目标交付达成率（%）').fill('70');
 
   const jobId = await startSweep(page, card);
   await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
@@ -338,4 +352,235 @@ test('补交口径目标：展开口径参数 → 结果表新增两列与欠交
   const low = result.recommendation.wip_cap_low;
   const incompleteCaps = result.points.filter((p) => p.backorder_incomplete).map((p) => p.wip_cap);
   if (low !== null) expect(incompleteCaps).not.toContain(low);
+});
+
+test('单次复制：不显示 ± 0，提示无法估计 95% 置信区间（P2-02）', async ({ page }) => {
+  const { card } = await openSweepPanel(page);
+  await card.getByLabel('仿真天数').fill('6');
+  await card.getByLabel('预热天数').fill('1');
+  await card.getByLabel('蒙特卡洛次数').fill('1');
+  await card.getByLabel(/WIP 上限扫描点/).fill('2, 8');
+
+  const jobId = await startSweep(page, card);
+  await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+  const result = resultOf(await waitJobDone(page, jobId));
+  for (const p of result.points) {
+    expect(p.th_ci95 ?? null).toBeNull();
+    expect(p.ct_ci95_days ?? null).toBeNull();
+  }
+
+  // 提示可能同时出现在结果表上方的横幅与「口径提示」列表里，取第一个即可
+  await expect(card.getByText(/无法估计 95% 置信区间/).first()).toBeVisible();
+  // 表内既不显示「± 0」，也不画 95% 置信带（横幅文案本身提到「± 0」，因此把断言限定在表内）
+  await expect(card.getByRole('table').getByText(/± 0/)).toHaveCount(0);
+  await expect(card.getByText('95% 置信区间', { exact: true })).toHaveCount(0);
+});
+
+test('稳态产能不足：窗口内看似达标也不给推荐，并提示成品净消耗（P0-02）', async ({ page }) => {
+  const { card } = await openSweepPanel(page);
+  await fillLightConfig(card);
+
+  const jobId = await startSweep(page, card);
+  await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+  const result = resultOf(await waitJobDone(page, jobId));
+  expect(result.recommendation.target_achievable).toBe(false);
+  expect(result.recommendation.wip_cap_low).toBeNull();
+  expect(result.recommendation.wip_cap_high).toBeNull();
+
+  // 原因必须点名成品净消耗与稳态产能覆盖比例
+  await expect(card.getByText(/净消耗约/)).toBeVisible();
+  await expect(card.getByText(/仅能长期覆盖约/)).toBeVisible();
+  await expect(card.getByText('稳态产能不足', { exact: true })).not.toHaveCount(0);
+  // 不给出推荐，也就不出现一键建方案
+  await expect(card.getByRole('button', { name: /按上限 \d+ 件创建方案/ })).toHaveCount(0);
+});
+
+test('口径提示不暴露程序字段名；件/小时视图下说明单位同步换算（P2-01）', async ({ page }) => {
+  const { card } = await openSweepPanel(page);
+  await fillLightConfig(card);
+  const jobId = await startSweep(page, card);
+  await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+  await waitJobDone(page, jobId);
+
+  const banned = [
+    'avg_wip_observed',
+    'service_level_pct',
+    'final_delivery_rate_pct',
+    'final_delivery_rate_cohort_pct',
+    'proc_unit_factor',
+    'th_mean',
+    'ct_mean_days',
+    'wip_cap_low',
+    'wip_cap_high',
+    'sustained_capacity_warning',
+  ];
+  const dayText = await card.innerText();
+  for (const name of banned) {
+    expect(dayText).not.toContain(name);
+  }
+  // 口径提示必须是业务中文表述
+  await expect(card.getByText(/静态理想临界在制品/)).toBeVisible();
+
+  // 件/小时视图：口径提示与推荐原因里的速率单位同步换算，不残留「件/天」
+  await page.getByRole('button', { name: '件/小时' }).click();
+  const hourText = await card.innerText();
+  expect(hourText).not.toContain('件/天');
+  await expect(card.getByRole('columnheader', { name: /吞吐（件\/小时）/ })).toBeVisible();
+});
+
+
+// ---------- Batch C（R2-01 / R2-02 / C6）：后端判定为唯一真源的三条端到端断言 ----------
+
+/** 二审取证输入（output/verify_tmp/round2run/rate.json）：单站 CT 6 s、供应商每批 1 件/天、期初成品 23739 件 */
+const RATE_GRAPH: unknown = {"nodes": [{"id": "sup", "type": "supplier", "position": {"x": 0.0, "y": 0.0}, "data": {"label": "sup", "deliveryFrequencyDays": 1, "batchSize": 1, "reliabilityPct": 100}}, {"id": "p1", "type": "process", "position": {"x": 100.0, "y": 0.0}, "data": {"label": "p1", "cycleTimeSec": 6, "changeoverTimeSec": 0, "batchSize": 1, "machines": 1, "operators": 0, "uptimePct": 100, "yieldPct": 100, "isValueAdding": true, "exitStrategy": "first_free"}}, {"id": "cust", "type": "customer", "position": {"x": 1000.0, "y": 0.0}, "data": {"label": "cust", "dailyDemand": 0.0}}, {"id": "fg", "type": "inventory", "position": {"x": 150.0, "y": 0.0}, "data": {"label": "fg", "quantity": 23739}}], "edges": [{"id": "e-sup-p1", "source": "sup", "target": "p1", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-last-cust", "source": "p1", "target": "fg", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "ff", "source": "fg", "target": "cust", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}]};
+
+/** 二审取证输入（output/verify_tmp/round2run/serial5.json）：五站 360 s 串联、供应商每批 100 件、期初成品 600 件 */
+const SERIAL5_GRAPH: unknown = {"nodes": [{"id": "sup", "type": "supplier", "position": {"x": 0.0, "y": 0.0}, "data": {"label": "sup", "deliveryFrequencyDays": 1, "batchSize": 100.0, "reliabilityPct": 100}}, {"id": "p1", "type": "process", "position": {"x": 100.0, "y": 0.0}, "data": {"label": "p1", "cycleTimeSec": 360, "changeoverTimeSec": 0, "batchSize": 1, "machines": 1, "operators": 0, "uptimePct": 100, "yieldPct": 100, "isValueAdding": true, "exitStrategy": "first_free"}}, {"id": "b1", "type": "inventory", "position": {"x": 150.0, "y": 0.0}, "data": {"label": "b1", "quantity": 0.0}}, {"id": "p2", "type": "process", "position": {"x": 100.0, "y": 0.0}, "data": {"label": "p2", "cycleTimeSec": 360, "changeoverTimeSec": 0, "batchSize": 1, "machines": 1, "operators": 0, "uptimePct": 100, "yieldPct": 100, "isValueAdding": true, "exitStrategy": "first_free"}}, {"id": "b2", "type": "inventory", "position": {"x": 150.0, "y": 0.0}, "data": {"label": "b2", "quantity": 0.0}}, {"id": "p3", "type": "process", "position": {"x": 100.0, "y": 0.0}, "data": {"label": "p3", "cycleTimeSec": 360, "changeoverTimeSec": 0, "batchSize": 1, "machines": 1, "operators": 0, "uptimePct": 100, "yieldPct": 100, "isValueAdding": true, "exitStrategy": "first_free"}}, {"id": "b3", "type": "inventory", "position": {"x": 150.0, "y": 0.0}, "data": {"label": "b3", "quantity": 0.0}}, {"id": "p4", "type": "process", "position": {"x": 100.0, "y": 0.0}, "data": {"label": "p4", "cycleTimeSec": 360, "changeoverTimeSec": 0, "batchSize": 1, "machines": 1, "operators": 0, "uptimePct": 100, "yieldPct": 100, "isValueAdding": true, "exitStrategy": "first_free"}}, {"id": "b4", "type": "inventory", "position": {"x": 150.0, "y": 0.0}, "data": {"label": "b4", "quantity": 0.0}}, {"id": "p5", "type": "process", "position": {"x": 100.0, "y": 0.0}, "data": {"label": "p5", "cycleTimeSec": 360, "changeoverTimeSec": 0, "batchSize": 1, "machines": 1, "operators": 0, "uptimePct": 100, "yieldPct": 100, "isValueAdding": true, "exitStrategy": "first_free"}}, {"id": "cust", "type": "customer", "position": {"x": 1000.0, "y": 0.0}, "data": {"label": "cust", "dailyDemand": 0.0}}, {"id": "fg", "type": "inventory", "position": {"x": 150.0, "y": 0.0}, "data": {"label": "fg", "quantity": 600}}], "edges": [{"id": "e-sup-p1", "source": "sup", "target": "p1", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-p1-b1", "source": "p1", "target": "b1", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-b1-p2", "source": "b1", "target": "p2", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-p2-b2", "source": "p2", "target": "b2", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-b2-p3", "source": "b2", "target": "p3", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-p3-b3", "source": "p3", "target": "b3", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-b3-p4", "source": "b3", "target": "p4", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-p4-b4", "source": "p4", "target": "b4", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-b4-p5", "source": "b4", "target": "p5", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "e-last-cust", "source": "p5", "target": "fg", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}, {"id": "ff", "source": "fg", "target": "cust", "sourceHandle": null, "targetHandle": null, "type": "vsmEdge", "data": {"flowKind": "push"}}]};
+
+/** 通过 REST 在示例项目下新建一个自定义方案，返回方案 ID（用例结束前删除，避免污染其他用例） */
+async function createAlternative(
+  page: Page,
+  name: string,
+  graph: unknown,
+  demandPerDay: number,
+): Promise<string> {
+  const projects = (await (await page.request.get('/api/projects')).json()) as Array<{
+    id: string;
+    name: string;
+  }>;
+  const seed = projects.find((p) => p.name === SEED_PROJECT);
+  if (!seed) throw new Error('未找到示例项目');
+  const resp = await page.request.post(`/api/projects/${seed.id}/alternatives`, {
+    data: {
+      name,
+      graph,
+      customer_demand_per_day: demandPerDay,
+      available_time_sec_per_day: 28800,
+    },
+  });
+  expect(resp.ok()).toBeTruthy();
+  return ((await resp.json()) as AlternativeDetail).id;
+}
+
+/** 打开「流动诊断」并切换到指定方案，返回 WIP 控投实验卡片 */
+async function openSweepPanelOn(page: Page, altName: string): Promise<Locator> {
+  await openApp(page);
+  await nav(page).getByRole('button', { name: '流动诊断' }).click();
+  await page.locator('.crumb-alt-btn').click();
+  await page.getByRole('menuitem', { name: altName, exact: true }).click();
+  await expect(page.locator('.crumb-alt-btn')).toContainText(altName);
+  const card = sweepCard(page);
+  await expect(card).toBeVisible();
+  return card;
+}
+
+test('一键建方案后无需刷新即可在方案菜单看到新方案（C6）', async ({ page }) => {
+  const { card } = await openSweepPanel(page);
+  await fillLightConfig(card);
+  // 与上一条用例同口径：目标取 70%（所需供给 280 件/天 ≤ 扫描点 8 的实测吞吐约 307 件/天），
+  // 否则 C1 逐点可持续供给护栏会正确地判为「靠成品库存净消耗的假达标」而不给推荐。
+  await card.getByLabel('目标交付达成率（%）').fill('70');
+
+  const jobId = await startSweep(page, card);
+  await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+  const result = resultOf(await waitJobDone(page, jobId));
+  expect(result.recommendation.target_achievable).toBe(true);
+
+  const createdName = uniqueName('E2E免刷新可见');
+  await card.getByLabel('新方案名称').fill(createdName);
+  const applyResp = page.waitForResponse(
+    (r) => r.url().includes('/wip-sweep/apply-candidate') && r.request().method() === 'POST',
+  );
+  await card.getByRole('button', { name: /按上限 \d+ 件创建方案/ }).click();
+  const created = (await (await applyResp).json()) as AlternativeDetail;
+  try {
+    await expect(card.getByText(new RegExp(`已创建方案「${createdName}」`))).toBeVisible({
+      timeout: 30_000,
+    });
+    // 不刷新页面：直接展开方案菜单就必须能看到刚建好的方案
+    await page.locator('.crumb-alt-btn').click();
+    await expect(page.getByRole('menuitem', { name: createdName, exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+  } finally {
+    await page.request.delete(`/api/alternatives/${created.id}`);
+  }
+});
+
+test('94.996% 临界：展示 95.0% 仍判未达标，行状态与后端判定一致（R2-02）', async ({ page }) => {
+  const altName = uniqueName('E2E-R2-02-临界');
+  const altId = await createAlternative(page, altName, RATE_GRAPH, 2500);
+  try {
+    const card = await openSweepPanelOn(page, altName);
+    await card.getByLabel('仿真天数').fill('10');
+    await card.getByLabel('预热天数').fill('0');
+    await card.getByLabel('蒙特卡洛次数').fill('1');
+    await card.getByLabel(/WIP 上限扫描点/).fill('1, 2');
+    await card.getByLabel('目标交付达成率（%）').fill('95');
+    // 与二审取证参数一致：缺货即丢单（关闭欠交补交）
+    await card.getByRole('checkbox', { name: /欠交补交/ }).uncheck();
+
+    const jobId = await startSweep(page, card);
+    await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+    const result = resultOf(await waitJobDone(page, jobId));
+
+    expect(result.recommendation.target_achievable).toBe(false);
+    expect(result.recommendation.wip_cap_low).toBeNull();
+    for (const p of result.points) {
+      expect(p.service_level_pct).toBe(95); // 展示值看似达标
+      expect(p.meets_targets).toBe(false); // 后端按未舍入原值（23749/25000）判定
+    }
+
+    // 前端不再用舍入后的展示值重算：两行都必须是「未达标」，且不得出现「达标」
+    await expect(card.getByText('未达标', { exact: true })).toHaveCount(result.points.length);
+    await expect(card.getByText('达标', { exact: true })).toHaveCount(0);
+    const firstRow = card.locator('tbody tr').first();
+    await expect(firstRow.locator('td').nth(5)).toHaveText('95.0%');
+    await expect(firstRow.getByText('未达标', { exact: true })).toHaveAttribute(
+      'title',
+      /94\.996%（23749\/25000）/,
+    );
+    await expect(card.getByRole('button', { name: /按上限 \d+ 件创建方案/ })).toHaveCount(0);
+  } finally {
+    await page.request.delete(`/api/alternatives/${altId}`);
+  }
+});
+
+test('五站串联高成品库存：不得按上限 1 件推荐或建方案（R2-01）', async ({ page }) => {
+  const altName = uniqueName('E2E-R2-01-五站');
+  const altId = await createAlternative(page, altName, SERIAL5_GRAPH, 60);
+  try {
+    const card = await openSweepPanelOn(page, altName);
+    await card.getByLabel('仿真天数').fill('5');
+    await card.getByLabel('预热天数').fill('1');
+    await card.getByLabel('蒙特卡洛次数').fill('1');
+    await card.getByLabel(/WIP 上限扫描点/).fill('1,2,3,4,5');
+    await card.getByLabel('目标交付达成率（%）').fill('95');
+    await card.getByRole('checkbox', { name: /随机故障/ }).uncheck();
+    await card.getByRole('checkbox', { name: /欠交补交/ }).uncheck();
+    await card.getByRole('button', { name: /展开高级配置/ }).click();
+    await card.getByLabel('CT 波动系数（CV）').fill('0');
+    await card.getByLabel('随机种子').fill('83');
+
+    const jobId = await startSweep(page, card);
+    await expect(card.getByRole('table')).toBeVisible({ timeout: 90_000 });
+    const result = resultOf(await waitJobDone(page, jobId));
+
+    expect(result.recommendation.target_achievable).toBe(true);
+    expect(result.recommendation.wip_cap_low).toBe(4);
+    expect(result.recommendation.wip_cap_high).toBe(5);
+    for (const cap of [1, 2, 3]) {
+      const p = result.points.find((x) => x.wip_cap === cap);
+      expect(p?.meets_targets).toBe(false);
+      expect(p?.sustained_capacity_warning).toBe(true);
+    }
+
+    // 上限 1~3 件的制造吞吐只有 16/32/48 件/天，靠成品净消耗撑起 100% 交付率：
+    // 必须标「未达标」+「短期耗库」，不得进推荐区间，也不得出现「按上限 1 件创建方案」
+    await expect(card.getByText('未达标', { exact: true })).toHaveCount(3);
+    await expect(card.getByText('短期耗库', { exact: true })).toHaveCount(3);
+    await expect(card.getByRole('button', { name: /按上限 1 件创建方案/ })).toHaveCount(0);
+    await expect(card.getByRole('button', { name: /按上限 4 件创建方案/ })).toBeVisible();
+  } finally {
+    await page.request.delete(`/api/alternatives/${altId}`);
+  }
 });

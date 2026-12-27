@@ -122,7 +122,11 @@ from backend.seed import (
     ensure_default_shift_calendars,
 )
 from backend.sim_cache import build_sim_fingerprint, find_reusable_run
-from backend.sim_engine import SimulationCancelledError, run_discrete_simulation
+from backend.sim_engine import (
+    SimulationCancelledError,
+    run_discrete_simulation,
+    validate_sim_inputs,
+)
 from backend.vsm4_engine import sync_and_score_vsm4
 
 router = APIRouter(prefix="/api", tags=["vsmtool"])
@@ -1686,9 +1690,11 @@ def compare_project_simulations(
     if not alts:
         raise HTTPException(status_code=400, detail="未匹配到可供仿真对比的方案")
 
+    # 整改 A3（P1-03）：不再静默把预热期改写为总仿真天数的 20%；预热 ≥ 总天数已由
+    # SimulationConfigIn 校验器在请求解析阶段拒绝，这里只做显式兜底报错。
     cfg = payload.config
     if cfg.warmup_days >= cfg.sim_days:
-        cfg = cfg.model_copy(update={"warmup_days": max(0.0, cfg.sim_days * 0.2)})
+        raise HTTPException(status_code=400, detail="预热天数必须小于总仿真天数")
 
     daily_sec_override: float | None = None
     if cfg.shift_calendar_id:
@@ -1718,15 +1724,19 @@ def compare_project_simulations(
                 sim_map[alt.id] = (_load_stored_sim_result(json.loads(cached.result_json)), True)
                 continue
 
-        res = run_discrete_simulation(
-            graph=graph,
-            customer_demand_per_day=alt.customer_demand_per_day,
-            available_time_sec_per_day=alt.available_time_sec_per_day,
-            config=cfg,
-            products=products,
-            daily_working_sec_override=daily_sec_override,
-            shift_calendars=cal_map,
-        )
+        # 整改 A5（P1-06）：工艺参数无效（如工序缺少有效正 CT）时返回 400，而不是 500
+        try:
+            res = run_discrete_simulation(
+                graph=graph,
+                customer_demand_per_day=alt.customer_demand_per_day,
+                available_time_sec_per_day=alt.available_time_sec_per_day,
+                config=cfg,
+                products=products,
+                daily_working_sec_override=daily_sec_override,
+                shift_calendars=cal_map,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         snapshot = ensure_input_snapshot(
             db,
             alt.id,
@@ -1994,15 +2004,19 @@ def simulate_alternative(
 
     products = [ProductOut.model_validate(p) for p in proj.products]
     cal_map = _project_cal_map(proj)
-    result = run_discrete_simulation(
-        graph=graph,
-        customer_demand_per_day=alt.customer_demand_per_day,
-        available_time_sec_per_day=alt.available_time_sec_per_day,
-        config=config,
-        products=products,
-        daily_working_sec_override=daily_sec_override,
-        shift_calendars=cal_map,
-    )
+    # 整改 A5（P1-06）：工艺参数无效（如工序缺少有效正 CT）时返回 400，而不是 500
+    try:
+        result = run_discrete_simulation(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            config=config,
+            products=products,
+            daily_working_sec_override=daily_sec_override,
+            shift_calendars=cal_map,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     snapshot = ensure_input_snapshot(
         db,
@@ -2061,6 +2075,18 @@ def simulate_alternative_async(
 
     products = [ProductOut.model_validate(p) for p in proj.products]
     cal_map = _project_cal_map(proj)
+    # 整改 A5（P1-06）/ A3（P1-03）：异步任务提交前同步校验工艺参数与预热期，
+    # 无效入参直接返回 400，而不是先受理再在工作线程里失败
+    try:
+        validate_sim_inputs(
+            graph=graph,
+            config=config,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            shift_calendars=cal_map,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     job_id = str(uuid.uuid4())
     cancel_event = threading.Event()
     job_rec: dict[str, Any] = {
@@ -2120,6 +2146,9 @@ def cancel_simulation_job(job_id: str) -> SimJobOut:
 _WIP_SWEEP_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vsm-wip-sweep")
 _WIP_SWEEP_JOBS_LOCK = threading.Lock()
 _WIP_SWEEP_JOBS: dict[str, dict[str, Any]] = {}
+# 整改 B5（P2-03）：待处理（pending / running）扫描作业上限，超限返回 429，避免扫描池被无限占用
+WIP_SWEEP_MAX_PENDING = 10
+_WIP_SWEEP_ACTIVE_STATUSES = {"pending", "running"}
 
 
 def _prune_wip_sweep_jobs_cache() -> None:
@@ -2259,6 +2288,17 @@ def start_wip_sweep_job(
 
     products = [ProductOut.model_validate(p) for p in proj.products]
     cal_map = _project_cal_map(proj)
+    # 整改 A5（P1-06）/ A3（P1-03）：扫描作业提交前同步校验工艺参数与预热期，无效入参直接返回 400
+    try:
+        validate_sim_inputs(
+            graph=graph,
+            config=config,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            shift_calendars=cal_map,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     job_id = str(uuid.uuid4())
     cancel_event = threading.Event()
     job_rec: dict[str, Any] = {
@@ -2273,6 +2313,18 @@ def start_wip_sweep_job(
         "created_at": time.monotonic(),
     }
     with _WIP_SWEEP_JOBS_LOCK:
+        # 整改 B5（P2-03）：排队上限检查与插入必须在同一持锁区间内原子完成
+        active = sum(
+            1 for j in _WIP_SWEEP_JOBS.values() if j.get("status") in _WIP_SWEEP_ACTIVE_STATUSES
+        )
+        if active >= WIP_SWEEP_MAX_PENDING:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"扫描任务排队已满（上限 {WIP_SWEEP_MAX_PENDING} 个待处理任务），"
+                    "请等待现有任务完成或取消后再提交"
+                ),
+            )
         _WIP_SWEEP_JOBS[job_id] = job_rec
         out = _wip_sweep_job_to_out(job_rec)
 
@@ -2460,20 +2512,29 @@ def rerun_simulation_from_snapshot(run_id: str, db: Session = Depends(get_db)) -
     if snap is None:
         raise HTTPException(status_code=404, detail="输入快照不存在")
 
-    inputs = snapshot_inputs(snap)
+    # 整改 A3（P1-03）：历史快照若带「预热 ≥ 总天数」等已不满足当前校验规则的配置，
+    # 明确返回 400，而不是抛出未处理的校验异常
+    try:
+        inputs = snapshot_inputs(snap)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail=f"快照中的仿真配置已不满足当前校验规则：{exc}") from exc
     cfg: SimulationConfigIn = inputs["config"]
     if cfg.warmup_days >= cfg.sim_days:
         raise HTTPException(status_code=400, detail="快照中的预热天数必须小于总仿真天数")
 
-    result = run_discrete_simulation(
-        graph=inputs["graph"],
-        customer_demand_per_day=inputs["customer_demand_per_day"],
-        available_time_sec_per_day=inputs["available_time_sec_per_day"],
-        config=cfg,
-        products=inputs["products"],
-        daily_working_sec_override=inputs["daily_working_sec_override"],
-        shift_calendars=inputs["shift_calendars"],
-    )
+    # 整改 A5（P1-06）：工艺参数无效（如工序缺少有效正 CT）时返回 400，而不是 500
+    try:
+        result = run_discrete_simulation(
+            graph=inputs["graph"],
+            customer_demand_per_day=inputs["customer_demand_per_day"],
+            available_time_sec_per_day=inputs["available_time_sec_per_day"],
+            config=cfg,
+            products=inputs["products"],
+            daily_working_sec_override=inputs["daily_working_sec_override"],
+            shift_calendars=inputs["shift_calendars"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     new_run = SimulationRun(
         alternative_id=run.alternative_id,
         status="completed",
@@ -2595,15 +2656,19 @@ def create_resilience_scenario(
 
     products = [ProductOut.model_validate(p) for p in proj.products]
     cal_map = _project_cal_map(proj)
-    result = run_resilience_analysis(
-        graph=graph,
-        customer_demand_per_day=alt.customer_demand_per_day,
-        available_time_sec_per_day=alt.available_time_sec_per_day,
-        request=payload,
-        products=products,
-        daily_working_sec_override=daily_sec_override,
-        shift_calendars=cal_map,
-    )
+    # 整改 A5（P1-06）/ A3（P1-03）：工艺参数或预热期无效时返回 400，而不是 500
+    try:
+        result = run_resilience_analysis(
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            request=payload,
+            products=products,
+            daily_working_sec_override=daily_sec_override,
+            shift_calendars=cal_map,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     snapshot = ensure_input_snapshot(
         db,
@@ -2658,16 +2723,20 @@ def compare_resilience_strategies_endpoint(
         daily_sec_override = _parse_shift_calendar(cal).daily_working_sec
 
     products = [ProductOut.model_validate(p) for p in proj.products]
-    return compare_resilience_strategies(
-        alternative_id=alt.id,
-        graph=graph,
-        customer_demand_per_day=alt.customer_demand_per_day,
-        available_time_sec_per_day=alt.available_time_sec_per_day,
-        request=payload,
-        products=products,
-        daily_working_sec_override=daily_sec_override,
-        shift_calendars=_project_cal_map(proj),
-    )
+    # 整改 A5（P1-06）/ A3（P1-03）：工艺参数或预热期无效时返回 400，而不是 500
+    try:
+        return compare_resilience_strategies(
+            alternative_id=alt.id,
+            graph=graph,
+            customer_demand_per_day=alt.customer_demand_per_day,
+            available_time_sec_per_day=alt.available_time_sec_per_day,
+            request=payload,
+            products=products,
+            daily_working_sec_override=daily_sec_override,
+            shift_calendars=_project_cal_map(proj),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/alternatives/{alt_id}/resilience", response_model=list[ResilienceScenarioOut])
@@ -2726,15 +2795,19 @@ def rerun_resilience_from_snapshot(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    result = run_resilience_analysis(
-        graph=graph,
-        customer_demand_per_day=inputs["customer_demand_per_day"],
-        available_time_sec_per_day=inputs["available_time_sec_per_day"],
-        request=payload,
-        products=inputs["products"],
-        daily_working_sec_override=inputs["daily_working_sec_override"],
-        shift_calendars=inputs["shift_calendars"],
-    )
+    # 整改 A5（P1-06）/ A3（P1-03）：工艺参数或预热期无效时返回 400，而不是 500
+    try:
+        result = run_resilience_analysis(
+            graph=graph,
+            customer_demand_per_day=inputs["customer_demand_per_day"],
+            available_time_sec_per_day=inputs["available_time_sec_per_day"],
+            request=payload,
+            products=inputs["products"],
+            daily_working_sec_override=inputs["daily_working_sec_override"],
+            shift_calendars=inputs["shift_calendars"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     new_sc = ResilienceScenario(
         alternative_id=sc.alternative_id,
         name=f"{sc.name}（按快照重跑）"[:200],

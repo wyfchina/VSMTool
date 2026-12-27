@@ -990,9 +990,11 @@ def test_t32_sweep_recommendation_picks_smallest_qualifying_cap():
     assert rec.target_achievable is True
     assert rec.wip_cap_low is not None and rec.wip_cap_high is not None
     assert rec.wip_cap_low <= rec.wip_cap_high
-    # 上界取「扫描表下一档」与「20% 裕度」中较紧的一个：下一档 60 超出裕度，故取 ceil(10 × 1.2)
+    # 整改 A4（P0-03）：上界必须是已实际仿真且连续达标的扫描点，不再使用未测的裕度值。
+    # 裕度上限 = max(下限 + 1, ceil(10 × 1.2)) = 12；已测点中 ≥ 10 且 ≤ 12 的只有 10
+    # （下一档 60 超出裕度），因此上界取 10，而不是未仿真过的 12。
     assert rec.wip_cap_low == 10
-    assert rec.wip_cap_high == 12
+    assert rec.wip_cap_high == 10
     low_point = next(p for p in res.points if p.wip_cap == rec.wip_cap_low)
     assert low_point.service_level_pct >= 95.0 - 1e-9
     for point in res.points:

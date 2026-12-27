@@ -1217,10 +1217,16 @@ export interface WipSweepPointDTO {
   /** 停滞点：统计期内制造边界既无进入也无合格离界；不计入推荐区间，也不得当作有效产能 */
   stalled: boolean;
   th_mean: number;
-  th_ci95: number;
-  ct_mean_days: number;
-  ct_ci95_days: number;
-  ct_p95_days: number;
+  /** 吞吐 95% 置信区间半宽；复制数 < 2（或有效样本不足 2 次）时为 null，界面不得显示 ± 0 */
+  th_ci95: number | null;
+  /** 制造边界观测流动时间均值（天）；无观测样本或停滞时为 null */
+  ct_mean_days: number | null;
+  /** 流动时间 95% 置信区间半宽（天）；有效观测样本 < 2 次时为 null */
+  ct_ci95_days: number | null;
+  /** 多次复制合并观测样本 P95（天）；无观测样本或停滞时为 null */
+  ct_p95_days: number | null;
+  /** 流动时间口径：observed / inferred_littles_law / no_output */
+  ct_lead_time_basis?: 'observed' | 'inferred_littles_law' | 'no_output';
   /** 制造边界时间平均在制品（与 W₀ 同口径） */
   avg_wip_observed: number;
   service_level_pct: number;
@@ -1228,6 +1234,10 @@ export interface WipSweepPointDTO {
   final_delivery_rate_pct: number | null;
   /** 补交口径达成率（宽限期队列）：只统计发生时刻 ≤ 统计期末 − 宽限期的需求，队列内期末未清欠交计入未达成 */
   final_delivery_rate_cohort_pct?: number | null;
+  /** 宽限期队列入样需求事件数（各复制均值）；用于披露入样量 */
+  backorder_cohort_demand_units?: number | null;
+  /** 启用补交目标但队列入样为 0（证据不足）：不得判达标，也不得显示为 100% */
+  backorder_cohort_insufficient?: boolean;
   /** 期内欠交发生 / 补交完成 / 期末未清（各复制均值） */
   backorder_created_units?: number | null;
   backorder_fulfilled_units?: number | null;
@@ -1236,6 +1246,18 @@ export interface WipSweepPointDTO {
   backorder_clear_rate_pct?: number | null;
   /** 欠交未清：启用补交口径目标且欠交完成率低于门槛；不进推荐区间 */
   backorder_incomplete?: boolean;
+  /** 成品缓冲窗口期初 / 期末平均件数与净消耗（识别「吃老本假达标」） */
+  fg_wip_window_start?: number | null;
+  fg_wip_window_end?: number | null;
+  fg_net_drawdown_units?: number | null;
+  /** 稳态产能不足警示：窗口内看似达标，但长期无法持续满足交付目标 */
+  sustained_capacity_warning?: boolean;
+  /** 后端统一达标结论（与推荐区间筛选同源，按未舍入原值比较）；历史结果缺该字段时为 undefined，界面回退本地重算 */
+  meets_targets?: boolean | null;
+  /** 未通过时的简洁中文原因；展示百分数因四舍五入看似达标时带出 3 位小数原始率与分子 / 分母 */
+  reject_reason?: string | null;
+  /** 流动时间观测样本来源：合格离界 / 无合格样本回退全部离界（含报废）/ 无样本 */
+  ct_sample_scope?: 'good_only' | 'all_exits_fallback' | 'none';
   bottleneck_label: string | null;
   bottleneck_util_pct: number;
   conwip_active_max_units: number | null;

@@ -17,7 +17,7 @@ description: 通过 CHAGE and ASKA 本地 MCP Server 创建、修改、静态校
 4. **离散仿真与渐进式诊断**：
    - 涉及排队阻塞、随机停机（MTTR/可用率）、良率返修或服务水平结论时，调用 `run_discrete_simulation`（默认 `include_timeseries=False` 以精简主上下文，完整时序会自动写入数据库）与 `compare_alternatives`（`include_simulation=True`），禁止把静态计算值当作动态仿真结果。
    - 需要追查具体瓶颈原因、阻塞/饥饿/返工排行、缓冲断货/低于 `safetyStock` 区间或哪几天产出异常时，优先调用 `query_simulation_summary` 与 `diagnose_simulation_timeseries` 获取确定性 Python 聚合结果，避免在主上下文中重复跑仿真或手算长数组。
-5. **流动诊断（工厂物理学 V1.2）**：需要回答「当前在制品处在什么水平、离理想临界在制品多远、瓶颈有效产能上限是多少、波动把排队放大了多少」时，调用 `diagnose_flow_physics`（`alternative_id` 必填，`boundary` 默认 `manufacturing`，默认取最新一条仿真记录；`include_curves` 默认 False，为 True 时返回 `curves` 三基准曲线采样点；`include_all_processes` 默认 False，`process_variability` 只给前 5 道工序）。读结果时必须遵守：
+5. **流动诊断（工厂物理学 V1.2）**：需要回答「当前在制品处在什么水平、离理想临界在制品多远、瓶颈有效产能上限是多少、波动把排队放大了多少」时，调用 `diagnose_flow_physics`（`alternative_id` 必填，`boundary` 默认 `manufacturing`，默认取最新一条仿真记录；`include_curves` 默认 False，为 True 时**只控制是否在返回体中携带** `curves` 三基准曲线采样点，不再隐式绕过受限拓扑门禁；`force_curves` 默认 False，仅在受限拓扑下显式强制输出曲线供专家复核；`include_all_processes` 默认 False，`process_variability` 只给前 5 道工序）。读结果时必须遵守：
    - `core` 中的 `wip_units`、`ct_days`、`th_per_day` 与 `t0_eff_days`、`rb_per_day`、`w0_units` 同属一个计量边界（缓冲排队 + 在机件，折算成品等价件），可以互相比较；不要把仿真结果里的 `avg_wip_units`（仅缓冲排队）与之混用。`core.th_per_day` 是**合格品**吞吐。
    - 计量单位：自定义子段内部无装配且内部 BOM 配比均为 1 时，按**该子段实际零件单位**计量（`unit_basis_note` 会写明），此时 `core.boundary_demand_per_day` 与成品客户需求不同，汇报时必须说明用的是哪一个。
    - **换算工时统一**：`effective_available_time_sec_per_day` 是本次诊断实际使用的每日有效工作时间，唯一规则为**该次仿真实际采用的有效工时优先**（结果字段 `daily_working_sec` → 输入快照记录的班次覆盖工时 → 画布可用工时），r_b、T₀ 与吞吐 / 流动时间换算都以它为准；不得自行用画布可用工时换算。
@@ -34,7 +34,7 @@ description: 通过 CHAGE and ASKA 本地 MCP Server 创建、修改、静态校
    - **无快照且未核验时禁止跨版本混算**：`static_basis == "current_unverified"`（无输入快照且指纹失配 / 无法核验）时，响应**不使用**该次仿真的运行点，全部指标按当前画布静态估算；此时不得引用跨版本的 TH/r_b、WIP/W₀、基准优劣评级或依赖两套输入的诊断。`run_discrete_simulation`（`save_run=True`）现已同时保存输入快照与指纹，历史记录可被核验。
    - 统计窗口：诊断指标按半开窗口［预热结束，仿真结束）计数，仿真结果里的历史字段仍按旧窗口统计；同一次仿真出现小幅差异属正常，汇报时按 `metric_definitions` 与窗口口径说明，不得把两个口径混为一谈。
    - `applicability.level` 为 `restricted` 时不得引用基准对照（此时 `benchmark_at_current_wip` 为空），应按 `suggested_subrange` 改用串联子段，或如实说明该拓扑不适合单品种串联基准；为 `reference` 时必须注明「仅作参考」。
-   - **三基准曲线（V1.2）**：`include_curves=True` 时 `curves` 为 40–60 个采样点（含 `W0` 与当前在制品插点；按对数等比采样，拐点附近更密），字段为 `wip` / `th_best` / `th_pwc` / `th_worst` 与对应 `ct_*_days`；`applicability.level == "restricted"` 且未指定子区间时 `curves` 为空数组，不得据此判断曲线缺失是缺陷。
+   - **三基准曲线（V1.2）**：`include_curves=True` 时 `curves` 为 40–60 个采样点（含 `W0` 与当前在制品插点；按对数等比采样，拐点附近更密），字段为 `wip` / `th_best` / `th_pwc` / `th_worst` 与对应 `ct_*_days`；`applicability.level == "restricted"` 且未指定子区间时 `curves` 为空数组（除非显式 `force_curves=True`），不得据此判断曲线缺失是缺陷。受限拓扑下的 `suggested_subrange` 已按**真实子边界复核**，只给出复核后确实可用的子段；为 `null` 时表示不存在可直接套用单品种串联基准的子段，应改用离散仿真或 WIP 控投实验评估该拓扑。
    - **波动性与排队估算（V1.2）**：`process_variability` 每道工序给出 `cv0`（`cv0_source`：`stopwatch_samples` / `node_config` / `global_default`）、`cv_e` 与 `cv_e_breakdown`（`cv0_sq` / `breakdown_sq` / `changeover_sq`）、`cv_a`（`cv_a_source`：`simulation` / `static_linking` / `static_first_process`）、`utilization_pct`、`estimated_queue_sec`、`queue_share_pct`、`queue_unstable` 与实测 `sim_cv_a` / `sim_cv_e` / `sim_cv_d`。读法：
      - `queue_unstable == true`（利用率 ≥99%）时 `estimated_queue_sec` 为 `null`，只能表述为「排队发散」，不得给出排队时长数值。
      - 排队估算用多机台 Sakasegawa / Kingman VUT 稳态近似，属稳态近似而非仿真实测；汇报时必须说明口径，不得当作仿真结果。
@@ -68,12 +68,15 @@ description: 通过 CHAGE and ASKA 本地 MCP Server 创建、修改、静态校
   - 通行卡覆盖**制造边界内**在制品（与流动诊断、`W_0` 同口径，排除外协件），只在工件**跨越制造边界进入**时门控；完工出界、报废出界、装配合流消耗件、工件落在边界外时释放。
   - `conwip_active_max_units` 应始终 ≤ `wip_cap_units`；`conwip_blocked_starts` 为入口被拦截次数；`conwip_trimmed_units` 为 t=0 初始在制品超限被裁剪的件数（裁剪期不计入峰值）。
   - 已知限制（必须随结论一起说明）：① 装配合流按 `1 / proc_unit_factor` 计入通行卡占用，口径偏保守，可能略微低估装配网络利用率；② 装配合流叠加过小上限可能**停滞**（某支路占满全部通行卡 → 另一支路无法进料 → 装配无法开工 → 无释放），属共享通行卡池的固有性质，此时统计期内进入量与产出为 0，**不得**当作有效产能；③ 多输入工序按实际取料来源判断是否需要通行卡（普通工序取第一个可开工的缓冲，只有它跨边界进入才需卡；装配合流仍按「任一支路在边界外即需卡」保守处理）。需要精确评估时优先使用无合流串联子段。
-- **WIP 控投扫描实验（V1.3 T3.2–T3.4）**：需要回答「制造边界内在制品上限取多少，既达标又不断料」时，调用 `run_wip_sweep_experiment`（`alternative_id` 必填；`wip_points` 为 1 ~ 1000000 的整数、最多 30 个，留空按 W₀ 倍数自动生成；`target_service_level_pct` 默认 95；`target_otd_pct` 可空；`target_final_delivery_rate_pct` 可空（补交口径达成率目标，须开启欠交补交，未给出时行为与既有口径完全一致）、`backorder_grace_days` 默认 3（须小于统计窗口 = `sim_days − warmup_days`）、`min_backorder_clear_rate_pct` 默认 80；`sim_config` 各扫描点共用且 `wip_cap_mode` 须保持 `none`）。该工具**同步执行、结果不落库**（`saved=false`），长扫描请改用 Web 端「WIP 控投实验」面板（可看进度、可取消、可一键建方案）。读结果时必须遵守：
+- **WIP 控投扫描实验（V1.3 T3.2–T3.4）**：需要回答「制造边界内在制品上限取多少，既达标又不断料」时，调用 `run_wip_sweep_experiment`（`alternative_id` 必填；`wip_points` 为 1 ~ 1000000 的**整数**、最多 30 个（REST / MCP / 引擎三入口一致拒绝布尔、字符串与小数），留空按 W₀ 倍数自动生成；`target_service_level_pct` 默认 95；`target_otd_pct` 可空；`target_final_delivery_rate_pct` 可空（补交口径达成率目标，须开启欠交补交，未给出时行为与既有口径完全一致）、`backorder_grace_days` 默认 3（须小于统计窗口 = `sim_days − warmup_days`）、`min_backorder_clear_rate_pct` 默认 80；`sim_config` 各扫描点共用且 `wip_cap_mode` 须保持 `none`）。该工具**同步执行、结果不落库**（`saved=false`），长扫描请改用 Web 端「WIP 控投实验」面板（可看进度、可取消、可一键建方案）。读结果时必须遵守：
   - 扫描固定按**制造边界**计量（`boundary == "manufacturing"`）；`avg_wip_observed` 是制造边界时间平均在制品，与 `w0_units` 同口径，图表横轴取该值而非 `wip_cap`。
   - `service_level_pct` 是**即时满足率**（欠交补交不计入）；需要含补交口径时看 `final_delivery_rate_pct`，两者不得混用。
   - 给出 `target_final_delivery_rate_pct` 时启用**补交口径目标**（宽限期队列口径）：只统计发生时刻 ≤ 统计期末 − `backorder_grace_days` 的需求事件，队列内到期末仍未补交的欠交计入未达成，因此数值不受统计窗口末端截断影响（末端停机造成的欠交不计入，宽限期结束仍未清完的旧欠交照常计入）；`backorder_grace_days == 0` 时 `final_delivery_rate_cohort_pct` 与 `final_delivery_rate_pct` 相同。该目标与 `service_level_pct`、`target_otd_pct` **同时满足**才算达标；`backorder_incomplete == true` 的点欠交完成率（`backorder_fulfilled_units ÷ backorder_created_units`，无欠交记 100%）低于门槛，不计入推荐区间，**不得**当作有效产能。`sim_config.enable_backorder == false` 时给出该目标会直接报错，不会静默换口径。
-  - `th_mean` / `th_ci95`、`ct_mean_days` / `ct_ci95_days` / `ct_p95_days` 是各复制的均值、95% 置信区间半宽与 P95；复制次数不足 2 时置信区间半宽为 0，不得据此宣称区间收敛。
+  - `th_mean` / `th_ci95` 是各复制合格品日均吞吐的均值与**基于复制均值的 95% 置信区间半宽**；`ct_mean_days` / `ct_p95_days` 是多次复制**合并观测样本**的均值与 P95，`ct_ci95_days` 是**基于复制均值的 95% 置信区间半宽**（不是分位数区间，两者不得混用）；**有效复制不足 2 次时置信区间为空（`null`）**，不得显示 `± 0`，也不得据此宣称区间收敛。
+  - 流动时间样本来源看 `ct_sample_scope`：`good_only`（合格离界样本）/ `all_exits_fallback`（无合格样本时回退**全部离界样本，含报废件**，不得当作客户产品流动时间，例如全报废场景）/ `none`（无观测样本或停滞点）。
   - `stalled == true` 的点是**停滞点**（统计期内制造边界既无进入也无合格离界），不计入推荐区间，**不得**当作有效产能（见上一条 CONWIP 的限制 ②）。
-  - `recommendation`：`wip_cap_low` 是满足目标的最小上限；`wip_cap_high` 取「扫描表下一档」与 `ceil(low × 1.2)` 中较紧者，属**裕度值，不一定是已实际仿真的扫描点**；`target_achievable == false` 时 `wip_cap_low` / `wip_cap_high` 均为 `null`，只能引用 `reason`，**不得编造推荐上限**。
+  - `recommendation`：`wip_cap_low` 是满足目标的最小上限；`wip_cap_high` 只沿**连续达标**的已测扫描点向上取，遇到首个停滞 / 不达标点立即停止，且在向上取整的 20% 缓冲裕度内取**连续达标的最大实测上限**——**上界一定是已实际仿真且达标的点**；`target_achievable == false` 时 `wip_cap_low` / `wip_cap_high` 均为 `null`，只能引用 `reason`，**不得编造推荐上限**。
+  - 逐点达标结论以 `meets_targets` 为准（与推荐区间筛选严格同源，按**未舍入原值**比较），未通过原因看 `reject_reason`；展示百分数因四舍五入看似达标而原值不足时（如 94.996% < 95%），原因中带出 3 位小数原始率与分子 / 分母。**不得**用页面展示的舍入百分数自行重算达标结论。
+  - 逐点实际可持续供给护栏：实测吞吐低于「目标所需供给 = 需求 × 目标%」且伴随成品库存净消耗的点（吃老本），即使短期交付达标也**不计入推荐区间**、不得作为一键建方案依据；零产能（静态产能与实产均为 0）时禁止给出任何正目标推荐。吞吐已达目标所需供给的点不受此拦截。
   - 瓶颈迁移看 `bottleneck_shifts`，口径提示看 `notes`，字段口径以返回的 `metric_definitions` 为准。
 - **人机权责边界**：AI 负责生成模型、运行定量仿真与对比改善效果；是否将候选方案设为主线执行、调整现行班制与库存策略，由人最终拍板。
