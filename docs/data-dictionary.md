@@ -96,7 +96,9 @@
 
 | 字段 | 说明 |
 | :--- | :--- |
-| `takt_time_sec` | 客户节拍时间（秒/件） |
+| `takt_time_sec` | 客户节拍时间（秒/件）：分子取顶层节拍实际采用的日有效工时 `takt_available_sec_per_day`（客户节点绑定班次日历时优先该日历，否则为方案级 `available_time_sec_per_day`） |
+| `takt_available_sec_per_day` | 顶层客户节拍实际采用的日有效工时（秒/天）；未绑定客户日历时等于 `available_time_sec_per_day` |
+| `takt_basis` | 顶层节拍工时来源：`alternative_default`（方案默认）/ `customer_calendar`（单一客户节点日历）/ `customer_calendar_weighted`（多客户按日需求加权）/ `customer_calendar_min`（多客户均无需求时取最小值） |
 | `total_va_sec` | 总增值时间（秒）：并行机台时单件 VA 取单件周期 `ct`（不除以 `machines`），反映单个工件实际经历的净加工接触时间 |
 | `total_nva_sec` | 总非增值等待时间（秒） |
 | `total_lead_time_sec` | 总生产前置期 PLT（秒） |

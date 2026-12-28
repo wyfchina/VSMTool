@@ -41,6 +41,7 @@ type FormMode =
       description: string;
       demand: number;
       availHours: number;
+      syncAlternatives: boolean;
     }
   | null;
 
@@ -291,10 +292,16 @@ export function ProjectManagerModal({ open, onClose }: Props) {
         description: formModal.description.trim(),
         customer_demand_per_day: demand,
         available_time_sec_per_day: availSec,
+        sync_alternatives: formModal.syncAlternatives,
       });
       setFormModal(null);
     }
   };
+
+  const editAltCount =
+    formModal?.kind === 'edit'
+      ? (projects.find((p) => p.id === formModal.projectId)?.alternatives.length ?? 0)
+      : 0;
 
   return (
     <div
@@ -511,6 +518,7 @@ export function ProjectManagerModal({ open, onClose }: Props) {
                                   description: proj.description,
                                   demand: proj.customer_demand_per_day,
                                   availHours: Number((proj.available_time_sec_per_day / 3600).toFixed(2)),
+                                  syncAlternatives: false,
                                 })
                               }
                             >
@@ -624,6 +632,23 @@ export function ProjectManagerModal({ open, onClose }: Props) {
                 />
               </label>
             </div>
+            {formModal.kind === 'edit' && (
+              <>
+                <div className="pm-form-hint">
+                  项目默认值仅用于新建方案；已有方案使用各自的方案级日有效工时（客户节点绑定班次日历时，顶层节拍优先按该日历）。
+                </div>
+                <label className="pm-form-check">
+                  <input
+                    type="checkbox"
+                    checked={formModal.syncAlternatives}
+                    onChange={(e) =>
+                      setFormModal({ ...formModal, syncAlternatives: e.target.checked })
+                    }
+                  />
+                  <span>同时更新该项目下已有 {editAltCount} 个方案的日有效工时</span>
+                </label>
+              </>
+            )}
             <div className="pm-submodal-foot">
               <button type="button" className="pm-btn-secondary" onClick={() => setFormModal(null)}>
                 取消

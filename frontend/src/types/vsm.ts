@@ -384,6 +384,10 @@ export interface VsmKpiResult {
   takt_time_sec: number;
   customer_demand_per_day: number;
   available_time_sec_per_day: number;
+  /** #32：顶层客户节拍实际采用的日有效工时（客户节点绑定班次日历时为该日历值） */
+  takt_available_sec_per_day?: number;
+  /** #32：顶层节拍工时来源：alternative_default / customer_calendar / *_weighted / *_min */
+  takt_basis?: string;
   total_va_sec: number;
   total_nva_sec: number;
   total_lead_time_sec: number;

@@ -42,6 +42,14 @@ export function KpiFloatingBar() {
   const estimateFlag = (kpis.data_source_summary?.estimate_ratio_pct ?? 0) >= 50 ? 1 : 0;
   const issueCount = warningCount + deviationCount + estimateFlag;
 
+  // #32：顶层客户节拍实际采用的日有效工时与来源（客户节点绑定班次日历时优先该日历）
+  const taktAvailSec = kpis.takt_available_sec_per_day ?? kpis.available_time_sec_per_day;
+  const taktFromCalendar = (kpis.takt_basis ?? 'alternative_default') !== 'alternative_default';
+  const taktBasisLabel = taktFromCalendar ? '客户节点日历' : '方案默认';
+  const taktTitle = taktFromCalendar
+    ? `顶层节拍按客户节点绑定的班次日历计算（日有效工时 ${taktAvailSec.toLocaleString()} 秒/天）；方案默认工时为 ${kpis.available_time_sec_per_day.toLocaleString()} 秒/天`
+    : `顶层节拍按方案默认工时计算（日有效工时 ${taktAvailSec.toLocaleString()} 秒/天）`;
+
   return (
     <div className="kpi-floating-bar">
       <div className="kpi-cards-v2">
@@ -50,9 +58,8 @@ export function KpiFloatingBar() {
           <div className="kpi-card-val-row">
             <span className="kpi-card-val">{kpis.takt_time_sec}</span>
             <span className="kpi-card-unit">s</span>
-            <span className="kpi-card-sub">
-              {kpis.customer_demand_per_day} 件/天 ·{' '}
-              {kpis.available_time_sec_per_day.toLocaleString()} s/天
+            <span className="kpi-card-sub" title={taktTitle}>
+              {kpis.customer_demand_per_day} 件/天 · {taktAvailSec.toLocaleString()} s/天（{taktBasisLabel}）
             </span>
           </div>
         </div>

@@ -14,6 +14,7 @@ import {
   RECORD_ONLY_TITLE,
   RecordOnlyTag,
   ShiftCalendarSelect,
+  TimeNumField,
 } from './InspectorFields';
 
 interface ProcessInspectorProps {
@@ -212,8 +213,9 @@ export function ProcessInspector({
 
         <Tabs.Content value="cap" className="insp-tab-content">
           <div className="insp-grid-2">
-            <NumField
-              label="周期 CT (秒)"
+            <TimeNumField
+              label="周期 CT"
+              fieldKey="cycleTimeSec"
               value={d.cycleTimeSec}
               onChange={(v) => updateNodeData(node.id, { cycleTimeSec: v })}
             />
@@ -251,10 +253,10 @@ export function ProcessInspector({
               label="一次良率 (%)"
               value={d.yieldPct}
               onChange={(v) =>
-                updateNodeData(node.id, { yieldPct: Math.min(100, Math.max(1, v)) })
+                updateNodeData(node.id, { yieldPct: Math.min(100, Math.max(0, v)) })
               }
               step={0.5}
-              min={1}
+              min={0}
             />
           </div>
 
@@ -285,8 +287,9 @@ export function ProcessInspector({
                 <Grid3x3 size={14} /> 编辑换型矩阵 ({Object.keys(d.setupMatrix ?? {}).length} 项)
               </button>
             ) : (
-              <NumField
-                label="换型时间 CO (秒)"
+              <TimeNumField
+                label="换型时间 CO"
+                fieldKey="changeoverTimeSec"
                 value={d.changeoverTimeSec}
                 onChange={(v) => updateNodeData(node.id, { changeoverTimeSec: v })}
               />
@@ -294,8 +297,9 @@ export function ProcessInspector({
           </div>
 
           <div className="insp-grid-2">
-            <NumField
-              label="MTTR (秒)"
+            <TimeNumField
+              label="MTTR"
+              fieldKey="mttrSec"
               value={d.mttrSec ?? 1200}
               onChange={(v) => updateNodeData(node.id, { mttrSec: Math.max(0, v) })}
               step={60}
@@ -304,7 +308,7 @@ export function ProcessInspector({
               label="报废率 SR (%)"
               value={d.scrapRatePct ?? 0}
               onChange={(v) =>
-                updateNodeData(node.id, { scrapRatePct: Math.min(95, Math.max(0, v)) })
+                updateNodeData(node.id, { scrapRatePct: Math.min(100, Math.max(0, v)) })
               }
               step={0.5}
             />
@@ -312,7 +316,7 @@ export function ProcessInspector({
               label="返工率 RR (%)"
               value={d.reworkRatePct ?? 0}
               onChange={(v) =>
-                updateNodeData(node.id, { reworkRatePct: Math.min(95, Math.max(0, v)) })
+                updateNodeData(node.id, { reworkRatePct: Math.min(100, Math.max(0, v)) })
               }
               step={0.5}
             />
@@ -355,13 +359,15 @@ export function ProcessInspector({
           </label>
           {d.reworkAtStation && (
             <div className="insp-grid-2">
-              <NumField
-                label="最小返工时间 (秒)"
+              <TimeNumField
+                label="最小返工时间"
+                fieldKey="minReworkSec"
                 value={d.minReworkSec ?? 30}
                 onChange={(v) => updateNodeData(node.id, { minReworkSec: Math.max(0, v) })}
               />
-              <NumField
-                label="最大返工时间 (秒)"
+              <TimeNumField
+                label="最大返工时间"
+                fieldKey="maxReworkSec"
                 value={d.maxReworkSec ?? 40}
                 onChange={(v) => updateNodeData(node.id, { maxReworkSec: Math.max(0, v) })}
               />

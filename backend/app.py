@@ -55,6 +55,11 @@ def create_app() -> FastAPI:
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str):
             if full_path:
+                # 跨平台统一拦截路径穿越：Windows 把反斜杠当路径分隔符、POSIX 不当，仅靠
+                # resolve() + is_relative_to() 会让 `/..%5c..%5c<file>` 在 POSIX 落到 SPA 兜底
+                # 返回 index.html（200）。这里按最严口径处理：含 ".." 段或反斜杠的请求一律 404。
+                if "\\" in full_path or ".." in full_path.replace("\\", "/").split("/"):
+                    raise HTTPException(status_code=404, detail="Not Found")
                 candidate = (root / full_path).resolve()
                 if not candidate.is_relative_to(root):
                     raise HTTPException(status_code=404, detail="Not Found")

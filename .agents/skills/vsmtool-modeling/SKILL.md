@@ -14,6 +14,7 @@ description: 通过 CHAGE and ASKA 本地 MCP Server 创建、修改、静态校
    - 新产线建模：调用 `create_vsm_project` 创建项目与初始主基线（`is_main=True`）。未填写节点坐标时，`auto_layout=True` 会按拓扑分层自动排版。
    - 既有产线改善：严禁直接覆盖主基线；必须先调用 `clone_alternative` 派生新候选方案（`is_main=False`），再调用 `patch_alternative_graph` 做节点/连线增删改或整图替换。仅当用户明确要求修改现状主图时才传 `allow_edit_main=True`。
 3. **强制静态 KPI 与结构告警校核**：每次建模或改动后，核对返回的 `kpis`（`takt_time_sec`、`total_lead_time_days`、`va_ratio_pct`、`bottleneck_label`、`theoretical_daily_capacity`）以及全部 `warnings` 与 `formula_deviations`。
+   - **顶层节拍的工时来源**：`takt_time_sec` 的分子取 `takt_available_sec_per_day`（来源见 `takt_basis`）：客户节点绑定班次日历时为该日历的日有效工时（多个客户节点绑定不同日历时按各节点日需求加权，均无需求时取最小值），未绑定时为方案级 `available_time_sec_per_day`；离散仿真的客户到达节拍仍按方案级工时，两者不要混用。
 4. **离散仿真与渐进式诊断**：
    - 涉及排队阻塞、随机停机（MTTR/可用率）、良率返修或服务水平结论时，调用 `run_discrete_simulation`（默认 `include_timeseries=False` 以精简主上下文，完整时序会自动写入数据库）与 `compare_alternatives`（`include_simulation=True`），禁止把静态计算值当作动态仿真结果。
    - 需要追查具体瓶颈原因、阻塞/饥饿/返工排行、缓冲断货/低于 `safetyStock` 区间或哪几天产出异常时，优先调用 `query_simulation_summary` 与 `diagnose_simulation_timeseries` 获取确定性 Python 聚合结果，避免在主上下文中重复跑仿真或手算长数组。

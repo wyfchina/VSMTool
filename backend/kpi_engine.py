@@ -1203,6 +1203,58 @@ def _compute_demand_deliverable(
     }
 
 
+def _resolve_customer_takt_avail_sec(
+    graph: VsmGraph,
+    shift_calendars: dict[str, float] | None,
+    fallback_avail_sec: float,
+) -> tuple[float, str, str | None]:
+    """顶层客户节拍采用的日有效工时及其来源（#32）。
+
+    客户节点绑定有效班次日历时优先用该日历的日有效工时；多个客户节点绑定不同日历
+    时按各节点 dailyDemand 加权平均（权重全为 0 时取最小值，即最严口径）；未绑定
+    则回退方案默认工时（与既有行为完全一致）。返回 (日有效工时, 口径标识, 说明或 None)。
+    """
+    if not shift_calendars:
+        return fallback_avail_sec, "alternative_default", None
+
+    bound: list[tuple[str, float, float]] = []
+    for node in graph.nodes:
+        if node.type != "customer":
+            continue
+        data = node.data or {}
+        cal_id = str(data.get("shiftCalendarId") or "").strip()
+        if not cal_id or cal_id not in shift_calendars:
+            continue
+        sec = max(1.0, float(shift_calendars[cal_id]))
+        weight = max(0.0, _to_float(data.get("dailyDemand"), 0.0))
+        bound.append((str(data.get("label") or node.id), sec, weight))
+
+    if not bound:
+        return fallback_avail_sec, "alternative_default", None
+
+    distinct = {round(sec, 6) for _label, sec, _weight in bound}
+    if len(distinct) == 1:
+        return bound[0][1], "customer_calendar", None
+
+    detail = "、".join(
+        f"{label} {sec:.0f} 秒/天（需求 {weight:.0f} 件/天）" for label, sec, weight in bound
+    )
+    total_weight = sum(weight for _label, _sec, weight in bound)
+    if total_weight > 0:
+        sec = sum(s * w for _label, s, w in bound) / total_weight
+        return (
+            sec,
+            "customer_calendar_weighted",
+            f"多个客户节点绑定了不同的班次日历，顶层客户节拍按各节点日需求加权平均：{detail}",
+        )
+    sec = min(s for _label, s, _weight in bound)
+    return (
+        sec,
+        "customer_calendar_min",
+        f"多个客户节点绑定了不同的班次日历且均未填写日需求，顶层客户节拍取最小日有效工时（最严口径）：{detail}",
+    )
+
+
 def calculate_vsm_kpis(
     graph: VsmGraph,
     customer_demand_per_day: float,
@@ -1213,7 +1265,12 @@ def calculate_vsm_kpis(
     """计算给定 VSM 图谱的完整静态指标、山积图数据与时间阶梯线。"""
     demand = max(customer_demand_per_day, 1e-6)
     avail_sec = max(available_time_sec_per_day, 1.0)
-    takt_time_sec = avail_sec / demand
+    # #32：顶层客户节拍优先按客户节点绑定的班次日历；未绑定时回退方案默认工时。
+    # 其余口径（未绑定日历的节点节拍、需求传递、产能计算）仍使用方案级 avail_sec。
+    takt_avail_sec, takt_basis, takt_basis_note = _resolve_customer_takt_avail_sec(
+        graph, shift_calendars, avail_sec
+    )
+    takt_time_sec = takt_avail_sec / demand
 
     ordered_nodes = _order_material_nodes(graph)
     node_map = {n.id: n for n in graph.nodes}
@@ -1716,6 +1773,10 @@ def calculate_vsm_kpis(
         customer_demand_per_day=demand,
         shift_calendars=shift_calendars,
         products=products,
+        takt_basis=takt_basis,
+        takt_available_sec_per_day=takt_avail_sec,
+        available_time_sec_per_day=avail_sec,
+        takt_basis_note=takt_basis_note,
     )
 
     if capacity_basis == "demand_constrained":
@@ -1778,6 +1839,8 @@ def calculate_vsm_kpis(
         takt_time_sec=round(takt_time_sec, 2),
         customer_demand_per_day=round(demand, 2),
         available_time_sec_per_day=round(avail_sec, 2),
+        takt_available_sec_per_day=round(takt_avail_sec, 2),
+        takt_basis=takt_basis,
         total_va_sec=round(total_va_sec, 2),
         total_nva_sec=round(total_nva_sec, 2),
         total_lead_time_sec=round(total_lead_time_sec, 2),
@@ -2227,6 +2290,10 @@ def validate_vsm_graph(
     customer_demand_per_day: float | None = None,
     shift_calendars: dict[str, float] | None = None,
     products: list[ProductOut] | None = None,
+    takt_basis: str | None = None,
+    takt_available_sec_per_day: float | None = None,
+    available_time_sec_per_day: float | None = None,
+    takt_basis_note: str | None = None,
 ) -> list[ValidationWarningOut]:
     """对标 SimVSM ModelValidator：检查价值流建模完整性与参数合理性。"""
     warnings: list[ValidationWarningOut] = []
@@ -2409,5 +2476,33 @@ def validate_vsm_graph(
                         ),
                     )
                 )
+
+    # #32：顶层客户节拍的工时来源提示（仅在客户节点绑定班次日历时给出）
+    if takt_basis and takt_basis != "alternative_default":
+        if takt_basis_note:
+            warnings.append(
+                ValidationWarningOut(
+                    severity="warning",
+                    code="takt_basis_customer_calendar_mixed",
+                    message=takt_basis_note,
+                )
+            )
+        if (
+            takt_available_sec_per_day is not None
+            and available_time_sec_per_day is not None
+            and abs(takt_available_sec_per_day - available_time_sec_per_day) > 1e-6
+        ):
+            warnings.append(
+                ValidationWarningOut(
+                    severity="warning",
+                    code="takt_basis_customer_calendar",
+                    message=(
+                        f"顶层客户节拍按客户节点绑定的班次日历计算（日有效工时 "
+                        f"{takt_available_sec_per_day:.0f} 秒/天），与方案默认工时 "
+                        f"{available_time_sec_per_day:.0f} 秒/天不一致；方案默认工时仍用于"
+                        "未绑定日历的节点与离散仿真。"
+                    ),
+                )
+            )
 
     return warnings

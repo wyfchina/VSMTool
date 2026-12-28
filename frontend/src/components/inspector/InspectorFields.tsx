@@ -27,6 +27,15 @@ import type {
   ProductEntry,
   VsmNodeData,
 } from '../../types/vsm';
+import {
+  TIME_UNITS,
+  readTimeUnit,
+  secToUnit,
+  unitLabel,
+  unitToSec,
+  writeTimeUnit,
+} from '../../utils/timeUnits';
+import type { TimeUnit } from '../../utils/timeUnits';
 
 export const RECORD_ONLY_TITLE =
   '该字段仅作台账记录保存，暂不参与静态 KPI、离散仿真或韧性计算';
@@ -132,6 +141,85 @@ export function NumField({
         }}
       />
     </label>
+  );
+}
+
+/**
+ * 秒族时间字段（#36 阶段 1）：录入与展示单位可选（秒 / 分钟 / 小时 / 天），存储始终为秒。
+ * 默认单位为秒，此时标签与 `NumField` 完全一致（如「周期 CT (秒)」），既有选择器与断言不受影响；
+ * 单位偏好只写本地存储，不落库。失焦时只按存储值重算展示，不把四舍五入后的显示值写回。
+ */
+export function TimeNumField({
+  label,
+  fieldKey,
+  value,
+  onChange,
+  step = 'any',
+  min = 0,
+}: {
+  label: string;
+  fieldKey: string;
+  value: number | undefined;
+  onChange: (sec: number) => void;
+  step?: number | 'any';
+  min?: number;
+}) {
+  const [unit, setUnit] = useState<TimeUnit>(() => readTimeUnit(fieldKey));
+  const [draft, setDraft] = useState('');
+  const [focused, setFocused] = useState(false);
+
+  const shown = secToUnit(value ?? 0, unit);
+
+  return (
+    <div className="time-field">
+      <label className="field-row">
+        <span>
+          {label} ({unitLabel(unit)})
+        </span>
+        <input
+          type="number"
+          className="text-input tabular-nums"
+          value={focused ? draft : shown}
+          step={unit === 'sec' ? step : 'any'}
+          min={min}
+          onFocus={() => {
+            setFocused(true);
+            setDraft(String(shown));
+          }}
+          onChange={(e) => {
+            const raw = e.target.value;
+            setDraft(raw);
+            if (raw.trim() === '') return;
+            const parsed = Number(raw);
+            if (!Number.isNaN(parsed)) onChange(unitToSec(parsed, unit));
+          }}
+          onBlur={() => {
+            setFocused(false);
+            const parsed = Number(draft);
+            if (draft.trim() !== '' && !Number.isNaN(parsed)) {
+              const clamped = Math.max(min, parsed);
+              if (clamped !== parsed) onChange(unitToSec(clamped, unit));
+            }
+          }}
+        />
+      </label>
+      <select
+        className="select-input time-unit-select"
+        aria-label={`${label} 单位`}
+        value={unit}
+        onChange={(e) => {
+          const next = e.target.value as TimeUnit;
+          setUnit(next);
+          writeTimeUnit(fieldKey, next);
+        }}
+      >
+        {TIME_UNITS.map((u) => (
+          <option key={u.value} value={u.value}>
+            {u.label}
+          </option>
+        ))}
+      </select>
+    </div>
   );
 }
 

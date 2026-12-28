@@ -330,3 +330,84 @@
 - **已覆盖**：后端全部接口路由、KPI 引擎主流程与诊断规则、Excel 导入导出、项目导入导出、班次日历、韧性评分；仿真引擎的外部占用与换型判定路径；前端状态管理（保存、切换、撤销、KPI 重算）、属性栏数值输入、接口客户端、第 ① 期新外壳；工程配置、依赖、测试清单、数据字典。
 - **未深入**：仿真引擎其余约 1,500 行逻辑（故障、返工、看板拉动、共享工人池）仅抽查；信息流图（VSM 4.0）前端交互与评分算法、山积图与对比页面的展示正确性未逐项核对；未在真实浏览器中做界面走查。
 - **复现命令**：文中「已实测」条目均以临时 SQLite 数据库运行，未改动 `output/vsmtool.db`。
+
+---
+
+## 新增待修复缺陷记录（2026-12-28）
+
+### 32. 客户节点绑定班次日历后，顶层客户节拍 TT 仍使用方案默认工时
+
+- **严重度**：中（影响用户对节拍与负荷的直观判断）
+- **状态**：已修复（Batch D3，2026-12-28，待复审）
+- **修复说明**：
+  - `backend/kpi_engine.py` 新增 `_resolve_customer_takt_avail_sec`：客户节点绑定有效 `shiftCalendarId` 时，顶层 `takt_time_sec` 改用该班次日历的日有效工时（本例 `55,200 ÷ 920 = 60.0` 秒/件）；多个客户节点绑定不同日历时按各节点 `dailyDemand` 加权平均（权重全为 0 时取最小值，即最严口径）并追加 `takt_basis_customer_calendar_mixed` 警告；未绑定或日历 ID 不存在时完全回退方案默认工时（口径 `alternative_default`，既有 golden 断言零影响）。
+  - `VsmKpiOut` 新增 `takt_available_sec_per_day`（顶层节拍实际采用的日有效工时）与 `takt_basis`（来源标识）；客户日历口径与方案默认工时不一致时追加 `takt_basis_customer_calendar` 警告。
+  - 只改顶层 `takt_time_sec`：未绑定日历的节点节拍回退、需求传递、产能计算与 `available_time_sec_per_day` 输出仍用方案级工时；离散仿真的客户到达节拍（`backend/sim_engine.py`）仍按方案级工时，属已知边界，本轮未改。
+  - 前端 `KpiFloatingBar` 的 TT 卡片改为显示实际采用的日有效工时并标注来源（客户节点日历 / 方案默认），悬停提示完整口径。
+  - 回归测试 3 条（绑定 → `60.0`；未绑定 / 日历不存在 → 回退 `31.30`；多客户不同日历 → 加权 + 警告）。
+- **发现场景**：「阿克米公司价值流」项目 → 现状图方案中，客户节点「国家大道装配厂」与全部 5 道工序均已绑定「双班制（16h · 5天/周）」（净可用 `55,200` 秒/天），日需求 `920` 件/天；但方案本身 `available_time_sec_per_day` 仍为默认值 `28,800` 秒/天。
+- **实际行为**：后端 `calculate_vsm_kpis`（`backend/kpi_engine.py`）计算顶层客户节拍 `takt_time_sec` 时直接使用了方案默认值 `28,800 ÷ 920 = 31.30` 秒/件，未读取客户节点绑定的 `shiftCalendarId`（而各工序 `node_takt_time_sec` 已正确读取各自日历得出 `60.0` 秒/件），导致顶层 TT 与工序节点节拍不一致。
+- **期望行为**：当客户节点绑定了有效 `shiftCalendarId` 时，全局客户节拍 `takt_time_sec` 优先使用该班次日历的日有效工时（本例应为 `55,200 ÷ 920 = 60.0` 秒/件）；未绑定时回退至方案默认 `available_time_sec_per_day`。
+- **临时绕过**：手动将方案默认日有效工时改为 `55,200` 秒。
+
+### 33. 工序检查器良率/报废率输入限制与后端校验口径未同步
+
+- **严重度**：低（仅影响极端退化测试录入）
+- **状态**：已修复（Batch D1，2026-12-28，待复审）
+- **修复说明**：`ProcessInspector.tsx` 三处钳位统一放开到 `0`–`100`（良率 `min={1}` → `min={0}`、报废率 / 返工率上限由 `95` 改为 `100`），与后端静态（`kpi_engine.py`）与仿真（`sim_engine.py`）口径一致；`uptimePct` 的 `min={1}` 与后端一致，保持不变。
+- **位置**：`frontend/src/components/inspector/ProcessInspector.tsx`（约 L251–L320）
+- **说明**：Batch A 后端已放开良率 `0%` 与报废率 `100%`，但前端输入框仍限制 `yieldPct` `min={1}`、`scrapRatePct` / `reworkRatePct` 上限 `95%`，建议后续统一放开至 `0`–`100`。
+
+### 34. 修改项目默认工时不会同步至已有方案，且无提示
+
+- **严重度**：中（导致改完参数后画布 TT 看似“没反应”）
+- **状态**：已修复（Batch D3，2026-12-28，待复审）
+- **修复说明**：
+  - `ProjectUpdate` 新增 `sync_alternatives: bool = False`；`PUT /projects/{project_id}` 在为 `true` 且本次提供了 `available_time_sec_per_day` 时，把该项目下所有方案的日有效工时一并更新（只同步工时，不动各方案的 `customer_demand_per_day`，避免破坏客户节点需求汇总口径）。
+  - 前端项目编辑弹窗新增勾选项「同时更新该项目下已有 N 个方案的日有效工时」（默认不勾选）与优先级提示；保存后 Toast 说明同步范围；勾选后若当前打开方案的工时发生变化，自动刷新该方案并重算 KPI。
+  - 属性栏方案级「日有效工时」下方在方案级与项目默认不一致时提示「当前生效的是方案级工时；项目默认工时仅用于新建方案」，并与 #32 一并讲清优先级：客户节点班次日历 > 方案级 > 项目默认。
+  - 回归测试 2 条（默认不同步；`sync_alternatives=true` 同步工时且需求不变、重新读取已落库）。
+- **发现场景**：「阿克米公司价值流」项目中修改项目级 `available_time_sec_per_day`（`28,800` → `56,520` 秒），但已有方案 `现状图（As-Is）` 的 `available_time_sec_per_day` 仍保持 `28,800` 秒，导致顶层 TT 依然按 `28,800 ÷ 920 = 31.30` 秒计算。
+- **建议修复**：修改项目默认工时时提供「同时更新该项目下已有方案」勾选项，或在界面上明确提示当前生效的是方案级工时。
+
+### 35. 产品族管理缺少编辑功能
+
+- **严重度**：中（功能缺口）
+- **状态**：已修复（Batch D5，2026-12-28，待复审）
+- **修复说明**：
+  - 后端新增 `PUT /products/{product_id}`（`ProductUpdate`，未提供的字段保持不变）：日需求量与混线占比不涉及引用，直接更新；名称 / SKU 变更会影响节点引用，默认与删除一致返回 **409** 并列出引用节点，显式 `cascade=true` 才同步迁移三处引用——节点 `productName` 文本中的产品名 token、`productEntries[].productName`、`setupMatrix` 的行键与列键（按旧名称与旧 SKU 两种别名匹配）。
+  - 迁移前先做冲突检查：迁移后同一节点内若出现重复产品键（token、明细或矩阵行列键冲突），即便 `cascade=true` 也返回 409 并提示先清理或换名，避免静默丢数据；纯空白名称返回 400。
+  - **删除语义不变**：`delete_product` 仍不清理 `setupMatrix`。
+  - 前端：`ResourceSettingsModal` 产品族卡片补「编辑」按钮与内联编辑卡（与班次日历编辑体验对齐，含保存 / 取消）；store 新增 `updateProduct`，遇 409 弹确认框，确认后带 `cascade=true` 重试并刷新当前方案（画布有未保存改动时不重载，只触发重算）。
+  - 测试：`tests/test_remediation_audit1227.py` 追加 Batch D5 段 6 条（非名称字段更新、引用改名 409、cascade 迁移三处引用并落库、键冲突 409、未引用改名、404 / 422 / 400 校验）；E2E 新增 `frontend/e2e/product-edit.spec.ts` 1 条（新建 → 编辑改名与日需求 → 保存 → 清理）。
+- **位置**：`frontend/src/components/ResourceSettingsModal.tsx`（「产品族与混线占比」分页）、`frontend/src/store/useVsmStore.ts`、`frontend/src/api/client.ts`、`backend/routes.py`（`update_product` / `_plan_product_ref_migration` / `_apply_product_ref_patches`）、`backend/schemas.py`（`ProductUpdate`）
+- **说明**：当前现有产品族卡片右侧只有删除图标，无法直接修改名称、SKU、日需求量与混线权重（只能删了重建，易导致节点引用悬空）。需补齐编辑按钮、编辑表单与后端更新接口（并与班次日历编辑体验对齐）。
+
+### 36. 时间单位缺少「天 / 小时 / 分钟 / 秒」可选与自动换算
+
+- **严重度**：中（易用性与体验需求）
+- **状态**：部分修复（阶段 1：工序侧秒族，2026-12-28，待复审）
+- **修复说明（阶段 1）**：
+  - 新增 `frontend/src/utils/timeUnits.ts`：秒 / 分钟 / 小时 / 天 互转（1 分钟 = 60 秒、1 小时 = 3600 秒、1 天 = 24 小时 = 86400 秒，按自然日折算，与每日有效工时无关）；单位偏好按字段存本地 `localStorage`（键 `vsmtool:time-unit:<字段>`），不落库、不随项目导出。
+  - `InspectorFields.tsx` 新增 `TimeNumField`（数值输入 + 单位下拉）：**存储口径不变**，写回图谱与后端的始终是秒；仅切换单位不写值，失焦时按存储值重算展示，不把四舍五入后的显示值写回；默认单位为秒时标签与原 `NumField` 完全一致（如「周期 CT (秒)」），既有选择器与断言不受影响。
+  - `ProcessInspector` 的 5 个工序侧秒族字段接入：周期 CT（`cycleTimeSec`）、换型时间 CO（`changeoverTimeSec`）、MTTR（`mttrSec`）、最小 / 最大返工时间（`minReworkSec` / `maxReworkSec`）；`styles.css` 补 `.time-field` 布局。**后端零改动**、无新增依赖。
+  - E2E 新增 `frontend/e2e/time-unit.spec.ts` 1 条：独立空白项目内建工序 → 切分钟录入 1.5 → 保存 → 切回秒显示 90（证明存储仍为秒）→ 刷新后单位偏好仍在且按分钟展示 → 清理项目。
+- **后续阶段（未纳入本批）**：换型矩阵（`SetupMatrixModal`）、工序「多产品明细」的周期 CT、秒表样本（`fieldCtSamplesSec`）、其他节点类型（缓冲补货时间、前置期、节距等）、以及节点卡片与计算结果区的只读展示口径。
+- **说明**：当前应用各处时间输入/展示单位不统一（如换型 CO 用秒、工时用小时/秒、前置期用天）。建议提供时间单位选择器，允许用户在 **天 / 小时 / 分钟 / 秒** 之间自由选择录入与展示，系统底层统一自动换算为基准单位（秒/天）参与计算。
+
+### 37. 多方案对比页点击「切换编辑」后未自动跳回画布且无提示
+
+- **严重度**：低（交互体验缺陷）
+- **状态**：已修复（Batch D1，2026-12-28，待复审）
+- **修复说明**：`ComparePanel` 新增 `handleSwitchEdit`（`await selectAlternative` 成功后 `pushToast`「已切换到方案「X」，已返回价值流画布」并调用 `onSwitchedToCanvas`；切换失败保留错误提示、不跳转），`App.tsx` 传入 `() => setActiveTab('canvas')`；静态表与仿真表两处按钮均已切换；新增 E2E `frontend/e2e/compare.spec.ts` 1 条。
+- **位置**：`frontend/src/components/ComparePanel.tsx`（L390、L518）
+- **说明**：按钮仅调用 `selectAlternative(item.alternative_id)` 切换后台激活方案，未跳转回「价值流画布」标签页也无 Toast 提示，用户点击后直观上像没反应。建议切换成功后自动跳转至画布并弹出简短提示。
+
+### 38. SPA 兜底路由的路径穿越拦截在 POSIX 与 Windows 口径不一致（云端迁移发现）
+
+- **严重度**：低（无文件泄露，但安全断言口径跨平台不一致）
+- **状态**：已修复（平台差异整改，2026-12-28，待复审）
+- **发现场景**：任务迁移到云主机（Ubuntu 22.04）后全量回归，`tests/test_batch1_fixes.py::test_spa_path_traversal_blocked_and_no_open_cors` 失败：`/..%5c..%5cpyproject.toml` 在 Linux 返回 `200`（本地 Windows 返回 `404`）。
+- **根因**：`backend/app.py` 的 SPA 兜底只靠 `resolve()` + `is_relative_to(root)` 拦截越界。Windows 把反斜杠当路径分隔符 → 越界 → 404；POSIX 不当分隔符 → 视为不存在的相对路径 → 落到兜底返回 `index.html`（200，响应体为 `index.html`，**不含** `pyproject.toml` 内容，无泄露）。
+- **修复说明**：兜底在 `resolve()` 之前按最严口径统一拦截——路径含反斜杠或含 `..` 段一律 `404`，不再落 SPA 兜底；正常 SPA 路由（`/`、`/flow-diagnostics` 等）行为不变。新增独立回归 `tests/test_spa_traversal_cross_platform.py`（6 条穿越路径断言 404 + 3 条正常路由断言 200），**未修改** `tests/test_batch1_fixes.py` 的既有断言；整改后该用例在双平台均通过，云端验收不再需要 `--deselect`。
+- **位置**：`backend/app.py`（`serve_spa`）、`tests/test_spa_traversal_cross_platform.py`

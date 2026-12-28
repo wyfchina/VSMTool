@@ -38,6 +38,8 @@ export function InspectorPanel() {
   const selectedNode = nodes.find((n) => n.id === selectedNodeId);
   const selectedEdge = edges.find((e) => e.id === selectedEdgeId);
   const products = projects.find((p) => p.id === currentProjectId)?.products ?? [];
+  const projectDefaultAvailSec =
+    projects.find((p) => p.id === currentProjectId)?.available_time_sec_per_day ?? null;
 
   if (collapsed) {
     return (
@@ -349,6 +351,14 @@ export function InspectorPanel() {
             <strong>{(currentAlternative.available_time_sec_per_day / 3600).toFixed(2)} 小时</strong>
             ；修改任意参数后，顶部 KPI、底部时间阶梯线与山积图均实时重算。
           </div>
+          {projectDefaultAvailSec !== null &&
+            Math.abs(projectDefaultAvailSec - currentAlternative.available_time_sec_per_day) > 1 && (
+              <div className="inspector-tip">
+                提示：当前生效的是<strong>方案级</strong>工时（
+                {currentAlternative.available_time_sec_per_day.toLocaleString()} 秒/天）；项目默认工时为{' '}
+                {projectDefaultAvailSec.toLocaleString()} 秒/天，仅用于新建方案。客户节点绑定班次日历时，顶层节拍优先按该日历。
+              </div>
+            )}
         </div>
       )}
     </aside>

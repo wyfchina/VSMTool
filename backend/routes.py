@@ -86,6 +86,7 @@ from backend.schemas import (
     KpiCalculateRequest,
     ProductCreate,
     ProductOut,
+    ProductUpdate,
     ProjectCreate,
     ProjectDuplicateRequest,
     ProjectOut,
@@ -419,8 +420,15 @@ def get_project(project_id: str, db: Session = Depends(get_db)) -> ProjectOut:
 @router.put("/projects/{project_id}", response_model=ProjectOut)
 def update_project(project_id: str, payload: ProjectUpdate, db: Session = Depends(get_db)) -> ProjectOut:
     proj = _get_project_or_404(db, project_id)
-    for field, val in payload.model_dump(exclude_none=True).items():
+    patch = payload.model_dump(exclude_none=True)
+    sync_alternatives = bool(patch.pop("sync_alternatives", False))
+    for field, val in patch.items():
         setattr(proj, field, val)
+    # #34：勾选「同时更新已有方案」时，把新的项目默认日有效工时同步到该项目下所有方案
+    # （只同步工时，不动各方案的日客户需求，避免破坏客户节点需求汇总口径）
+    if sync_alternatives and "available_time_sec_per_day" in patch:
+        for alt in proj.alternatives:
+            alt.available_time_sec_per_day = patch["available_time_sec_per_day"]
     db.commit()
     return _to_project_out(_get_project_or_404(db, project_id))
 
@@ -1301,6 +1309,187 @@ def create_product(project_id: str, payload: ProductCreate, db: Session = Depend
     _get_project_or_404(db, project_id)
     prod = Product(project_id=project_id, **payload.model_dump())
     db.add(prod)
+    db.commit()
+    db.refresh(prod)
+    return prod
+
+
+def _plan_product_ref_migration(
+    graph_obj: dict, rename_map: dict[str, str]
+) -> tuple[list[str], list[str], list[tuple[dict, dict]]]:
+    """扫描图谱中的产品族引用并规划改名迁移（只读，不修改 ``graph_obj``）。
+
+    覆盖三处引用：节点 ``productName`` 文本中的产品名 token、``productEntries[].productName``、
+    ``setupMatrix`` 的行键与列键。返回 ``(引用节点标签, 冲突节点标签, 待应用补丁)``；
+    补丁为 ``(node.data, patch)``，由 ``_apply_product_ref_patches`` 写回。
+    迁移后同一节点内出现重复产品键即视为冲突（宁可拒绝，也不静默丢数据）。
+    """
+    refs: list[str] = []
+    conflicts: list[str] = []
+    patches: list[tuple[dict, dict]] = []
+
+    for node in graph_obj.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        ndata = node.get("data")
+        if not isinstance(ndata, dict):
+            continue
+        node_lbl = str(ndata.get("label") or node.get("id") or "")
+        patch: dict = {}
+        hit = False
+        conflict = False
+
+        raw_pname = str(ndata.get("productName") or "").strip()
+        if raw_pname:
+            toks = _split_product_tokens(raw_pname)
+            if any(t in rename_map for t in toks):
+                hit = True
+                new_toks = [rename_map.get(t, t) for t in toks]
+                if len(set(new_toks)) != len(new_toks):
+                    conflict = True
+                else:
+                    patch["productName"] = ", ".join(new_toks)
+
+        entries = ndata.get("productEntries")
+        if isinstance(entries, list):
+            names = [
+                str(row.get("productName") or "").strip() if isinstance(row, dict) else ""
+                for row in entries
+            ]
+            if any(nm in rename_map for nm in names if nm):
+                hit = True
+                new_names = [rename_map.get(nm, nm) if nm else "" for nm in names]
+                kept = [nm for nm in new_names if nm]
+                if len(set(kept)) != len(kept):
+                    conflict = True
+                else:
+                    patch["productEntries"] = new_names
+
+        matrix = ndata.get("setupMatrix")
+        if isinstance(matrix, dict) and matrix:
+            src_keys = list(matrix.keys())
+            new_src = [rename_map.get(k, k) for k in src_keys]
+            matrix_hit = any(k in rename_map for k in src_keys)
+            matrix_conflict = len(set(new_src)) != len(new_src)
+            row_plans: list[tuple[list[str], list] | None] = []
+            for targets in matrix.values():
+                if not isinstance(targets, dict):
+                    row_plans.append(None)
+                    continue
+                dst_keys = list(targets.keys())
+                new_dst = [rename_map.get(k, k) for k in dst_keys]
+                if any(k in rename_map for k in dst_keys):
+                    matrix_hit = True
+                if len(set(new_dst)) != len(new_dst):
+                    matrix_conflict = True
+                row_plans.append((new_dst, [targets[k] for k in dst_keys]))
+            if matrix_hit:
+                hit = True
+                if matrix_conflict:
+                    conflict = True
+                else:
+                    new_matrix: dict = {}
+                    for new_s, src, plan in zip(new_src, src_keys, row_plans):
+                        if plan is None:
+                            new_matrix[new_s] = matrix[src]
+                        else:
+                            new_dst, vals = plan
+                            new_matrix[new_s] = dict(zip(new_dst, vals))
+                    patch["setupMatrix"] = new_matrix
+
+        if hit:
+            refs.append(node_lbl)
+        if conflict:
+            conflicts.append(node_lbl)
+        elif hit and patch:
+            patches.append((ndata, patch))
+
+    return refs, conflicts, patches
+
+
+def _apply_product_ref_patches(patches: list[tuple[dict, dict]]) -> None:
+    """把 ``_plan_product_ref_migration`` 规划好的改名补丁写回节点 data。"""
+    for ndata, patch in patches:
+        if "productName" in patch:
+            ndata["productName"] = patch["productName"]
+        if "productEntries" in patch:
+            entries = ndata.get("productEntries") or []
+            for row, new_name in zip(entries, patch["productEntries"]):
+                if isinstance(row, dict) and new_name:
+                    row["productName"] = new_name
+        if "setupMatrix" in patch:
+            ndata["setupMatrix"] = patch["setupMatrix"]
+
+
+@router.put("/products/{product_id}", response_model=ProductOut)
+def update_product(
+    product_id: str,
+    payload: ProductUpdate,
+    cascade: bool = False,
+    db: Session = Depends(get_db),
+) -> Product:
+    """编辑产品族（#35）。
+
+    名称 / SKU 变更会影响节点引用（``productName`` token、``productEntries``、``setupMatrix``
+    行列键），因此默认与删除一致：仍被引用时返回 409；显式 ``cascade=true`` 才同步迁移这些引用。
+    日需求量与混线占比不涉及引用，直接更新。删除语义不变（``delete_product`` 仍不清理
+    ``setupMatrix``）。
+    """
+    prod = db.get(Product, product_id)
+    if prod is None:
+        raise HTTPException(status_code=404, detail="产品族不存在")
+
+    new_name = prod.name
+    if payload.name is not None:
+        new_name = payload.name.strip()
+        if not new_name:
+            raise HTTPException(status_code=400, detail="产品名称不能为空")
+    new_sku = prod.sku_code
+    if payload.sku_code is not None:
+        new_sku = payload.sku_code.strip()
+
+    rename_map: dict[str, str] = {}
+    if new_name != prod.name:
+        rename_map[prod.name] = new_name
+    if new_sku != prod.sku_code and prod.sku_code and prod.sku_code not in rename_map:
+        rename_map[prod.sku_code] = new_sku
+
+    if rename_map:
+        proj = _get_project_or_404(db, prod.project_id)
+        refs: list[str] = []
+        conflicts: list[str] = []
+        plans: list[tuple[Alternative, dict, list[tuple[dict, dict]]]] = []
+        for alt in proj.alternatives:
+            graph_obj = json.loads(alt.graph_json or '{"nodes":[],"edges":[]}')
+            alt_refs, alt_conflicts, patches = _plan_product_ref_migration(graph_obj, rename_map)
+            refs.extend(f"{alt.name}/{lbl}" for lbl in alt_refs)
+            conflicts.extend(f"{alt.name}/{lbl}" for lbl in alt_conflicts)
+            if patches:
+                plans.append((alt, graph_obj, patches))
+
+        if refs and not cascade:
+            raise HTTPException(
+                status_code=409,
+                detail=f"产品族「{prod.name}」正被以下节点引用：{'、'.join(refs[:5])}",
+            )
+        if conflicts:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"改名后会在以下节点产生重复的产品引用：{'、'.join(conflicts[:5])}，"
+                    "请先清理这些引用或改用其他名称"
+                ),
+            )
+        for alt, graph_obj, patches in plans:
+            _apply_product_ref_patches(patches)
+            alt.graph_json = json.dumps(graph_obj, ensure_ascii=False)
+
+    prod.name = new_name
+    prod.sku_code = new_sku
+    if payload.daily_demand is not None:
+        prod.daily_demand = payload.daily_demand
+    if payload.mix_ratio is not None:
+        prod.mix_ratio = payload.mix_ratio
     db.commit()
     db.refresh(prod)
     return prod

@@ -106,6 +106,8 @@ export const api = {
       description?: string;
       customer_demand_per_day?: number;
       available_time_sec_per_day?: number;
+      /** #34：为 true 时把新的默认日有效工时同步到该项目下所有已有方案 */
+      sync_alternatives?: boolean;
     },
   ) =>
     request<ProjectDTO>(`/projects/${projectId}`, {
@@ -249,6 +251,16 @@ export const api = {
   deleteProduct: (productId: string, cascade = false) =>
     request<void>(`/products/${productId}${cascade ? '?cascade=true' : ''}`, {
       method: 'DELETE',
+    }),
+
+  updateProduct: (
+    productId: string,
+    payload: { name?: string; sku_code?: string; daily_demand?: number; mix_ratio?: number },
+    cascade = false,
+  ) =>
+    request<ProductDTO>(`/products/${productId}${cascade ? '?cascade=true' : ''}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
 
   simulateAlternative: (altId: string, config: SimulationConfig) =>

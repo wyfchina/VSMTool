@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { CalendarClock, PackagePlus, Plus, Save, Trash2, X } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
-import type { ShiftCalendarDTO, ShiftWindow } from '../types/vsm';
+import type { ProductDTO, ShiftCalendarDTO, ShiftWindow } from '../types/vsm';
 
 interface Props {
   onClose: () => void;
@@ -24,6 +24,7 @@ export function ResourceSettingsModal({ onClose }: Props) {
   const updateShiftCalendar = useVsmStore((s) => s.updateShiftCalendar);
   const deleteShiftCalendar = useVsmStore((s) => s.deleteShiftCalendar);
   const createProduct = useVsmStore((s) => s.createProduct);
+  const updateProduct = useVsmStore((s) => s.updateProduct);
   const deleteProduct = useVsmStore((s) => s.deleteProduct);
 
   const project = projects.find((p) => p.id === currentProjectId);
@@ -47,6 +48,13 @@ export function ResourceSettingsModal({ onClose }: Props) {
   const [prodSku, setProdSku] = useState('');
   const [prodDemand, setProdDemand] = useState(200);
   const [prodRatio, setProdRatio] = useState(0.5);
+
+  // 编辑已有产品族
+  const [editingProd, setEditingProd] = useState<ProductDTO | null>(null);
+  const [editProdName, setEditProdName] = useState('');
+  const [editProdSku, setEditProdSku] = useState('');
+  const [editProdDemand, setEditProdDemand] = useState(100);
+  const [editProdRatio, setEditProdRatio] = useState(0.5);
 
   if (!project) return null;
 
@@ -102,6 +110,25 @@ export function ResourceSettingsModal({ onClose }: Props) {
     await createProduct(prodName.trim(), prodSku.trim(), prodDemand, prodRatio);
     setProdName('');
     setProdSku('');
+  };
+
+  const startEditProd = (pr: ProductDTO) => {
+    setEditingProd(pr);
+    setEditProdName(pr.name);
+    setEditProdSku(pr.sku_code);
+    setEditProdDemand(pr.daily_demand);
+    setEditProdRatio(pr.mix_ratio);
+  };
+
+  const handleSaveProd = async () => {
+    if (!editingProd || !editProdName.trim()) return;
+    await updateProduct(editingProd.id, {
+      name: editProdName.trim(),
+      sku_code: editProdSku.trim(),
+      daily_demand: editProdDemand,
+      mix_ratio: editProdRatio,
+    });
+    setEditingProd(null);
   };
 
   return (
@@ -406,14 +433,23 @@ export function ResourceSettingsModal({ onClose }: Props) {
                       <strong>
                         {pr.name} {pr.sku_code ? `(${pr.sku_code})` : ''}
                       </strong>
-                      <button
-                        type="button"
-                        className="icon-btn-sm"
-                        onClick={() => void deleteProduct(pr.id)}
-                        title="删除产品族"
-                      >
-                        <Trash2 size={13} />
-                      </button>
+                      <div className="res-mgr-item-actions">
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => startEditProd(pr)}
+                        >
+                          编辑
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn-sm"
+                          onClick={() => void deleteProduct(pr.id)}
+                          title="删除产品族"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
                     <div className="res-mgr-item-meta">
                       <span>日需求 {pr.daily_demand} 件</span>
@@ -421,6 +457,70 @@ export function ResourceSettingsModal({ onClose }: Props) {
                     </div>
                   </div>
                 ))}
+
+                {editingProd && (
+                  <div className="res-mgr-edit-card">
+                    <h5>正在编辑：{editingProd.name}</h5>
+                    <div className="hint-text">
+                      改名会影响节点引用（产品名、多产品明细与换型矩阵）；仍被引用时保存会先提示确认，再同步迁移
+                    </div>
+                    <label className="field-row">
+                      <span>产品名称</span>
+                      <input
+                        type="text"
+                        className="text-input"
+                        value={editProdName}
+                        onChange={(e) => setEditProdName(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-row">
+                      <span>SKU 编码</span>
+                      <input
+                        type="text"
+                        className="text-input"
+                        value={editProdSku}
+                        onChange={(e) => setEditProdSku(e.target.value)}
+                      />
+                    </label>
+                    <label className="field-row">
+                      <span>日需求 (件)</span>
+                      <input
+                        type="number"
+                        className="num-input"
+                        value={editProdDemand}
+                        onChange={(e) => setEditProdDemand(Number(e.target.value) || 100)}
+                      />
+                    </label>
+                    <label className="field-row">
+                      <span>混线比例 (0–1)</span>
+                      <input
+                        type="number"
+                        step="any"
+                        min={0.01}
+                        max={1}
+                        className="num-input"
+                        value={editProdRatio}
+                        onChange={(e) => setEditProdRatio(Number(e.target.value) || 0.5)}
+                      />
+                    </label>
+                    <div className="res-mgr-form-actions">
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        onClick={() => void handleSaveProd()}
+                      >
+                        <Save size={12} /> 保存修改
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => setEditingProd(null)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="res-mgr-create">
                 <h4>新建产品族</h4>

@@ -6,6 +6,12 @@ P1-01 ~ P1-09、P2-01 ~ P2-04（共 16 项）与 ``output/independent-verificati
 的 R2-01 ~ R2-06（1×P0、3×P1、2×P2）。输入与 ``output/verify_tmp/audit1227/`` 及
 ``output/verify_tmp/round2run/`` 下的取证脚本一致，断言只接受整改后的正确口径——
 不得为了迁就旧行为而放宽。
+
+Batch D3（2026-12-28）追加：``docs/code-review-findings.md`` 的 #32（客户节点绑定班次
+日历后顶层客户节拍仍用方案默认工时）与 #34（修改项目默认工时不同步已有方案且无提示）。
+
+Batch D5（2026-12-28）追加：``docs/code-review-findings.md`` 的 #35（产品族管理缺少编辑
+功能）——``PUT /products/{id}`` 的改名冲突（409）、``cascade=true`` 三处引用迁移与键冲突拒绝。
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from pydantic import ValidationError
 from test_factory_physics_golden import (
     AVAIL,
     _buffer,
+    _customer,
     _edge,
     _g5_graph,
     _process,
@@ -37,6 +44,7 @@ from backend.factory_physics import (
     compute_flow_diagnostics,
     run_wip_sweep_experiment,
 )
+from backend.kpi_engine import calculate_vsm_kpis
 from backend.mcp_server import handle_rpc_message
 from backend.resilience_engine import run_resilience_analysis
 from backend.schemas import (
@@ -1187,3 +1195,336 @@ def test_r2_06_forced_restricted_curves_explicit_warning_and_ct_sample_scope(cli
     point = scrap.points[0]
     assert point.th_mean == pytest.approx(0.0, abs=1e-9)
     assert point.ct_sample_scope == "all_exits_fallback"
+
+
+# ---------- Batch D3（2026-12-28）：#32 顶层节拍读客户节点班次日历 ----------
+
+
+def test_d3_32_takt_uses_customer_node_shift_calendar():
+    """客户节点绑定班次日历后，顶层客户节拍按该日历的日有效工时计算。
+
+    复现 #32：客户节点绑定「双班制」净可用 55,200 秒/天、日需求 920、方案默认 28,800 →
+    顶层节拍应为 60.0 秒/件（整改前按方案默认工时算得 31.30）。方案默认工时的输出与
+    未绑定日历的节点口径保持不变。
+    """
+    graph = _set_node(
+        _serial_line([360.0]),
+        "cust",
+        shiftCalendarId="cal-double",
+        dailyDemand=920.0,
+    )
+    kpis = calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=920.0,
+        available_time_sec_per_day=28800.0,
+        shift_calendars={"cal-double": 55200.0},
+    )
+
+    assert kpis.takt_time_sec == pytest.approx(60.0, abs=1e-6)
+    assert kpis.takt_available_sec_per_day == pytest.approx(55200.0, abs=1e-6)
+    assert kpis.takt_basis == "customer_calendar"
+    # 方案默认工时仍原样输出（节点节拍回退、需求传递与产能仍按方案默认）
+    assert kpis.available_time_sec_per_day == pytest.approx(28800.0, abs=1e-6)
+    codes = {w.code for w in kpis.warnings}
+    assert "takt_basis_customer_calendar" in codes
+
+
+def test_d3_32_takt_falls_back_to_alternative_default_when_unbound():
+    """客户节点未绑定日历（或日历不存在）时，顶层节拍必须回退方案默认工时。
+
+    这是保证既有 golden 断言零影响的关键：未绑定时行为与整改前完全一致。
+    """
+    graph = _set_node(_serial_line([360.0]), "cust", dailyDemand=920.0)
+    kpis = calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=920.0,
+        available_time_sec_per_day=28800.0,
+        shift_calendars={"cal-double": 55200.0},
+    )
+
+    assert kpis.takt_basis == "alternative_default"
+    assert kpis.takt_available_sec_per_day == pytest.approx(28800.0, abs=1e-6)
+    assert kpis.takt_time_sec == pytest.approx(28800.0 / 920.0, abs=0.005)
+    assert not any(w.code.startswith("takt_basis_") for w in kpis.warnings)
+
+    # 绑定了不存在的日历 ID 同样回退
+    missing = _set_node(_serial_line([360.0]), "cust", shiftCalendarId="cal-gone")
+    kpis_missing = calculate_vsm_kpis(
+        graph=missing,
+        customer_demand_per_day=920.0,
+        available_time_sec_per_day=28800.0,
+        shift_calendars={"cal-double": 55200.0},
+    )
+    assert kpis_missing.takt_basis == "alternative_default"
+    assert kpis_missing.takt_time_sec == pytest.approx(28800.0 / 920.0, abs=0.005)
+
+
+def test_d3_32_multiple_customer_calendars_weighted_by_demand():
+    """多个客户节点绑定不同日历时按各自日需求加权平均，并给出混合口径警告。"""
+    graph = _add(_serial_line([360.0]), [_customer("cust2", 300.0)], [])
+    _set_node(graph, "cust", shiftCalendarId="cal-double", dailyDemand=600.0)
+    _set_node(graph, "cust2", shiftCalendarId="cal-single")
+
+    kpis = calculate_vsm_kpis(
+        graph=graph,
+        customer_demand_per_day=900.0,
+        available_time_sec_per_day=28800.0,
+        shift_calendars={"cal-double": 55200.0, "cal-single": 28800.0},
+    )
+
+    expected_avail = (55200.0 * 600.0 + 28800.0 * 300.0) / 900.0  # 46,400 秒/天
+    assert kpis.takt_basis == "customer_calendar_weighted"
+    assert kpis.takt_available_sec_per_day == pytest.approx(expected_avail, abs=1e-2)
+    assert kpis.takt_time_sec == pytest.approx(expected_avail / 900.0, abs=0.01)
+    codes = {w.code for w in kpis.warnings}
+    assert "takt_basis_customer_calendar_mixed" in codes
+    assert "takt_basis_customer_calendar" in codes
+
+
+# ---------- Batch D3（2026-12-28）：#34 项目默认工时同步 ----------
+
+
+def test_d3_34_project_default_avail_not_synced_by_default(client: TestClient):
+    """默认不勾选同步：改项目默认工时不得影响已有方案（#34 的既有行为保持可控）。"""
+    proj = client.post(
+        "/api/projects",
+        json={
+            "name": "D3-34 不同步",
+            "customer_demand_per_day": 400.0,
+            "available_time_sec_per_day": 28800.0,
+        },
+    ).json()
+    proj_id = proj["id"]
+    alt2 = client.post(
+        f"/api/projects/{proj_id}/alternatives",
+        json={
+            "name": "方案二",
+            "customer_demand_per_day": 450.0,
+            "available_time_sec_per_day": 28800.0,
+        },
+    )
+    assert alt2.status_code == 201, alt2.text
+
+    resp = client.put(f"/api/projects/{proj_id}", json={"available_time_sec_per_day": 56520.0})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert body["available_time_sec_per_day"] == pytest.approx(56520.0)
+    assert len(body["alternatives"]) == 2
+    assert all(
+        a["available_time_sec_per_day"] == pytest.approx(28800.0) for a in body["alternatives"]
+    )
+
+
+def test_d3_34_sync_alternatives_updates_avail_only(client: TestClient):
+    """勾选 sync_alternatives：项目下所有方案的日有效工时一并更新，日客户需求不动。"""
+    proj = client.post(
+        "/api/projects",
+        json={
+            "name": "D3-34 同步",
+            "customer_demand_per_day": 400.0,
+            "available_time_sec_per_day": 28800.0,
+        },
+    ).json()
+    proj_id = proj["id"]
+    alt2 = client.post(
+        f"/api/projects/{proj_id}/alternatives",
+        json={
+            "name": "方案二",
+            "customer_demand_per_day": 450.0,
+            "available_time_sec_per_day": 25200.0,
+        },
+    )
+    assert alt2.status_code == 201, alt2.text
+
+    resp = client.put(
+        f"/api/projects/{proj_id}",
+        json={"available_time_sec_per_day": 56520.0, "sync_alternatives": True},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+
+    assert body["available_time_sec_per_day"] == pytest.approx(56520.0)
+    assert "sync_alternatives" not in body
+    assert len(body["alternatives"]) == 2
+    assert all(
+        a["available_time_sec_per_day"] == pytest.approx(56520.0) for a in body["alternatives"]
+    )
+    # 只同步工时，不动各方案的日客户需求
+    demands = sorted(a["customer_demand_per_day"] for a in body["alternatives"])
+    assert demands[0] == pytest.approx(400.0)
+    assert demands[1] == pytest.approx(450.0)
+
+    # 重新读取确认已落库
+    fetched = client.get(f"/api/projects/{proj_id}").json()
+    assert all(
+        a["available_time_sec_per_day"] == pytest.approx(56520.0)
+        for a in fetched["alternatives"]
+    )
+
+
+# ---------- Batch D5：#35 产品族编辑（PUT /products/{id}） ----------
+
+
+def _d5_setup(client: TestClient) -> dict:
+    """建项目 + 含三类产品引用的方案 + 两个产品族，返回关键 id。"""
+    proj = client.post(
+        "/api/projects",
+        json={
+            "name": "D5 产品族编辑",
+            "customer_demand_per_day": 400.0,
+            "available_time_sec_per_day": 28800.0,
+        },
+    ).json()
+    proj_id = proj["id"]
+    alt_id = proj["alternatives"][0]["id"]
+    graph = {
+        "nodes": [
+            {
+                "id": "p1",
+                "type": "process",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "label": "P1",
+                    "cycleTimeSec": 40,
+                    "productName": "阀体A, 阀体B",
+                    "productEntries": [
+                        {"productName": "阀体A", "cycleTimeSec": 40, "yieldPct": 100},
+                        {"productName": "阀体B", "cycleTimeSec": 50, "yieldPct": 100},
+                    ],
+                    "setupMode": "matrix",
+                    "setupMatrix": {"阀体A": {"阀体B": 600.0}, "阀体B": {"阀体A": 600.0}},
+                },
+            },
+            {
+                "id": "p2",
+                "type": "process",
+                "position": {"x": 100, "y": 0},
+                "data": {
+                    "label": "P2",
+                    "cycleTimeSec": 30,
+                    "productName": "V-A",
+                    "productEntries": [
+                        {"productName": "阀体A", "cycleTimeSec": 30, "yieldPct": 100}
+                    ],
+                },
+            },
+        ],
+        "edges": [],
+    }
+    resp = client.put(f"/api/alternatives/{alt_id}", json={"graph": graph})
+    assert resp.status_code == 200, resp.text
+
+    prod_a = client.post(
+        f"/api/projects/{proj_id}/products",
+        json={"name": "阀体A", "sku_code": "V-A", "daily_demand": 650.0, "mix_ratio": 1.0},
+    ).json()
+    prod_b = client.post(
+        f"/api/projects/{proj_id}/products",
+        json={"name": "阀体B", "sku_code": "V-B", "daily_demand": 350.0, "mix_ratio": 0.5},
+    ).json()
+    return {"proj_id": proj_id, "alt_id": alt_id, "prod_a": prod_a["id"], "prod_b": prod_b["id"]}
+
+
+def _d5_node_data(client: TestClient, alt_id: str, node_id: str) -> dict:
+    graph = client.get(f"/api/alternatives/{alt_id}").json()["graph"]
+    return next(n["data"] for n in graph["nodes"] if n["id"] == node_id)
+
+
+def test_d5_35_non_name_fields_update_without_conflict(client: TestClient):
+    """日需求 / 混线占比不涉及引用：被引用时也能直接更新，图谱引用不动。"""
+    ids = _d5_setup(client)
+    resp = client.put(
+        f"/api/products/{ids['prod_a']}",
+        json={"daily_demand": 700.0, "mix_ratio": 0.8},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["name"] == "阀体A"
+    assert body["sku_code"] == "V-A"
+    assert body["daily_demand"] == pytest.approx(700.0)
+    assert body["mix_ratio"] == pytest.approx(0.8)
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    prod = next(p for p in fetched["products"] if p["id"] == ids["prod_a"])
+    assert prod["daily_demand"] == pytest.approx(700.0)
+    assert prod["mix_ratio"] == pytest.approx(0.8)
+    assert _d5_node_data(client, ids["alt_id"], "p1")["productName"] == "阀体A, 阀体B"
+
+
+def test_d5_35_rename_referenced_product_blocked_without_cascade(client: TestClient):
+    """改名会影响节点引用：默认 409，产品与图谱均保持原样。"""
+    ids = _d5_setup(client)
+    resp = client.put(f"/api/products/{ids['prod_a']}", json={"name": "阀体A2"})
+    assert resp.status_code == 409, resp.text
+    assert "正被以下节点引用" in resp.json()["detail"]
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    prod = next(p for p in fetched["products"] if p["id"] == ids["prod_a"])
+    assert prod["name"] == "阀体A"
+    assert _d5_node_data(client, ids["alt_id"], "p1")["productName"] == "阀体A, 阀体B"
+
+
+def test_d5_35_rename_with_cascade_migrates_all_refs(client: TestClient):
+    """cascade=true：productName token、productEntries、setupMatrix 行列键三处引用一并迁移并落库。"""
+    ids = _d5_setup(client)
+    resp = client.put(
+        f"/api/products/{ids['prod_a']}?cascade=true",
+        json={"name": "阀体A2", "sku_code": "V-A2"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["name"] == "阀体A2"
+    assert resp.json()["sku_code"] == "V-A2"
+
+    p1 = _d5_node_data(client, ids["alt_id"], "p1")
+    assert p1["productName"] == "阀体A2, 阀体B"
+    assert [r["productName"] for r in p1["productEntries"]] == ["阀体A2", "阀体B"]
+    assert p1["setupMatrix"] == {"阀体A2": {"阀体B": 600.0}, "阀体B": {"阀体A2": 600.0}}
+
+    p2 = _d5_node_data(client, ids["alt_id"], "p2")
+    assert p2["productName"] == "V-A2"  # 旧 SKU 引用一并迁移
+    assert [r["productName"] for r in p2["productEntries"]] == ["阀体A2"]
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    prod_b = next(p for p in fetched["products"] if p["id"] == ids["prod_b"])
+    assert prod_b["name"] == "阀体B"  # 其他产品族不受影响
+
+
+def test_d5_35_rename_conflict_rejected_even_with_cascade(client: TestClient):
+    """目标名称已被同一节点引用：即便 cascade=true 也拒绝，避免静默丢数据。"""
+    ids = _d5_setup(client)
+    resp = client.put(f"/api/products/{ids['prod_a']}?cascade=true", json={"name": "阀体B"})
+    assert resp.status_code == 409, resp.text
+    assert "重复的产品引用" in resp.json()["detail"]
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    prod = next(p for p in fetched["products"] if p["id"] == ids["prod_a"])
+    assert prod["name"] == "阀体A"
+    p1 = _d5_node_data(client, ids["alt_id"], "p1")
+    assert p1["productName"] == "阀体A, 阀体B"
+    assert p1["setupMatrix"] == {"阀体A": {"阀体B": 600.0}, "阀体B": {"阀体A": 600.0}}
+
+
+def test_d5_35_rename_unreferenced_product_without_cascade(client: TestClient):
+    """未被引用的产品族可直接改名，SKU 允许清空。"""
+    ids = _d5_setup(client)
+    prod_c = client.post(
+        f"/api/projects/{ids['proj_id']}/products",
+        json={"name": "阀体C", "sku_code": "V-C", "daily_demand": 100.0, "mix_ratio": 0.2},
+    ).json()
+    resp = client.put(f"/api/products/{prod_c['id']}", json={"name": "阀体C2", "sku_code": ""})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["name"] == "阀体C2"
+    assert resp.json()["sku_code"] == ""
+
+
+def test_d5_35_update_validation_and_missing_product(client: TestClient):
+    """未知产品 404；混线占比越界 422；纯空白名称 400 且产品保持原样。"""
+    ids = _d5_setup(client)
+    assert client.put("/api/products/does-not-exist", json={"name": "X"}).status_code == 404
+    assert client.put(f"/api/products/{ids['prod_b']}", json={"mix_ratio": 1.5}).status_code == 422
+    assert client.put(f"/api/products/{ids['prod_b']}", json={"name": "   "}).status_code == 400
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    prod_b = next(p for p in fetched["products"] if p["id"] == ids["prod_b"])
+    assert prod_b["name"] == "阀体B"

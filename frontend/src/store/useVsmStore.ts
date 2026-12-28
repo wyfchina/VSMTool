@@ -121,6 +121,8 @@ export interface VsmState {
       description?: string;
       customer_demand_per_day?: number;
       available_time_sec_per_day?: number;
+      /** #34：为 true 时把新的默认日有效工时同步到该项目下所有已有方案 */
+      sync_alternatives?: boolean;
     },
   ) => Promise<void>;
   duplicateProject: (projectId: string, name?: string) => Promise<void>;
@@ -209,6 +211,10 @@ export interface VsmState {
   createSimvsmExampleProject: () => Promise<void>;
   createMultiproductBranchProject: () => Promise<void>;
   createProduct: (name: string, skuCode: string, dailyDemand: number, mixRatio: number) => Promise<void>;
+  updateProduct: (
+    productId: string,
+    payload: { name?: string; sku_code?: string; daily_demand?: number; mix_ratio?: number },
+  ) => Promise<void>;
   deleteProduct: (productId: string) => Promise<void>;
   loadVsm4: (altId?: string) => Promise<void>;
   setVsm4Model: (model: Vsm4DiagramModel) => void;
@@ -645,7 +651,33 @@ export const useVsmStore = create<VsmState>((set, get) => {
       try {
         const updated = await api.updateProject(projectId, patch);
         const projects = await api.listProjects();
-        set({ projects, toast: `已更新项目「${updated.name}」` });
+        const proj = projects.find((p) => p.id === projectId);
+        const syncedCount = patch.sync_alternatives ? (proj?.alternatives.length ?? 0) : 0;
+        // #34：勾选同步后，已打开的方案工时可能已被后端一并更新，需刷新并重算 KPI
+        const cur = get().currentAlternative;
+        const syncedAlt =
+          patch.sync_alternatives && cur && cur.project_id === projectId
+            ? proj?.alternatives.find((a) => a.id === cur.id)
+            : undefined;
+        const altChanged =
+          !!syncedAlt && syncedAlt.available_time_sec_per_day !== cur?.available_time_sec_per_day;
+        if (altChanged && cur && syncedAlt) {
+          set({
+            currentAlternative: {
+              ...cur,
+              available_time_sec_per_day: syncedAlt.available_time_sec_per_day,
+            },
+          });
+        }
+        set({
+          projects,
+          toast: patch.sync_alternatives
+            ? `已更新项目「${updated.name}」，并同步了 ${syncedCount} 个方案的日有效工时`
+            : `已更新项目「${updated.name}」`,
+        });
+        if (altChanged) {
+          await get().recalcKpis();
+        }
       } catch (e) {
         set({ error: e instanceof Error ? e.message : String(e) });
       } finally {
@@ -1743,6 +1775,39 @@ export const useVsmStore = create<VsmState>((set, get) => {
             await api.deleteProduct(productId, true);
             const projects = await api.listProjects();
             set({ projects, toast: '已清除节点引用并删除产品族' });
+            const curAlt = get().currentAlternative;
+            if (curAlt && !get().dirty) {
+              await get().selectAlternative(curAlt.id);
+            } else {
+              scheduleRecalc();
+            }
+            return;
+          } catch (err2) {
+            set({ error: err2 instanceof Error ? err2.message : String(err2) });
+            return;
+          }
+        }
+        set({ error: e instanceof Error ? e.message : String(e) });
+      }
+    },
+
+    updateProduct: async (productId, payload) => {
+      try {
+        const updated = await api.updateProduct(productId, payload);
+        const projects = await api.listProjects();
+        set({ projects, toast: `已更新产品族「${updated.name}」` });
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 409) {
+          const ok = await useUiStore.getState().openConfirm({
+            title: '产品族正在被引用',
+            description: `${e.message}。确认同步迁移这些节点的引用（产品名、明细与换型矩阵）？`,
+            confirmLabel: '同步引用并保存',
+          });
+          if (!ok) return;
+          try {
+            const updated = await api.updateProduct(productId, payload, true);
+            const projects = await api.listProjects();
+            set({ projects, toast: `已更新产品族「${updated.name}」并同步节点引用` });
             const curAlt = get().currentAlternative;
             if (curAlt && !get().dirty) {
               await get().selectAlternative(curAlt.id);

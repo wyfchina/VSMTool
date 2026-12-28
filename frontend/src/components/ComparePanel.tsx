@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { Activity, BarChart3, Play, RefreshCw } from 'lucide-react';
 import { useVsmStore } from '../store/useVsmStore';
+import { useUiStore } from '../store/useUiStore';
 import { OTD_BASIS_FOOTNOTE, otdBasisHint, otdBasisLabel } from '../utils/otdBasis';
 import {
   BASIS_INCOMPARABLE_NOTE,
@@ -20,7 +21,7 @@ import {
   isLegacyBackorderMode,
 } from '../utils/backorderBasis';
 
-export function ComparePanel() {
+export function ComparePanel({ onSwitchedToCanvas }: { onSwitchedToCanvas?: () => void }) {
   const chartRef = useRef<HTMLDivElement>(null);
   const instanceRef = useRef<echarts.ECharts | null>(null);
   const [mode, setMode] = useState<'static' | 'simulation'>('static');
@@ -33,6 +34,16 @@ export function ComparePanel() {
   const loadComparison = useVsmStore((s) => s.loadComparison);
   const loadSimComparison = useVsmStore((s) => s.loadSimComparison);
   const selectAlternative = useVsmStore((s) => s.selectAlternative);
+  const pushToast = useUiStore((s) => s.pushToast);
+
+  // 切换编辑：切到目标方案后跳回价值流画布并给出提示（#37）
+  const handleSwitchEdit = async (altId: string, altName: string) => {
+    await selectAlternative(altId);
+    // 切换失败时 store 已写入 error，由 Toaster 统一提示；这里不跳转
+    if (useVsmStore.getState().currentAlternative?.id !== altId) return;
+    pushToast(`已切换到方案「${altName}」，已返回价值流画布`, 'success');
+    onSwitchedToCanvas?.();
+  };
 
   // 静态对比：各方案主指标口径不一致时提示不可比
   // 静态对比始终实时重算，实际只会出现「按需求结构」与「不可用」两种口径；
@@ -387,7 +398,7 @@ export function ComparePanel() {
                         <button
                           type="button"
                           className="link-btn"
-                          onClick={() => void selectAlternative(item.alternative_id)}
+                          onClick={() => void handleSwitchEdit(item.alternative_id, item.name)}
                         >
                           切换编辑
                         </button>
@@ -515,7 +526,7 @@ export function ComparePanel() {
                           <button
                             type="button"
                             className="link-btn"
-                            onClick={() => void selectAlternative(item.alternative_id)}
+                            onClick={() => void handleSwitchEdit(item.alternative_id, item.name)}
                           >
                             切换编辑
                           </button>

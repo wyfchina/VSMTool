@@ -265,7 +265,9 @@ export function App() {
                   >
                     {activeTab === 'infoflow' && <InfoFlowPanel />}
                     {activeTab === 'yamazumi' && <YamazumiChart />}
-                    {activeTab === 'compare' && <ComparePanel />}
+                    {activeTab === 'compare' && (
+                      <ComparePanel onSwitchedToCanvas={() => setActiveTab('canvas')} />
+                    )}
                     {activeTab === 'simulation' && <SimulationPanel />}
                     {activeTab === 'resilience' && <ResiliencePanel />}
                     {activeTab === 'flow_diagnostics' && (

@@ -91,6 +91,15 @@ class ProductCreate(BaseModel):
     mix_ratio: float = Field(default=1.0, gt=0, le=1.0)
 
 
+class ProductUpdate(BaseModel):
+    """产品族编辑（#35）：未提供的字段保持不变。"""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    sku_code: str | None = None
+    daily_demand: float | None = Field(default=None, gt=0)
+    mix_ratio: float | None = Field(default=None, gt=0, le=1.0)
+
+
 class ProductOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -114,6 +123,8 @@ class ProjectUpdate(BaseModel):
     description: str | None = None
     customer_demand_per_day: float | None = Field(default=None, gt=0)
     available_time_sec_per_day: float | None = Field(default=None, gt=0)
+    # #34：为 True 时把新的项目默认日有效工时同步到该项目下所有已有方案
+    sync_alternatives: bool = False
 
 
 class ProjectDuplicateRequest(BaseModel):
@@ -365,6 +376,11 @@ class VsmKpiOut(BaseModel):
     takt_time_sec: float
     customer_demand_per_day: float
     available_time_sec_per_day: float
+    # #32：顶层客户节拍实际采用的日有效工时与来源。客户节点绑定班次日历时优先该日历；
+    # 口径标识：alternative_default（方案默认）/ customer_calendar（单一客户日历）/
+    # customer_calendar_weighted（多客户按日需求加权）/ customer_calendar_min（多客户取最小）
+    takt_available_sec_per_day: float | None = None
+    takt_basis: str | None = None
     total_va_sec: float
     total_nva_sec: float
     total_lead_time_sec: float
