@@ -12,6 +12,7 @@ import {
   RECORD_ONLY_TITLE,
   RecordOnlyTag,
   ShiftCalendarSelect,
+  TimeNumField,
 } from './InspectorFields';
 
 function BufferWaitSummaryCard({ nodeId, qty }: { nodeId: string; qty: number }) {
@@ -116,8 +117,9 @@ export function NodeSubInspector({
                 min={-1}
               />
             </div>
-            <NumField
-              label="存储前的延期时间 (秒)"
+            <TimeNumField
+              label="存储前的延期时间"
+              fieldKey="delayTimeSec"
               value={d.delayTimeSec ?? 0}
               onChange={(v) => updateNodeData(node.id, { delayTimeSec: Math.max(0, v) })}
               step={60}
@@ -206,14 +208,16 @@ export function NodeSubInspector({
                 value={d.kanbanCards}
                 onChange={(v) => updateNodeData(node.id, { kanbanCards: Math.max(0, Math.round(v)) })}
               />
-              <NumField
-                label="检查间隔 (秒)"
+              <TimeNumField
+                label="检查间隔"
+                fieldKey="stockCheckIntervalSec"
                 value={d.stockCheckIntervalSec ?? 0}
                 onChange={(v) => updateNodeData(node.id, { stockCheckIntervalSec: Math.max(0, v) })}
               />
             </div>
-            <NumField
-              label="存储前延期时间 (秒)"
+            <TimeNumField
+              label="存储前延期时间"
+              fieldKey="delayTimeSec"
               value={d.delayTimeSec ?? 0}
               onChange={(v) => updateNodeData(node.id, { delayTimeSec: Math.max(0, v) })}
             />
@@ -301,8 +305,9 @@ export function NodeSubInspector({
               recordOnly
             />
           </div>
-          <NumField
-            label="补货时间 (秒)"
+          <TimeNumField
+            label="补货时间"
+            fieldKey="restockingTimeSec"
             value={d.restockingTimeSec ?? 3600}
             onChange={(v) => updateNodeData(node.id, { restockingTimeSec: Math.max(0, v) })}
             step={60}
@@ -632,8 +637,9 @@ export function NodeSubInspector({
               onChange={(e) => updateNodeData(node.id, { intervalText: e.target.value })}
             />
           </label>
-          <NumField
-            label="节拍间隔 Pitch (秒)"
+          <TimeNumField
+            label="节拍间隔 Pitch"
+            fieldKey="pitchSec"
             value={d.pitchSec}
             onChange={(v) => updateNodeData(node.id, { pitchSec: Math.max(10, v) })}
             step={60}

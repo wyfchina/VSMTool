@@ -156,6 +156,7 @@ export function TimeNumField({
   onChange,
   step = 'any',
   min = 0,
+  recordOnly = false,
 }: {
   label: string;
   fieldKey: string;
@@ -163,6 +164,7 @@ export function TimeNumField({
   onChange: (sec: number) => void;
   step?: number | 'any';
   min?: number;
+  recordOnly?: boolean;
 }) {
   const [unit, setUnit] = useState<TimeUnit>(() => readTimeUnit(fieldKey));
   const [draft, setDraft] = useState('');
@@ -172,9 +174,13 @@ export function TimeNumField({
 
   return (
     <div className="time-field">
-      <label className="field-row">
+      <label
+        className={`field-row ${recordOnly ? 'field-record-only' : ''}`}
+        title={recordOnly ? RECORD_ONLY_TITLE : undefined}
+      >
         <span>
           {label} ({unitLabel(unit)})
+          {recordOnly && <RecordOnlyTag />}
         </span>
         <input
           type="number"
@@ -368,6 +374,10 @@ export function ProductEntriesEditor({
 
   const list = entries ?? [];
   const defaultName = products[0]?.name ?? '产品 A';
+  // #36 阶段 2：多产品明细 CT 的录入 / 展示单位（存储仍为秒，偏好只存本地）
+  const [ctUnit, setCtUnit] = useState<TimeUnit>(() =>
+    readTimeUnit('productEntries.cycleTimeSec')
+  );
 
   const addEntry = () => {
     const next: ProductEntry =
@@ -407,6 +417,24 @@ export function ProductEntriesEditor({
     <div className="prod-entries-box">
       <div className="prod-entries-head">
         <span>多产品明细表 ({list.length})</span>
+        {mode === 'process' && (
+          <select
+            className="select-input time-unit-select"
+            aria-label="多产品明细 CT 单位"
+            value={ctUnit}
+            onChange={(e) => {
+              const next = e.target.value as TimeUnit;
+              setCtUnit(next);
+              writeTimeUnit('productEntries.cycleTimeSec', next);
+            }}
+          >
+            {TIME_UNITS.map((u) => (
+              <option key={u.value} value={u.value}>
+                {u.label}
+              </option>
+            ))}
+          </select>
+        )}
         <button type="button" className="btn-secondary prod-add-btn" onClick={addEntry}>
           <Plus size={12} /> 添加行
         </button>
@@ -426,11 +454,15 @@ export function ProductEntriesEditor({
                 <input
                   type="number"
                   min={0}
-                  value={row.cycleTimeSec ?? 45}
-                  onChange={(e) => updateAt(idx, { cycleTimeSec: Number(e.target.value) || 0 })}
-                  title="该产品周期 CT (秒)"
+                  value={secToUnit(row.cycleTimeSec ?? 45, ctUnit)}
+                  onChange={(e) =>
+                    updateAt(idx, {
+                      cycleTimeSec: unitToSec(Number(e.target.value) || 0, ctUnit),
+                    })
+                  }
+                  title={`该产品周期 CT (${unitLabel(ctUnit)})`}
                 />
-                <span className="prod-unit">s</span>
+                <span className="prod-unit">{unitLabel(ctUnit)}</span>
               </>
             ) : (
               <>
@@ -463,6 +495,9 @@ export function ForeignOrdersEditor({
 }) {
   const updateNodeData = useVsmStore((s) => s.updateNodeData);
   const list = orders ?? [];
+  // #36 阶段 2 收尾：外部订单 CT 的录入 / 展示单位（存储仍为秒，偏好只存本地）
+  const [ctUnit, setCtUnit] = useState<TimeUnit>(() => readTimeUnit('foreignOrders.cycleTimeSec'));
+  const hasDemandCt = list.some((row) => (row.mode ?? 'demand_ct') === 'demand_ct');
 
   const addOrder = () => {
     const next: ForeignOrderEntry = {
@@ -486,6 +521,24 @@ export function ForeignOrdersEditor({
     <div className="prod-entries-box">
       <div className="prod-entries-head">
         <span>外部订单占用（共享机台 {list.length}）</span>
+        {hasDemandCt && (
+          <select
+            className="select-input time-unit-select"
+            aria-label="外部订单 CT 单位"
+            value={ctUnit}
+            onChange={(e) => {
+              const next = e.target.value as TimeUnit;
+              setCtUnit(next);
+              writeTimeUnit('foreignOrders.cycleTimeSec', next);
+            }}
+          >
+            {TIME_UNITS.map((u) => (
+              <option key={u.value} value={u.value}>
+                {u.label}
+              </option>
+            ))}
+          </select>
+        )}
         <button type="button" className="btn-secondary prod-add-btn" onClick={addOrder}>
           <Plus size={12} /> 添加占用
         </button>
@@ -558,14 +611,19 @@ export function ForeignOrdersEditor({
                       />
                     </label>
                     <label>
-                      <span>CT(秒)</span>
+                      <span>CT({unitLabel(ctUnit)})</span>
                       <input
                         type="number"
                         min={0}
                         step="any"
-                        value={row.cycleTimeSec ?? 0}
+                        value={secToUnit(row.cycleTimeSec ?? 0, ctUnit)}
                         onChange={(e) =>
-                          updateAt(idx, { cycleTimeSec: Math.max(0, Number(e.target.value) || 0) })
+                          updateAt(idx, {
+                            cycleTimeSec: Math.max(
+                              0,
+                              unitToSec(Number(e.target.value) || 0, ctUnit)
+                            ),
+                          })
                         }
                       />
                     </label>

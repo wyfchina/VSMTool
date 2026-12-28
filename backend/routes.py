@@ -1304,10 +1304,28 @@ def import_project(payload: dict[str, Any] = Body(...), db: Session = Depends(ge
 # ---------- Products ----------
 
 
+def _assert_product_name_unique(
+    db: Session, project_id: str, name: str, exclude_id: str | None = None
+) -> None:
+    """同一项目内产品名唯一（#35 复审拍板）：重名一律 409，``cascade=true`` 也不能绕过。
+
+    与「改名后节点内出现重复产品键」的 409 相互独立：后者只在迁移引用时触发，本校验在写入前生效。
+    """
+    stmt = select(Product).where(Product.project_id == project_id, Product.name == name)
+    if exclude_id is not None:
+        stmt = stmt.where(Product.id != exclude_id)
+    if db.scalar(stmt) is not None:
+        raise HTTPException(status_code=409, detail=f"产品名称「{name}」已存在，请改用其他名称")
+
+
 @router.post("/projects/{project_id}/products", response_model=ProductOut, status_code=201)
 def create_product(project_id: str, payload: ProductCreate, db: Session = Depends(get_db)) -> Product:
     _get_project_or_404(db, project_id)
-    prod = Product(project_id=project_id, **payload.model_dump())
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="产品名称不能为空")
+    _assert_product_name_unique(db, project_id, name)
+    prod = Product(project_id=project_id, **{**payload.model_dump(), "name": name})
     db.add(prod)
     db.commit()
     db.refresh(prod)
@@ -1480,6 +1498,8 @@ def update_product(
                     "请先清理这些引用或改用其他名称"
                 ),
             )
+        if new_name != prod.name:
+            _assert_product_name_unique(db, prod.project_id, new_name, exclude_id=prod.id)
         for alt, graph_obj, patches in plans:
             _apply_product_ref_patches(patches)
             alt.graph_json = json.dumps(graph_obj, ensure_ascii=False)

@@ -1797,7 +1797,10 @@ export const useVsmStore = create<VsmState>((set, get) => {
         const projects = await api.listProjects();
         set({ projects, toast: `已更新产品族「${updated.name}」` });
       } catch (e) {
-        if (e instanceof ApiError && e.status === 409) {
+        // 只有「仍被节点引用」的 409 才提示同步迁移；重名、键冲突等 409 直接报错，避免误导性重试
+        const isRefConflict =
+          e instanceof ApiError && e.status === 409 && e.message.includes('正被以下节点引用');
+        if (isRefConflict) {
           const ok = await useUiStore.getState().openConfirm({
             title: '产品族正在被引用',
             description: `${e.message}。确认同步迁移这些节点的引用（产品名、明细与换型矩阵）？`,

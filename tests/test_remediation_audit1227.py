@@ -1528,3 +1528,43 @@ def test_d5_35_update_validation_and_missing_product(client: TestClient):
     fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
     prod_b = next(p for p in fetched["products"] if p["id"] == ids["prod_b"])
     assert prod_b["name"] == "阀体B"
+
+
+def test_d5_35_product_name_unique_within_project(client: TestClient):
+    """产品名唯一（复审拍板）：创建重名 409；改名撞名 409，cascade=true 也不能绕过。"""
+    ids = _d5_setup(client)
+
+    dup = client.post(
+        f"/api/projects/{ids['proj_id']}/products",
+        json={"name": " 阀体A ", "sku_code": "V-DUP", "daily_demand": 100.0, "mix_ratio": 0.1},
+    )
+    assert dup.status_code == 409, dup.text
+    assert "已存在" in dup.json()["detail"]
+
+    prod_c = client.post(
+        f"/api/projects/{ids['proj_id']}/products",
+        json={"name": "阀体C", "sku_code": "V-C", "daily_demand": 100.0, "mix_ratio": 0.2},
+    ).json()
+    resp = client.put(f"/api/products/{prod_c['id']}?cascade=true", json={"name": "阀体B"})
+    assert resp.status_code == 409, resp.text
+    assert "已存在" in resp.json()["detail"]
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    names = {p["id"]: p["name"] for p in fetched["products"]}
+    assert names[prod_c["id"]] == "阀体C"
+    assert names[ids["prod_b"]] == "阀体B"
+    assert _d5_node_data(client, ids["alt_id"], "p1")["productName"] == "阀体A, 阀体B"
+
+
+def test_d5_35_create_product_rejects_blank_name(client: TestClient):
+    """创建时纯空白名称 400（与 PUT 口径一致），且不产生产品记录。"""
+    ids = _d5_setup(client)
+    resp = client.post(
+        f"/api/projects/{ids['proj_id']}/products",
+        json={"name": "   ", "sku_code": "V-BLANK", "daily_demand": 100.0, "mix_ratio": 0.1},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "不能为空" in resp.json()["detail"]
+
+    fetched = client.get(f"/api/projects/{ids['proj_id']}").json()
+    assert all(p["sku_code"] != "V-BLANK" for p in fetched["products"])

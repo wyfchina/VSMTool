@@ -380,19 +380,32 @@
   - **删除语义不变**：`delete_product` 仍不清理 `setupMatrix`。
   - 前端：`ResourceSettingsModal` 产品族卡片补「编辑」按钮与内联编辑卡（与班次日历编辑体验对齐，含保存 / 取消）；store 新增 `updateProduct`，遇 409 弹确认框，确认后带 `cascade=true` 重试并刷新当前方案（画布有未保存改动时不重载，只触发重算）。
   - 测试：`tests/test_remediation_audit1227.py` 追加 Batch D5 段 6 条（非名称字段更新、引用改名 409、cascade 迁移三处引用并落库、键冲突 409、未引用改名、404 / 422 / 400 校验）；E2E 新增 `frontend/e2e/product-edit.spec.ts` 1 条（新建 → 编辑改名与日需求 → 保存 → 清理）。
+  - **复审拍板追加（2026-12-28）**：
+    - 同一项目内**产品名唯一**：创建重名返回 409（`POST /projects/{project_id}/products`），改名撞名返回 409 且 `cascade=true` 也不能绕过；创建时纯空白名称返回 400（与 PUT 口径一致）。该校验排在「键冲突 409」之后执行，既有断言与报错文案不变。
+    - 前端只对「仍被节点引用」的 409 弹同步迁移确认框，重名 / 键冲突 409 直接报错，避免误导性 cascade 重试。
+    - 测试追加：pytest 2 条（重名创建与改名撞名、空白名称 400）；E2E 新增 `frontend/e2e/product-rename-cascade.spec.ts` 1 条（被节点引用 → 改名 → 409 确认框 → cascade 迁移 → 节点「加工产品」已更新 → 清理）。
 - **位置**：`frontend/src/components/ResourceSettingsModal.tsx`（「产品族与混线占比」分页）、`frontend/src/store/useVsmStore.ts`、`frontend/src/api/client.ts`、`backend/routes.py`（`update_product` / `_plan_product_ref_migration` / `_apply_product_ref_patches`）、`backend/schemas.py`（`ProductUpdate`）
 - **说明**：当前现有产品族卡片右侧只有删除图标，无法直接修改名称、SKU、日需求量与混线权重（只能删了重建，易导致节点引用悬空）。需补齐编辑按钮、编辑表单与后端更新接口（并与班次日历编辑体验对齐）。
 
 ### 36. 时间单位缺少「天 / 小时 / 分钟 / 秒」可选与自动换算
 
 - **严重度**：中（易用性与体验需求）
-- **状态**：部分修复（阶段 1：工序侧秒族，2026-12-28，待复审）
+- **状态**：部分修复（阶段 1–2：全部秒族录入字段，2026-12-28，待复审）
 - **修复说明（阶段 1）**：
   - 新增 `frontend/src/utils/timeUnits.ts`：秒 / 分钟 / 小时 / 天 互转（1 分钟 = 60 秒、1 小时 = 3600 秒、1 天 = 24 小时 = 86400 秒，按自然日折算，与每日有效工时无关）；单位偏好按字段存本地 `localStorage`（键 `vsmtool:time-unit:<字段>`），不落库、不随项目导出。
   - `InspectorFields.tsx` 新增 `TimeNumField`（数值输入 + 单位下拉）：**存储口径不变**，写回图谱与后端的始终是秒；仅切换单位不写值，失焦时按存储值重算展示，不把四舍五入后的显示值写回；默认单位为秒时标签与原 `NumField` 完全一致（如「周期 CT (秒)」），既有选择器与断言不受影响。
   - `ProcessInspector` 的 5 个工序侧秒族字段接入：周期 CT（`cycleTimeSec`）、换型时间 CO（`changeoverTimeSec`）、MTTR（`mttrSec`）、最小 / 最大返工时间（`minReworkSec` / `maxReworkSec`）；`styles.css` 补 `.time-field` 布局。**后端零改动**、无新增依赖。
   - E2E 新增 `frontend/e2e/time-unit.spec.ts` 1 条：独立空白项目内建工序 → 切分钟录入 1.5 → 保存 → 切回秒显示 90（证明存储仍为秒）→ 刷新后单位偏好仍在且按分钟展示 → 清理项目。
-- **后续阶段（未纳入本批）**：换型矩阵（`SetupMatrixModal`）、工序「多产品明细」的周期 CT、秒表样本（`fieldCtSamplesSec`）、其他节点类型（缓冲补货时间、前置期、节距等）、以及节点卡片与计算结果区的只读展示口径。
+- **修复说明（阶段 2，2026-12-28）**：把单位选择器覆盖到其余**秒族**录入入口，口径与阶段 1 完全一致（存储始终为秒、偏好只存本地）。
+  - 其他节点类型：库存 / 缓冲与拉动超市的 `delayTimeSec`（存储前延期时间）、拉动超市 `stockCheckIntervalSec`（检查间隔）、供应商 `restockingTimeSec`（补货时间，保留「仅记录」标记）、均衡箱 `pitchSec`（节拍间隔 Pitch）。`TimeNumField` 补 `recordOnly` 支持。
+  - 换型矩阵（`SetupMatrixModal`）：工具栏新增**矩阵级**单位下拉（偏好键 `setupMatrix`），单元格与「批量填充非对角值」按所选单位录入与展示，对角线零值同步显示单位；保存写回仍为秒。
+  - 工序「多产品明细」CT（`ProductEntriesEditor` 工序模式）：表头新增单位下拉（偏好键 `productEntries.cycleTimeSec`），行内 CT 与单位标签随之换算。
+  - 外协订单 CT（`ForeignOrdersEditor` 的「按日需 + CT」模式）：表头新增单位下拉（偏好键 `foreignOrders.cycleTimeSec`，仅在该模式下出现），标签与录入随单位换算。
+  - E2E `frontend/e2e/time-unit.spec.ts` 追加 1 条：库存延期时间（2 分钟 → 120 秒）、均衡箱 Pitch（1 分钟 → 60 秒）、换型矩阵（1.5 分钟 → 90 秒，重开矩阵切回秒核对）、多产品明细 CT 与外协订单 CT（1.5 分钟 → 90 秒）。
+- **不纳入 / 另立项（复审拍板，2026-12-28）**：
+  - 现场秒表样本（`fieldCtSamplesSec`）**不纳入**：语义即「秒表实测秒值」，是净加工波动 CV₀ 的原始样本，单位切换无业务价值，且易被误读为样本会被换算。
+  - **非秒族**时间字段**另立项**：`leadTimeMin`、运输 / 回程 / 装载超时分钟、`leadTimeThresholdHours`、`dispositionIntervalHours`、`transitDays` 的存储口径本就不是秒，加选择器等于改口径（涉及后端、既有数据、仿真口径与 golden 断言），需先出「存储口径迁移」方案。
+  - 节点卡片与计算结果区的**只读展示口径暂不做**：若跟随字段级偏好，KPI 卡、诊断与时间梯会出现混合单位、易误读；确有需要时按「全局单一显示单位」单独立项。
 - **说明**：当前应用各处时间输入/展示单位不统一（如换型 CO 用秒、工时用小时/秒、前置期用天）。建议提供时间单位选择器，允许用户在 **天 / 小时 / 分钟 / 秒** 之间自由选择录入与展示，系统底层统一自动换算为基准单位（秒/天）参与计算。
 
 ### 37. 多方案对比页点击「切换编辑」后未自动跳回画布且无提示

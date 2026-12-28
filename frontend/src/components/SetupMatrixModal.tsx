@@ -1,6 +1,15 @@
 import { useMemo, useState } from 'react';
 import { Grid3x3, X } from 'lucide-react';
 import type { ProductDTO, SetupMatrix } from '../types/vsm';
+import {
+  TIME_UNITS,
+  readTimeUnit,
+  secToUnit,
+  unitLabel,
+  unitToSec,
+  writeTimeUnit,
+} from '../utils/timeUnits';
+import type { TimeUnit } from '../utils/timeUnits';
 
 interface Props {
   nodeLabel: string;
@@ -39,7 +48,9 @@ export function SetupMatrixModal({
     return copy;
   });
 
-  const [uniformVal, setUniformVal] = useState(600);
+  // #36 阶段 2：矩阵级录入 / 展示单位（存储始终为秒，偏好只存本地）
+  const [unit, setUnit] = useState<TimeUnit>(() => readTimeUnit('setupMatrix'));
+  const [uniformSec, setUniformSec] = useState(600);
 
   const handleCellChange = (src: string, dst: string, val: number) => {
     setMatrix((prev) => ({
@@ -57,7 +68,7 @@ export function SetupMatrixModal({
       for (const s of productNames) {
         next[s] = { ...(prev[s] ?? {}) };
         for (const d of productNames) {
-          next[s][d] = s === d ? 0 : Math.max(0, uniformVal);
+          next[s][d] = s === d ? 0 : Math.max(0, uniformSec);
         }
       }
       return next;
@@ -79,14 +90,30 @@ export function SetupMatrixModal({
 
         <div className="modal-body">
           <div className="matrix-toolbar">
-            <span>行：上一生产产品 → 列：下一切换产品（单位：秒）</span>
+            <span>行：上一生产产品 → 列：下一切换产品（单位：{unitLabel(unit)}）</span>
             <div className="matrix-fill-box">
+              <select
+                className="select-input time-unit-select"
+                aria-label="换型矩阵 单位"
+                value={unit}
+                onChange={(e) => {
+                  const next = e.target.value as TimeUnit;
+                  setUnit(next);
+                  writeTimeUnit('setupMatrix', next);
+                }}
+              >
+                {TIME_UNITS.map((u) => (
+                  <option key={u.value} value={u.value}>
+                    {u.label}
+                  </option>
+                ))}
+              </select>
               <input
                 type="number"
                 min={0}
-                step={60}
-                value={uniformVal}
-                onChange={(e) => setUniformVal(Number(e.target.value) || 0)}
+                step={unit === 'sec' ? 60 : 'any'}
+                value={secToUnit(uniformSec, unit)}
+                onChange={(e) => setUniformSec(unitToSec(Number(e.target.value) || 0, unit))}
               />
               <button type="button" className="btn-secondary" onClick={handleFillOffDiagonal}>
                 批量填充非对角值
@@ -113,17 +140,22 @@ export function SetupMatrixModal({
                       return (
                         <td key={dst} className={isDiag ? 'is-diag' : ''}>
                           {isDiag ? (
-                            <span className="matrix-diag-zero">0 s</span>
+                            <span className="matrix-diag-zero">0 {unitLabel(unit)}</span>
                           ) : (
                             <input
                               type="number"
                               min={0}
-                              step={30}
+                              step={unit === 'sec' ? 30 : 'any'}
                               className="matrix-cell-input"
-                              value={matrix[src]?.[dst] ?? 0}
-                              onChange={(e) =>
-                                handleCellChange(src, dst, Number(e.target.value))
-                              }
+                              value={secToUnit(matrix[src]?.[dst] ?? 0, unit)}
+                              onChange={(e) => {
+                                const parsed = Number(e.target.value);
+                                handleCellChange(
+                                  src,
+                                  dst,
+                                  Number.isNaN(parsed) ? 0 : unitToSec(parsed, unit)
+                                );
+                              }}
                             />
                           )}
                         </td>
