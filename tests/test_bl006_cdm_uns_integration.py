@@ -268,7 +268,7 @@ def test_mode_b_fdl_calibration_preview_preserves_device_changeover(
     snap = _sample_snapshot()
     bundle = export_vsm_snapshot_to_bundle(snap)
     payload = {
-        "calibrationVersion": "fdl-calibration/v1",
+        "calibrationFeedVersion": "fdl-calibration/v1",
         "excludedNonProductionCount": 2,
         "buckets": [
             {
@@ -321,6 +321,7 @@ def test_mode_b_fdl_calibration_preview_preserves_device_changeover(
         server.server_close()
 
     assert preview["readOnly"] is True
+    assert preview["rawFeedSummary"]["calibrationVersion"] == "fdl-calibration/v1"
     assert len(preview["nodeCalibrationProposals"]) == 1
     p = preview["nodeCalibrationProposals"][0]
     assert p["vsmNodeId"] == "proc-p1"
