@@ -269,22 +269,28 @@ def test_mode_b_fdl_calibration_preview_preserves_device_changeover(
     bundle = export_vsm_snapshot_to_bundle(snap)
     payload = {
         "calibrationFeedVersion": "fdl-calibration/v1",
-        "excludedNonProductionCount": 2,
+        "dataQualitySummary": {"excludedNonProductionCount": 2},
         "buckets": [
             {
                 "roleId": "role-proc-p1",
                 "operationDefId": "op-proc-p1",
-                "cycleTimeAvgSec": 48.5,
-                "changeoverAvgSec": 620.0,
-                "yieldRate": 0.96,
-                "mtbfSec": 14400.0,
-                "mttrSec": 360.0,
+                "unitMode": "Production",
+                "cycleTimeSec": {"sampleCount": 2, "mean": 20.0},
+                "changeoverTimeSec": {"sampleCount": 1, "mean": 620.0},
+                "yieldMetrics": {"passCount": 1, "failCount": 1, "evaluatedCount": 2, "firstPassYield": 0.5},
             },
             {
                 "roleId": "role-proc-p1",
                 "operationDefId": None,
-                "changeoverAvgSec": 900.0,
-                "changeoverCount": 3,
+                "unitMode": "Changeover",
+                "changeoverTimeSec": {"sampleCount": 3, "mean": 900.0},
+            },
+            {
+                "roleId": "role-proc-p1",
+                "operationDefId": None,
+                "unitMode": "UNKNOWN",
+                "changeoverTimeSec": {"sampleCount": 0, "mean": None},
+                "yieldMetrics": {"passCount": 1, "failCount": 1, "evaluatedCount": 2, "firstPassYield": 0.5},
             },
         ],
     }
@@ -325,10 +331,15 @@ def test_mode_b_fdl_calibration_preview_preserves_device_changeover(
     assert len(preview["nodeCalibrationProposals"]) == 1
     p = preview["nodeCalibrationProposals"][0]
     assert p["vsmNodeId"] == "proc-p1"
-    assert p["deltas"]["cycleTimeSec"] == 3.5
-    assert p["deltas"]["yieldPct"] == -2.0
+    assert p["measured"]["cycleTimeAvgSec"] == 20.0
+    assert p["measured"]["yieldRate"] == 0.5
+    assert p["measured"]["yieldBasis"] == "firstPassYield"
+    assert p["deltas"]["cycleTimeSec"] == -25.0
+    assert p["deltas"]["yieldPct"] == -48.0
     assert len(preview["deviceLevelChangeovers"]) == 1
     assert preview["deviceLevelChangeovers"][0]["vsmNodeId"] == "proc-p1"
+    assert len(preview["roleLevelUnassignedBuckets"]) == 1
+    assert preview["rawFeedSummary"]["excludedNonProductionCount"] == 2
 
 
 def test_real_valve_x200_readonly_export() -> None:

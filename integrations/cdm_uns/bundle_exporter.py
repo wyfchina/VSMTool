@@ -23,6 +23,7 @@ from sc_cdm_core import (
     ANCHOR_BUNDLE_VERSION,
     ExternalIdLookup,
     build_hash_receipt,
+    canonicalize_anchors,
     map_external_origin,
     verify_anchor_bundle_local,
 )
@@ -921,7 +922,8 @@ def export_vsm_snapshot_to_bundle(
         ],
     }
 
-    # --- 9) 校验映射、计算哈希回执并执行离线全量验签 ---
+    # --- 9) 规范化主锚点、校验映射、计算含包头哈希回执并执行离线全量验签 ---
+    canonical_anchors = canonicalize_anchors(anchors)
     lookup = ExternalIdLookup.from_records(external_id_maps)
     canonical_maps = lookup.to_records()
     bundle: dict[str, Any] = {
@@ -929,17 +931,18 @@ def export_vsm_snapshot_to_bundle(
         "siteId": plant_site_id,
         "temporalGroup": "historical_current_state",
         "asOf": resolved_as_of,
-        "anchors": anchors,
+        "anchors": canonical_anchors,
         "relations": [],
         "externalIdMaps": canonical_maps,
         "domainViews": domain_views,
         "assumptions": assumptions,
-        "hashReceipt": build_hash_receipt(
-            anchors,
-            assumptions=assumptions,
-            domain_views=domain_views,
-        ),
     }
+    bundle["hashReceipt"] = build_hash_receipt(
+        canonical_anchors,
+        assumptions=assumptions,
+        domain_views=domain_views,
+        envelope=bundle,
+    )
 
     local_check = verify_anchor_bundle_local(bundle)
     if not local_check.passed:
