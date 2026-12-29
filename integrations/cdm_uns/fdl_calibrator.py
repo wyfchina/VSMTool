@@ -7,7 +7,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from sc_cdm_core import CdmUnsReadonlyClient, ExternalIdLookup
+from sc_cdm_core import (
+    CdmUnsReadonlyClient,
+    ExternalIdLookup,
+    extract_fdl_bucket_metrics,
+)
 
 
 def pull_fdl_calibration_preview(
@@ -52,6 +56,7 @@ def pull_fdl_calibration_preview(
 
     buckets = feed.get("buckets") or feed.get("operationStats") or []
     device_level_changeovers: list[dict[str, Any]] = []
+    role_level_unassigned_buckets: list[dict[str, Any]] = []
     node_calibration_proposals: list[dict[str, Any]] = []
 
     for bucket in buckets:
@@ -59,27 +64,40 @@ def pull_fdl_calibration_preview(
             continue
         b_op_id = bucket.get("operationDefId")
         b_role_id = bucket.get("roleId")
+        metrics = extract_fdl_bucket_metrics(bucket, feed)
         if b_op_id is None:
-            # 设备级 Changeover 状态帧（operationDefId=None）独立保留，不丢弃
-            device_level_changeovers.append(
-                {
-                    "roleId": b_role_id,
-                    "vsmNodeId": _resolve_vsm_node("ManufacturingRole", b_role_id),
-                    "changeoverAvgSec": bucket.get("changeoverAvgSec")
-                    or bucket.get("avgChangeoverSec"),
-                    "changeoverCount": bucket.get("changeoverCount"),
-                    "rawBucket": bucket,
-                }
-            )
+            if metrics["isDeviceLevelChangeover"]:
+                device_level_changeovers.append(
+                    {
+                        "roleId": b_role_id,
+                        "vsmNodeId": _resolve_vsm_node("ManufacturingRole", b_role_id),
+                        "changeoverAvgSec": metrics["changeoverAvgSec"],
+                        "changeoverCount": metrics["changeoverCount"],
+                        "unitMode": metrics["unitMode"],
+                        "rawBucket": bucket,
+                    }
+                )
+            else:
+                role_level_unassigned_buckets.append(
+                    {
+                        "roleId": b_role_id,
+                        "vsmNodeId": _resolve_vsm_node("ManufacturingRole", b_role_id),
+                        "unitMode": metrics["unitMode"],
+                        "yieldRate": metrics["yieldRate"],
+                        "yieldBasis": metrics["yieldBasis"],
+                        "yieldSampleCount": metrics["yieldSampleCount"],
+                        "rawBucket": bucket,
+                    }
+                )
             continue
 
         vsm_node_id = _resolve_vsm_node("OperationDefinition", b_op_id) or _resolve_vsm_node(
             "ManufacturingRole", b_role_id
         )
         node_data = (nodes_by_id.get(vsm_node_id) or {}).get("data") or {}
-        measured_ct = bucket.get("cycleTimeAvgSec") or bucket.get("avgCycleTimeSec")
-        measured_co = bucket.get("changeoverAvgSec") or bucket.get("avgChangeoverSec")
-        measured_yield = bucket.get("yieldRate")
+        measured_ct = metrics["cycleTimeAvgSec"]
+        measured_co = metrics["changeoverAvgSec"]
+        measured_yield = metrics["yieldRate"]
         proposal: dict[str, Any] = {
             "vsmNodeId": vsm_node_id,
             "operationDefId": b_op_id,
@@ -87,10 +105,15 @@ def pull_fdl_calibration_preview(
             "authorityStatus": "candidate_not_approved",
             "measured": {
                 "cycleTimeAvgSec": measured_ct,
+                "cycleTimeSampleCount": metrics["cycleTimeSampleCount"],
                 "changeoverAvgSec": measured_co,
+                "changeoverCount": metrics["changeoverCount"],
                 "yieldRate": measured_yield,
-                "mtbfSec": bucket.get("mtbfSec"),
-                "mttrSec": bucket.get("mttrSec"),
+                "yieldBasis": metrics["yieldBasis"],
+                "yieldSampleCount": metrics["yieldSampleCount"],
+                "yieldCalibrated": metrics["yieldCalibrated"],
+                "mtbfSec": metrics["mtbfSec"],
+                "mttrSec": metrics["mttrSec"],
             },
             "current": {
                 "cycleTimeSec": node_data.get("cycleTimeSec"),
@@ -120,11 +143,16 @@ def pull_fdl_calibration_preview(
         "allowNonProduction": allow_non_production,
         "nodeCalibrationProposals": node_calibration_proposals,
         "deviceLevelChangeovers": device_level_changeovers,
+        "roleLevelUnassignedBuckets": role_level_unassigned_buckets,
         "rawFeedSummary": {
             "calibrationVersion": feed.get("calibrationFeedVersion")
             or feed.get("calibrationVersion")
             or feed.get("schemaVersion"),
             "bucketCount": len(buckets),
-            "excludedNonProductionCount": feed.get("excludedNonProductionCount"),
+            "excludedNonProductionCount": (
+                (feed.get("dataQualitySummary") or {}).get("excludedNonProductionCount")
+                if isinstance(feed.get("dataQualitySummary"), dict)
+                else feed.get("excludedNonProductionCount")
+            ),
         },
     }
