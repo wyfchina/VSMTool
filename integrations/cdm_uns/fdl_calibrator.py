@@ -121,7 +121,9 @@ def pull_fdl_calibration_preview(
         "nodeCalibrationProposals": node_calibration_proposals,
         "deviceLevelChangeovers": device_level_changeovers,
         "rawFeedSummary": {
-            "calibrationVersion": feed.get("calibrationVersion") or feed.get("schemaVersion"),
+            "calibrationVersion": feed.get("calibrationFeedVersion")
+            or feed.get("calibrationVersion")
+            or feed.get("schemaVersion"),
             "bucketCount": len(buckets),
             "excludedNonProductionCount": feed.get("excludedNonProductionCount"),
         },
